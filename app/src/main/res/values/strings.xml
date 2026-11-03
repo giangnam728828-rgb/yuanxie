@@ -2,5 +2,5 @@
 <resources>
     <string name="app_name">远协</string>
     <string name="acc_desc">远协需要无障碍权限，才能在你同意后，把对方在你屏幕上的点击和滑动转成真实操作。不开启的话，对方只能看到画面、不能替你点。</string>
-    <string name="relay_base">wss://yuanxie-relay.YOUR-SUBDOMAIN.workers.dev</string>
+    <string name="relay_base">wss://yuanxie-relay.2127795416.workers.dev</string>
 </resources>
