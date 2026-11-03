@@ -162,11 +162,24 @@ public class Signal {
     public void sendBytes(byte[] data) {
         okhttp3.WebSocket w = ws;
         if (w == null || data == null || data.length == 0) return;
-        try { w.send(okio.ByteString.of(data)); } catch (Exception ignored) {}
+        try {
+            // send 返回 false 表示发不出去（缓冲满），直接丢这一帧，不要排队
+            w.send(okio.ByteString.of(data));
+        } catch (Exception ignored) {}
     }
 
     /** 判断当前是否真的连上了中继，供界面显示用。 */
     public boolean connected() { return ws != null; }
+
+    /** OkHttp 内部还没发出去的队列长度，用来做背压判断。 */
+    public int backlog() {
+        try {
+            return client.dispatcher().queuedCalls().size()
+                 + client.dispatcher().runningCalls().size();
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
 
     public void stop() {
         running = false;

@@ -60,8 +60,19 @@ public class ShareService extends Service {
 
     /** 目标长边像素。540 在手机上够看清文字，压缩后又小。 */
     private static final int TARGET_LONG = 540;
-    /** 最小发送间隔 */
-    private static final long MIN_INTERVAL_MS = 90;
+
+    /** 自适应帧率区间：网络好时快，差了自动降。 */
+    private static final long MIN_INTERVAL_MS = 120;    // 最快约 8 帧/秒
+    private static final long MAX_INTERVAL_MS = 1200;   // 最慢约 0.8 帧/秒
+
+    /** 单帧字节上限，超过就降画质重压。中继对单条 WebSocket 消息有大小限制。 */
+    private static final int MAX_FRAME_BYTES = 180 * 1024;
+    /** 带宽上限：每秒最多发这么多字节，防止把中继和对面打爆 */
+    private static final int BYTES_PER_SECOND = 400 * 1024;
+
+    private volatile long currentInterval = MIN_INTERVAL_MS;
+    private long windowStart = 0;
+    private int windowBytes = 0;
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null) {
@@ -246,17 +257,67 @@ public class ShareService extends Service {
         while (alive.get()) {
             long t0 = System.currentTimeMillis();
             try {
-                byte[] jpg = capture();
-                if (jpg != null && shouldSend(jpg)) {
-                    lastSentAt = System.currentTimeMillis();
-                    out.sendBytes(withMeta(jpg));
+                // 背压：如果中继排队太多，这一轮直接跳过，别越堆越多
+                if (out != null && out.backlog() > 4) {
+                    slowDown();
+                } else {
+                    byte[] jpg = capture();
+                    if (jpg != null && shouldSend(jpg)) {
+                        byte[] framed = withMeta(jpg);
+                        if (framed.length > MAX_FRAME_BYTES) {
+                            // 太大就降画质重来一次
+                            jpg = recompress(jpg, 35);
+                            if (jpg != null) framed = withMeta(jpg);
+                        }
+                        if (framed.length <= MAX_FRAME_BYTES && withinBudget(framed.length)) {
+                            lastSentAt = System.currentTimeMillis();
+                            out.sendBytes(framed);
+                            speedUp();
+                        } else {
+                            slowDown();
+                        }
+                    }
                 }
             } catch (Throwable ignored) {}
             long cost = System.currentTimeMillis() - t0;
-            long sleep = Math.max(0, MIN_INTERVAL_MS - cost);
+            long sleep = Math.max(0, currentInterval - cost);
             if (sleep > 0) {
                 try { Thread.sleep(sleep); } catch (InterruptedException e) { return; }
             }
+        }
+    }
+
+    private void speedUp() {
+        currentInterval = Math.max(MIN_INTERVAL_MS, currentInterval - 12);
+    }
+
+    private void slowDown() {
+        currentInterval = Math.min(MAX_INTERVAL_MS, currentInterval + 80);
+    }
+
+    /** 每秒发送字节数配额，超了就等下一轮。 */
+    private boolean withinBudget(int bytes) {
+        long now = System.currentTimeMillis();
+        if (now - windowStart > 1000) {
+            windowStart = now;
+            windowBytes = 0;
+        }
+        if (windowBytes + bytes > BYTES_PER_SECOND) return false;
+        windowBytes += bytes;
+        return true;
+    }
+
+    /** 画质过高导致超限时，用更低质量重新压一次。 */
+    private byte[] recompress(byte[] original, int quality) {
+        try {
+            Bitmap bmp = android.graphics.BitmapFactory.decodeByteArray(original, 0, original.length);
+            if (bmp == null) return null;
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(original.length / 2);
+            bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, quality, bos);
+            bmp.recycle();
+            return bos.toByteArray();
+        } catch (Throwable t) {
+            return null;
         }
     }
 
@@ -312,7 +373,7 @@ public class ShareService extends Service {
 
             failCount = 0;
             ByteArrayOutputStream bos = new ByteArrayOutputStream(64 * 1024);
-            cropped.compress(Bitmap.CompressFormat.JPEG, 55, bos);
+            cropped.compress(Bitmap.CompressFormat.JPEG, 45, bos);
             cropped.recycle();
             return bos.toByteArray();
         } catch (Throwable t) {

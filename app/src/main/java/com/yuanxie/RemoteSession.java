@@ -137,16 +137,27 @@ public class RemoteSession extends android.app.Activity {
     }
 
     private void decode(byte[] jpg) {
-        Bitmap bmp = null;
-        boolean handed = false;
+        if (jpg == null || jpg.length == 0) return;
+        // 上一帧还在解就直接丢掉这帧，永远只显示最新的
+        if (!decoding.compareAndSet(false, true)) return;
+        final byte[] data = jpg;
         try {
-            BitmapFactory.Options o = new BitmapFactory.Options();
-            bmp = BitmapFactory.decodeByteArray(jpg, 0, jpg.length, o);
-            if (bmp != null) { render(bmp); handed = true; }
+            decoder.execute(() -> {
+                Bitmap bmp = null;
+                boolean handed = false;
+                try {
+                    BitmapFactory.Options o = new BitmapFactory.Options();
+                    o.inPreferredConfig = Bitmap.Config.RGB_565;   // 省一半内存
+                    bmp = BitmapFactory.decodeByteArray(data, 0, data.length, o);
+                    if (bmp != null) { render(bmp); handed = true; }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (!handed && bmp != null && !bmp.isRecycled()) bmp.recycle();
+                    decoding.set(false);
+                }
+            });
         } catch (Throwable t) {
-            // 坏帧丢掉，不影响后续
-        } finally {
-            if (!handed && bmp != null && !bmp.isRecycled()) bmp.recycle();
+            decoding.set(false);
         }
     }
 
@@ -166,11 +177,18 @@ public class RemoteSession extends android.app.Activity {
         android.widget.Toast.makeText(c, s, android.widget.Toast.LENGTH_SHORT).show();
     }
 
-    private Bitmap showing;   // 当前显示的图，换新的之前先回收旧的
+    private Bitmap showing;
+    private final java.util.concurrent.ExecutorService decoder =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+    private final java.util.concurrent.atomic.AtomicBoolean decoding =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
 
     private void render(Bitmap bmp) {
         runOnUiThread(() -> {
-            if (screen == null) { bmp.recycle(); return; }
+            if (screen == null || isFinishing() || isDestroyed()) {
+                if (!bmp.isRecycled()) bmp.recycle();
+                return;
+            }
             Bitmap old = showing;
             showing = bmp;
             screen.setImageBitmap(bmp);
@@ -270,6 +288,7 @@ public class RemoteSession extends android.app.Activity {
         }
         if (showing != null && !showing.isRecycled()) showing.recycle();
         showing = null;
+        try { decoder.shutdownNow(); } catch (Throwable ignored) {}
         super.onDestroy();
     }
 }
