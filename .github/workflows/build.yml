@@ -22,22 +22,22 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v3
 
-      - name: Build with Gradle
+      - name: Build APK
         run: gradle assembleDebug --no-daemon
 
-      - name: Upload APK artifact
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: yuanxie-apk
           path: app/build/outputs/apk/debug/*.apk
 
-      - name: Publish to Release
+      - name: Publish Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
-          name: 远协 v1.0 (build ${{ github.run_number }})
+          name: 远协 build ${{ github.run_number }}
           body: |
-            自动构建的安卓安装包，下载 yuanxie.apk 安装即可。
+            下载 yuanxie-debug.apk 安装即可。
           files: app/build/outputs/apk/debug/*.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
