@@ -118,8 +118,12 @@ public class RemoteSession extends android.app.Activity {
                     });
                 } else if ("peer".equals(t)) {
                     boolean online = obj.optBoolean("online", false);
+                    String why = obj.optString("reason", "");
                     runOnUiThread(() -> {
-                        if (tip != null) tip.setText(online ? "对方已在线，等待画面…" : "对方已离线");
+                        if (tip == null) return;
+                        if (online) tip.setText("对方已在线，等待画面…");
+                        else if ("replaced".equals(why)) tip.setText("这个房间被另一台设备占用了");
+                        else tip.setText("对方已离线");
                     });
                 }
             }

@@ -260,6 +260,10 @@ public class MainActivity extends android.app.Activity {
                         Toast.makeText(this, "房间号至少 4 位", Toast.LENGTH_SHORT).show();
                         return;
                     }
+                    if (r.length() > 24) {
+                        Toast.makeText(this, "房间号太长了", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
                     d.dismiss();
                     room = r;
                     Intent i = new Intent(this, RemoteSession.class);

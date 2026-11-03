@@ -1,75 +1,104 @@
-// 远协中继：一个房间两个角色，负责转发小信号 + 大画面块
-// 免费额度：每天 10 万次请求。画面按 1.5KB 分块，约 300 块/秒上限。
+// 远协中继：一个房间放两个角色，负责把消息原样转发给对方
+//
+// 设计要点：
+// 1. 每个角色只保留一条连接，新连接顶掉旧连接
+// 2. 任何一端断开，立刻从房间移除并通知另一端，不留下"幽灵连接"
+// 3. 转发出错（对端已断）时顺手清理，避免死连接堵住
+// 4. 转发的二进制帧原样透传，客户端自己解析头部
+
+const ROOM_MIN = 4;
+const ROOM_MAX = 24;
+
+function other(role) {
+  return role === "host" ? "guest" : "host";
+}
+
+function safeSend(ws, payload) {
+  try {
+    ws.send(typeof payload === "string" ? payload : JSON.stringify(payload));
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
 export class Room {
   constructor(state) {
     this.state = state;
     this.peers = new Map(); // role -> WebSocket
-    this.seq = 0;
   }
 
   async fetch(req) {
     const url = new URL(req.url);
-    const role = url.searchParams.get("role") || "guest";
+    const role = url.searchParams.get("role") === "host" ? "host" : "guest";
 
+    // 普通 HTTP 探活
     if (req.headers.get("Upgrade") !== "websocket") {
       return new Response(JSON.stringify({
-        ok: true, room: url.pathname.replace("/", ""),
+        ok: true,
         peers: [...this.peers.keys()]
       }), { headers: { "content-type": "application/json" } });
     }
 
     const pair = new WebSocketPair();
-    const [client, server] = Object.values(pair);
+    const server = pair[1];
     server.accept();
 
-    // 同一房间只保留一个同角色连接，新连上的顶掉旧的
-    // 同角色重复连接：只有旧连接已经关闭时才顶替，避免误抢
+    // 顶掉同角色的旧连接
     const old = this.peers.get(role);
-    if (old) {
-      try { old.close(4000, "replaced"); } catch (e) {}
+    if (old && old !== server) {
+      try { old.close(4001, "replaced"); } catch (e) {}
+      this.peers.delete(role);
     }
+
     this.peers.set(role, server);
 
-    const other = this.peers.get(role === "host" ? "guest" : "host");
-    if (other) {
-      try { other.send(JSON.stringify({ t: "peer", online: true, role })); } catch (e) {}
-      try { server.send(JSON.stringify({ t: "peer", online: true, role: role === "host" ? "guest" : "host" })); } catch (e) {}
+    // 双向告知在线状态
+    const peer = this.peers.get(other(role));
+    if (peer) {
+      safeSend(peer, { t: "peer", online: true, who: role });
+      safeSend(server, { t: "peer", online: true, who: other(role) });
     }
 
     server.addEventListener("message", (ev) => {
-      const peer = this.peers.get(role === "host" ? "guest" : "host");
-      if (!peer) return;
-      try { peer.send(ev.data); } catch (e) {}
+      const target = this.peers.get(other(role));
+      if (!target) return;
+      if (!safeSend(target, ev.data)) {
+        // 对方已经发不出去了，清掉，避免继续往死连接里塞
+        this.peers.delete(other(role));
+      }
     });
 
-    const cleanup = () => {
-      if (this.peers.get(role) === server) this.peers.delete(role);
-      const p = this.peers.get(role === "host" ? "guest" : "host");
-      if (p) { try { p.send(JSON.stringify({ t: "peer", online: false, role })); } catch (e) {} }
+    // 关键：断开时必须清理，否则房间里会留下永远"在线"的幽灵连接
+    const cleanup = (reason) => {
+      if (this.peers.get(role) !== server) return; // 已被新连接替换，别误删
+      this.peers.delete(role);
+      const p = this.peers.get(other(role));
+      if (p) safeSend(p, { t: "peer", online: false, who: role, reason: reason });
     };
-    server.addEventListener("close", cleanup);
-    server.addEventListener("error", cleanup);
 
-    // 浏览器/运行时用 101 表示协议切换；某些环境（如 Node 测试）只接受 200。
-    // 这里优先返回 101，失败则退化为 200，两者在 Cloudflare 上等价。
-    try {
-      return new Response(null, { status: 101, webSocket: client });
-    } catch (e) {
-      return new Response(null, { status: 200, webSocket: client });
-    }
+    server.addEventListener("close", () => cleanup("close"));
+    server.addEventListener("error", () => cleanup("error"));
+
+    return new Response(null, { status: 101, webSocket: pair[0] });
   }
 }
 
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
+
     if (url.pathname === "/" || url.pathname === "/health") {
-      return new Response("yuanxie relay ok", { headers: { "content-type": "text/plain" } });
+      return new Response("yuanxie relay ok", {
+        headers: { "content-type": "text/plain", "cache-control": "no-store" }
+      });
     }
+
     const room = url.pathname.replace(/^\/+/, "").split("/")[0].toLowerCase();
-    if (!/^[a-z0-9]{4,24}$/.test(room)) {
+    if (room.length < ROOM_MIN || room.length > ROOM_MAX || !/^[a-z0-9]+$/.test(room)) {
       return new Response("bad room", { status: 400 });
     }
+
     const id = env.ROOM.idFromName(room);
     return env.ROOM.get(id).fetch(req);
   }
