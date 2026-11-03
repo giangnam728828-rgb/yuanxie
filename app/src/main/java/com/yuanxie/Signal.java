@@ -69,13 +69,13 @@ public class Signal {
             @Override public void onMessage(okhttp3.WebSocket w, String text) {
                 try {
                     JSONObject o = new JSONObject(text);
+                    detectEnd(o);
                     if (listener != null) listener.onMessage(o);
                 } catch (Exception ignored) {}
             }
 
             @Override public void onMessage(okhttp3.WebSocket w, okio.ByteString bytes) {
-                RemoteSession rs = RemoteSession.get();
-                if (rs != null) rs.showFrame(bytes.toByteArray());
+                try { handleBinary(bytes.toByteArray()); } catch (Exception ignored) {}
             }
 
             @Override public void onFailure(okhttp3.WebSocket w, Throwable t, okhttp3.Response r) {
@@ -90,6 +90,34 @@ public class Signal {
                 reconnectLater();
             }
         });
+    }
+
+    /** 二进制包开头可能是 JSON 头，格式：[0x00][4 字节长度][JSON]，之后才是图像数据。 */
+    private void handleBinary(byte[] buf) {
+        int jsonLen = 0;
+        if (buf.length > 5 && buf[0] == 0) {
+            jsonLen = ((buf[1] & 0xFF) << 24) | ((buf[2] & 0xFF) << 16) | ((buf[3] & 0xFF) << 8) | (buf[4] & 0xFF);
+            if (jsonLen < 0 || jsonLen > buf.length - 5) jsonLen = 0;
+        }
+        RemoteSession rs = RemoteSession.get();
+        int offset = 5 + jsonLen;
+        if (jsonLen > 0) {
+            try {
+                String json = new String(buf, 5, jsonLen, java.nio.charset.StandardCharsets.UTF_8);
+                JSONObject meta = new JSONObject(json);
+                if (rs != null) rs.setMeta(meta);
+            } catch (Exception ignored) {}
+        }
+        if (offset >= buf.length) return;
+        byte[] jpg = new byte[buf.length - offset];
+        System.arraycopy(buf, offset, jpg, 0, jpg.length);
+        if (rs != null) rs.showFrame(jpg);
+    }
+
+    /** 某些环境会把头部当成独立消息发来，这里兜一下。 */
+    private void detectEnd(JSONObject o) {
+        RemoteSession rs = RemoteSession.get();
+        if (rs != null && o.has("M")) rs.setMeta(o);
     }
 
     private void reconnectLater() {

@@ -48,6 +48,7 @@ public class ShareService extends Service {
     private Signal out;
     private String room;
     private int w, h, dpi;
+    private int realW, realH;
     private final AtomicBoolean alive = new AtomicBoolean(false);
     private volatile byte[] lastJpg;
     private long lastSentAt;
@@ -77,6 +78,8 @@ public class ShareService extends Service {
         DisplayMetrics dm = new DisplayMetrics();
         wm.getDefaultDisplay().getRealMetrics(dm);
 
+        realW = dm.widthPixels;
+        realH = dm.heightPixels;
         int longSide = Math.max(dm.widthPixels, dm.heightPixels);
         double scale = (double) TARGET_LONG / longSide;
         w = Math.max(2, (int) (dm.widthPixels * scale) & ~1);   // 偶数，编码器友好
@@ -94,7 +97,21 @@ public class ShareService extends Service {
         out = new Signal(room, "host", RelayConfig.base(this), new Signal.Listener() {
             @Override public void onOpen() {}
             @Override public void onMessage(JSONObject obj) {
-                if ("cmd".equals(obj.optString("tag"))) ControlService.run(ShareService.this, obj);
+                String tag = obj.optString("tag");
+                if ("cmd".equals(tag)) {
+                    ControlService.run(ShareService.this, obj);
+                    TouchOverlay.dot(ShareService.this, obj.optDouble("x", 0), obj.optDouble("y", 0));
+                } else if ("tapScreen".equals(tag) || "swipeScreen".equals(tag)) {
+                    ControlService.runScreenSpace(ShareService.this, obj, tag.startsWith("swipe"));
+                    TouchOverlay.dot(ShareService.this, obj.optDouble("x", 0), obj.optDouble("y", 0));
+                } else if ("back".equals(tag)) {
+                    TouchOverlay.pressBack(ShareService.this);
+                } else if ("home".equals(tag)) {
+                    Intent h = new Intent(Intent.ACTION_MAIN);
+                    h.addCategory(Intent.CATEGORY_HOME);
+                    h.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(h);
+                }
             }
             @Override public void onClosed(String why) {}
         });
@@ -127,7 +144,7 @@ public class ShareService extends Service {
                 byte[] jpg = capture();
                 if (jpg != null && shouldSend(jpg)) {
                     lastSentAt = System.currentTimeMillis();
-                    out.sendBytes(jpg);
+                    out.sendBytes(withMeta(jpg));
                 }
             } catch (Throwable ignored) {}
             long cost = System.currentTimeMillis() - t0;
@@ -135,6 +152,28 @@ public class ShareService extends Service {
             if (sleep > 0) {
                 try { Thread.sleep(sleep); } catch (InterruptedException e) { return; }
             }
+        }
+    }
+
+    /**
+     * 给画面加一个头：[0x00][4 字节长度][{"M":[真实宽,真实高],"A":0}][JPEG]
+     * 协助方靠这个头把点击位置换算成真实屏幕坐标。
+     */
+    private byte[] withMeta(byte[] jpg) {
+        try {
+            String json = "{\"M\":[" + realW + "," + realH + "],\"A\":0}";
+            byte[] jb = json.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            byte[] outBuf = new byte[5 + jb.length + jpg.length];
+            outBuf[0] = 0;
+            outBuf[1] = (byte) (jb.length >>> 24);
+            outBuf[2] = (byte) (jb.length >>> 16);
+            outBuf[3] = (byte) (jb.length >>> 8);
+            outBuf[4] = (byte) jb.length;
+            System.arraycopy(jb, 0, outBuf, 5, jb.length);
+            System.arraycopy(jpg, 0, outBuf, 5 + jb.length, jpg.length);
+            return outBuf;
+        } catch (Throwable t) {
+            return jpg;
         }
     }
 

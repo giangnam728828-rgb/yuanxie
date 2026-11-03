@@ -63,6 +63,39 @@ public class ControlService extends AccessibilityService {
 
     public static boolean isReady() { return instance != null; }
 
+    /**
+     * App 内部画面（用户自己作为被帮助方看协助者操作自己 App 时的场景）
+     * 坐标已经是整屏比例，直接换算。
+     */
+    public static void runScreenSpace(Context ctx, JSONObject cmd, boolean swipe) {
+        ControlService s = instance;
+        if (s == null) return;
+        s.refreshMetrics();
+        try {
+            int rw = s.areaW, rh = s.areaH;
+            float x = (float) (cmd.optDouble("x", 0) * rw);
+            float y = (float) (cmd.optDouble("y", 0) * rh);
+            float x2 = (float) (cmd.optDouble("x2", 0) * rw);
+            float y2 = (float) (cmd.optDouble("y2", 0) * rh);
+
+            boolean isSwipe = swipe || cmd.has("x2") || cmd.has("y2");
+            Path path = new Path();
+            path.moveTo(x, y);
+            long dur = isSwipe ? Math.max(120, (long) cmd.optDouble("ms", 250)) : 40;
+            if (isSwipe) path.lineTo(x2, y2);
+
+            GestureDescription.Builder b = new GestureDescription.Builder();
+            b.addStroke(new GestureDescription.StrokeDescription(path, 0, dur));
+            s.dispatchGesture(b.build(), null, null);
+        } catch (Throwable ignored) {}
+    }
+
+    /** 全局返回 */
+    public static void pressBack() {
+        ControlService s = instance;
+        if (s != null) s.performGlobalAction(GLOBAL_ACTION_BACK);
+    }
+
     /** 帮助方发来的动作：tap / swipe / long */
     public static void run(Context ctx, JSONObject cmd) {
         ControlService s = instance;

@@ -1,5 +1,6 @@
 package com.yuanxie;
 
+import android.content.Context;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
@@ -34,6 +35,9 @@ public class RemoteSession extends android.app.Activity {
     private TextView tip;
     private Signal signal;
     private String room;
+
+    private int frameW = 0, frameH = 0;   // 对方屏幕真实尺寸
+    private boolean lastIsAppFrame = false;
 
     private float downX, downY;
     private long downT;
@@ -77,6 +81,22 @@ public class RemoteSession extends android.app.Activity {
         lp.gravity = android.view.Gravity.TOP | android.view.Gravity.START;
         root.addView(stop, lp);
 
+        // 底部操作条：对方屏幕上常见的两个动作
+        Button backBtn = new Button(this);
+        backBtn.setText("← 返回键");
+        backBtn.setAlpha(0.75f);
+        backBtn.setOnClickListener(v -> {
+            try {
+                JSONObject o = new JSONObject();
+                signal.sendTag("back", o);
+                Toast(this, "已按返回");
+            } catch (Exception ignored) {}
+        });
+        FrameLayout.LayoutParams bl = new FrameLayout.LayoutParams(-2, -2);
+        bl.gravity = android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL;
+        bl.bottomMargin = 40;
+        root.addView(backBtn, bl);
+
         setContentView(root);
     }
 
@@ -110,6 +130,22 @@ public class RemoteSession extends android.app.Activity {
             Bitmap bmp = BitmapFactory.decodeByteArray(jpg, 0, jpg.length, o);
             if (bmp != null) render(bmp);
         } catch (Exception ignored) {}
+    }
+
+    /** 中继在每帧前带一个 JSON 头：{"M":[真实宽,真实高],"A":0/1} */
+    public void setMeta(JSONObject meta) {
+        try {
+            org.json.JSONArray m = meta.optJSONArray("M");
+            if (m != null && m.length() == 2) {
+                frameW = m.getInt(0);
+                frameH = m.getInt(1);
+            }
+            lastIsAppFrame = meta.optInt("A", 0) == 1;
+        } catch (Exception ignored) {}
+    }
+
+    private void Toast(Context c, String s) {
+        android.widget.Toast.makeText(c, s, android.widget.Toast.LENGTH_SHORT).show();
     }
 
     private void render(Bitmap bmp) {
@@ -172,15 +208,20 @@ public class RemoteSession extends android.app.Activity {
             } else if ("long".equals(type)) {
                 o.put("ms", Math.max(600, ms));
             }
-            signal.sendTag("cmd", o);
+            signal.sendTag(lastIsAppFrame ? "tapScreen" : "cmd", o);
         } catch (Exception ignored) {}
     }
 
     /** 视图坐标 → 画面内 0~1 比例 */
     private float[] norm(float x, float y) {
-        if (screen == null || screen.getDrawable() == null) return null;
-        int dw = screen.getDrawable().getIntrinsicWidth();
-        int dh = screen.getDrawable().getIntrinsicHeight();
+        if (screen == null) return null;
+        int dw = frameW, dh = frameH;
+        if (dw <= 0 || dh <= 0) {
+            // 还没收到元信息，退化为用当前画面尺寸
+            if (screen.getDrawable() == null) return null;
+            dw = screen.getDrawable().getIntrinsicWidth();
+            dh = screen.getDrawable().getIntrinsicHeight();
+        }
         if (dw <= 0 || dh <= 0) return null;
         float vw = screen.getWidth(), vh = screen.getHeight();
         if (vw <= 0 || vh <= 0) return null;
