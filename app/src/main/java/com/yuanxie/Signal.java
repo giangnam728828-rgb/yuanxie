@@ -53,6 +53,32 @@ public class Signal {
         }
         running = true;
         connect();
+        startWatchdog();
+    }
+
+    /**
+     * 看门狗：长时间收不到任何数据就主动重连。
+     * 中继休眠、网络抖动之后，连接可能"假活"——看着没断，其实收不到东西。
+     */
+    private void startWatchdog() {
+        Thread t = new Thread(() -> {
+            while (running) {
+                try { Thread.sleep(3000); } catch (InterruptedException e) { return; }
+                if (!running) return;
+                okhttp3.WebSocket w = ws;
+                if (w == null) continue;
+                long idle = System.currentTimeMillis() - Math.max(lastRecvAt, connectedAt);
+                if (idle > 12000) {
+                    // 12 秒没收到任何东西，判定假死，主动断开重连
+                    if (listener != null) listener.onClosed("连接似乎卡住了，正在重连…");
+                    try { w.cancel(); } catch (Exception ignored) {}
+                    ws = null;
+                    reconnectLater();
+                }
+            }
+        });
+        t.setDaemon(true);
+        t.start();
     }
 
     private void connect() {
@@ -61,6 +87,7 @@ public class Signal {
         ws = client.newWebSocket(req, new okhttp3.WebSocketListener() {
             @Override public void onOpen(okhttp3.WebSocket w, okhttp3.Response r) {
                 retry = 0;
+                connectedAt = System.currentTimeMillis();
                 String s;
                 while ((s = pending.poll()) != null) {
                     try { w.send(s); } catch (Exception ignored) {}
@@ -69,6 +96,7 @@ public class Signal {
             }
 
             @Override public void onMessage(okhttp3.WebSocket w, String text) {
+                lastRecvAt = System.currentTimeMillis();
                 try {
                     JSONObject o = new JSONObject(text);
                     detectEnd(o);
@@ -77,6 +105,7 @@ public class Signal {
             }
 
             @Override public void onMessage(okhttp3.WebSocket w, okio.ByteString bytes) {
+                lastRecvAt = System.currentTimeMillis();
                 try { handleBinary(bytes.toByteArray()); } catch (Exception ignored) {}
             }
 
@@ -123,6 +152,8 @@ public class Signal {
     }
 
     private volatile int retry = 0;
+    private volatile long lastRecvAt = 0;
+    private volatile long connectedAt = 0;
 
     private void reconnectLater() {
         if (!running) return;

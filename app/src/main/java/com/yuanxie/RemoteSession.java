@@ -45,12 +45,15 @@ public class RemoteSession extends android.app.Activity {
     private float lastX, lastY;
 
     private static final float SWIPE_THRESHOLD = 24f;
+    private long lastFrameAt = 0;
+    private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         current = this;
         room = getIntent().getStringExtra("room");
+        created = System.currentTimeMillis();
         build();
         connect();
     }
@@ -187,7 +190,27 @@ public class RemoteSession extends android.app.Activity {
     private final java.util.concurrent.atomic.AtomicBoolean decoding =
             new java.util.concurrent.atomic.AtomicBoolean(false);
 
+    @Override protected void onStart() {
+        super.onStart();
+        lastFrameAt = System.currentTimeMillis();
+        ui.postDelayed(stallCheck, 5000);
+    }
+
+    private final Runnable stallCheck = new Runnable() {
+        @Override public void run() {
+            if (isFinishing() || isDestroyed()) return;
+            long idle = System.currentTimeMillis() - Math.max(lastFrameAt, created);
+            if (idle > 10000 && tip != null) {
+                tip.setText("已经 10 秒没收到画面了。\n可能是对方锁屏、切走了，或者网络不好。");
+            }
+            ui.postDelayed(this, 3000);
+        }
+    };
+
+    private long created = 0;
+
     private void render(Bitmap bmp) {
+        lastFrameAt = System.currentTimeMillis();
         runOnUiThread(() -> {
             if (screen == null || isFinishing() || isDestroyed()) {
                 if (!bmp.isRecycled()) bmp.recycle();
@@ -286,6 +309,7 @@ public class RemoteSession extends android.app.Activity {
 
     @Override protected void onDestroy() {
         if (current == this) current = null;
+        ui.removeCallbacksAndMessages(null);
         if (signal != null) {
             try { signal.sendTag("bye", new JSONObject()); } catch (Throwable ignored) {}
             signal.stop();
