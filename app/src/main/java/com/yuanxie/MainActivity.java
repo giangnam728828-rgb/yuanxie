@@ -25,6 +25,8 @@ import org.json.JSONObject;
 public class MainActivity extends android.app.Activity {
 
     private static final int REQ_PROJECTION = 1001;
+    public static final String EXTRA_RESUME_SHARE = "resume_share";
+    public static final String EXTRA_ROOM = "resume_room";
 
     private Signal signal;
     private String role;
@@ -37,6 +39,27 @@ public class MainActivity extends android.app.Activity {
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         buildHome();
+        handleResumeShare(getIntent());
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleResumeShare(intent);
+    }
+
+    /** 录制被系统打断后，界面被叫回来，提示用户重新点一次开始。 */
+    private void handleResumeShare(Intent intent) {
+        if (intent == null || !intent.getBooleanExtra(EXTRA_RESUME_SHARE, false)) return;
+        intent.removeExtra(EXTRA_RESUME_SHARE);
+        String r = intent.getStringExtra(EXTRA_ROOM);
+        if (r == null) return;
+        sharing = false;
+        role = "host";
+        room = r;
+        renderRoom(true);
+        connectSignal();
+        setStatus("屏幕分享被系统中断了，请再点一次「开始分享屏幕」");
     }
 
     // ---------- UI ----------
@@ -258,12 +281,17 @@ public class MainActivity extends android.app.Activity {
                 String tag = obj.optString("tag");
                 if ("hello".equals(tag)) {
                     String from = obj.optString("role", "");
-                    if ("guest".equals(from) || "host".equals(from)) {
-                        setStatus("对方已进来" + (sharing ? "，正在传画面…" : "，请点「开始分享屏幕」"));
+                    if (from.equals(role)) return;   // 自己的回声，忽略
+                    if ("guest".equals(from)) {
+                        setStatus(sharing ? "对方已进入，正在传画面…" : "对方已进入，请点「② 开始分享屏幕」");
+                    } else if ("host".equals(from)) {
+                        setStatus("对方（被帮助方）已在线");
                     }
                 } else if ("peer".equals(tag)) {
                     boolean online = obj.optBoolean("online", true);
                     setStatus(online ? "对方已进入" : "对方已离开");
+                } else if ("bye".equals(tag)) {
+                    setStatus("对方已断开");
                 } else if ("cmd".equals(tag) || "tapScreen".equals(tag) || "swipeScreen".equals(tag)) {
                     if (!ControlService.isReady()) setStatus("对方在操作，但你没开无障碍，动作被忽略了");
                     ControlService.run(MainActivity.this, obj);
@@ -278,7 +306,11 @@ public class MainActivity extends android.app.Activity {
     }
 
     private void disconnect() {
-        if (signal != null) signal.stop();
+        sharing = false;
+        if (signal != null) {
+            try { signal.sendTag("bye", new JSONObject()); } catch (Throwable ignored) {}
+            signal.stop();
+        }
         signal = null;
         if (sharing) {
             stopService(new Intent(this, ShareService.class));
@@ -289,6 +321,11 @@ public class MainActivity extends android.app.Activity {
     @Override protected void onResume() {
         super.onResume();
         // 从设置页开完无障碍回来，刷新提示
+        if (statusView != null && sharing && !ShareService.isRunning()) {
+            sharing = false;
+            setStatus("屏幕分享已经停了，请重新点「开始分享屏幕」");
+            return;
+        }
         if (statusView != null && sharing) {
             setStatus(ControlService.isReady()
                     ? "无障碍已开启，对方现在可以操作你的屏幕"

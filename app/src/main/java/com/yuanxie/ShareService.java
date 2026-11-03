@@ -50,6 +50,9 @@ public class ShareService extends Service {
     private int w, h, dpi;
     private int realW, realH;
     private android.hardware.display.DisplayManager displayMgr;
+    private MediaProjection.Callback projectionCallback;
+    private volatile long lastRebuildAt = 0;
+    private volatile int failCount = 0;
     private android.hardware.display.DisplayManager.DisplayListener displayListener;
     private final AtomicBoolean alive = new AtomicBoolean(false);
     private volatile byte[] lastJpg;
@@ -92,12 +95,14 @@ public class ShareService extends Service {
         h = Math.max(2, (int) (dm.heightPixels * scale) & ~1);
         dpi = (int) (dm.densityDpi * scale);
 
-        projection.registerCallback(new MediaProjection.Callback() {
+        projectionCallback = new MediaProjection.Callback() {
             @Override public void onStop() {
-                alive.set(false);
-                stopSelf();
+                // 系统收回录制授权（旋转、锁屏、用户点了停止、切换设备等）
+                // 这里不能直接停服务，否则对方那边会永久没画面。
+                onProjectionStopped();
             }
-        }, null);
+        };
+        projection.registerCallback(projectionCallback, null);
 
         createDisplay();
 
@@ -144,9 +149,39 @@ public class ShareService extends Service {
         out.start();
 
         alive.set(true);
+        RUNNING = true;
         worker = Executors.newSingleThreadExecutor();
         worker.execute(this::loop);
         return START_STICKY;
+    }
+
+    /**
+     * 录制授权被系统收回时的处理：
+     * 1. 先通知对方「暂停了」，让对方界面显示提示而不是干等
+     * 2. 尝试重新申请授权（需要用户点一下允许）
+     * 3. 如果恢复不了，才真正停止
+     */
+    private void onProjectionStopped() {
+        alive.set(false);
+        RUNNING = false;
+        if (out != null) {
+            try {
+                org.json.JSONObject o = new org.json.JSONObject();
+                o.put("reason", "projection_stopped");
+                out.sendTag("shareStop", o);
+            } catch (Throwable ignored) {}
+        }
+        // 把界面叫到前台，让用户重新点一次「开始分享」
+        try {
+            Intent i = new Intent(this, MainActivity.class);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+            i.putExtra(MainActivity.EXTRA_RESUME_SHARE, true);
+            i.putExtra(MainActivity.EXTRA_ROOM, room);
+            startActivity(i);
+        } catch (Throwable ignored) {}
+        stopSelf();
     }
 
     private void createDisplay() {
@@ -155,13 +190,11 @@ public class ShareService extends Service {
             vd = projection.createVirtualDisplay("yuanxie", w, h, dpi,
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, null);
             if (vd == null) {
-                // 投影已被系统回收，直接停服务
-                alive.set(false);
-                stopSelf();
+                // 建不出来先记一次失败，让抓帧循环继续重试；真的没救了会由投影回调处理
+                failCount++;
             }
         } catch (Throwable t) {
-            alive.set(false);
-            stopSelf();
+            failCount++;
         }
     }
 
@@ -173,9 +206,16 @@ public class ShareService extends Service {
             WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
             wm.getDefaultDisplay().getRealMetrics(dm);
             int longSide = Math.max(dm.widthPixels, dm.heightPixels);
+            if (longSide <= 0) return;
             int nw = Math.max(2, (int) (dm.widthPixels * (double) TARGET_LONG / longSide) & ~1);
             int nh = Math.max(2, (int) (dm.heightPixels * (double) TARGET_LONG / longSide) & ~1);
-            if (nw == w && nh == h) return;   // 尺寸没变，不用动
+
+            // 注意：不能因为「算出来的尺寸一样」就跳过。
+            // 有些机型旋转时报告的尺寸会晚几百毫秒，拿到的还是旧值，
+            // 一旦跳过就再也对不上了。所以这里始终重建，用防抖避免连续触发。
+            long now = System.currentTimeMillis();
+            if (now - lastRebuildAt < 400) return;
+            lastRebuildAt = now;
 
             if (vd != null) { try { vd.release(); } catch (Throwable ignored) {} vd = null; }
             if (reader != null) { try { reader.close(); } catch (Throwable ignored) {} reader = null; }
@@ -270,11 +310,18 @@ public class ShareService extends Service {
             Bitmap cropped = (rowPadding == 0) ? raw : Bitmap.createBitmap(raw, 0, 0, w, h);
             if (cropped != raw) raw.recycle();
 
+            failCount = 0;
             ByteArrayOutputStream bos = new ByteArrayOutputStream(64 * 1024);
             cropped.compress(Bitmap.CompressFormat.JPEG, 55, bos);
             cropped.recycle();
             return bos.toByteArray();
         } catch (Throwable t) {
+            failCount++;
+            // 连续抓不到图（典型就是旋转后尺寸失配），强制重建一次
+            if (failCount >= 5) {
+                failCount = 0;
+                rebuildDisplay();
+            }
             return null;
         } finally {
             if (img != null) img.close();
@@ -298,6 +345,7 @@ public class ShareService extends Service {
 
     @Override public void onDestroy() {
         alive.set(false);
+        RUNNING = false;
         if (worker != null) worker.shutdownNow();
         try { if (worker != null) worker.awaitTermination(300, java.util.concurrent.TimeUnit.MILLISECONDS); }
         catch (InterruptedException ignored) {}
@@ -313,5 +361,10 @@ public class ShareService extends Service {
         super.onDestroy();
     }
 
-    @Override public IBinder onBind(Intent i) { return null; }
+    /** 供界面查询：分享是否还在跑 */
+    public static volatile boolean RUNNING = false;
+
+    public static boolean isRunning() { return RUNNING; }
+
+    @Override public android.os.IBinder onBind(Intent i) { return null; }
 }

@@ -112,6 +112,10 @@ public class RemoteSession extends android.app.Activity {
                     runOnUiThread(() -> {
                         if (tip != null && tip.getText().length() > 0) tip.setText("对方已在线，等待画面…");
                     });
+                } else if ("shareStop".equals(t)) {
+                    runOnUiThread(() -> {
+                        if (tip != null) tip.setText("对方暂停了屏幕分享，等他重新开始…");
+                    });
                 } else if ("peer".equals(t)) {
                     boolean online = obj.optBoolean("online", false);
                     runOnUiThread(() -> {
@@ -249,6 +253,10 @@ public class RemoteSession extends android.app.Activity {
 
     // ---------- 生命周期 ----------
 
+    @Override public void onBackPressed() {
+        finish();
+    }
+
     @Override public void onConfigurationChanged(Configuration c) {
         super.onConfigurationChanged(c);
         // 旋转时不重建界面，避免连接被断开
@@ -256,7 +264,10 @@ public class RemoteSession extends android.app.Activity {
 
     @Override protected void onDestroy() {
         if (current == this) current = null;
-        if (signal != null) signal.stop();
+        if (signal != null) {
+            try { signal.sendTag("bye", new JSONObject()); } catch (Throwable ignored) {}
+            signal.stop();
+        }
         if (showing != null && !showing.isRecycled()) showing.recycle();
         showing = null;
         super.onDestroy();
