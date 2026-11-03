@@ -131,10 +131,15 @@ public class MainActivity extends android.app.Activity {
             code.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
             code.setTextIsSelectable(true);
             code.setOnClickListener(v -> {
-                android.content.ClipboardManager cm =
-                        (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-                cm.setPrimaryClip(android.content.ClipData.newPlainText("room", room));
-                Toast.makeText(this, "已复制房间号", Toast.LENGTH_SHORT).show();
+                try {
+                    android.content.ClipboardManager cm =
+                            (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                    if (cm == null) throw new IllegalStateException();
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("room", room));
+                    Toast.makeText(this, "已复制房间号", Toast.LENGTH_SHORT).show();
+                } catch (Throwable t) {
+                    Toast.makeText(this, "复制失败，请手动记下：" + room, Toast.LENGTH_LONG).show();
+                }
             });
             root.addView(code);
             root.addView(text("点一下号码即可复制。", 13, 0xFF6E7681));
@@ -166,9 +171,17 @@ public class MainActivity extends android.app.Activity {
     }
 
     private void requestProjection() {
-        android.media.projection.MediaProjectionManager mpm =
-                (android.media.projection.MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
-        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_PROJECTION);
+        try {
+            android.media.projection.MediaProjectionManager mpm =
+                    (android.media.projection.MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+            if (mpm == null) {
+                Toast.makeText(this, "这台手机不支持屏幕分享", Toast.LENGTH_LONG).show();
+                return;
+            }
+            startActivityForResult(mpm.createScreenCaptureIntent(), REQ_PROJECTION);
+        } catch (Throwable t) {
+            Toast.makeText(this, "打不开授权弹窗，请重试", Toast.LENGTH_LONG).show();
+        }
     }
 
     @Override protected void onActivityResult(int req, int res, Intent data) {
@@ -179,10 +192,14 @@ public class MainActivity extends android.app.Activity {
             i.putExtra(ShareService.EXTRA_RESULT_CODE, res);
             i.putExtra(ShareService.EXTRA_RESULT_DATA, data);
             i.putExtra(ShareService.EXTRA_ROOM, room);
-            // 先停掉上一次的分享，避免两个虚拟屏幕同时抢画面
-            if (sharing) stopService(new Intent(this, ShareService.class));
-            startForegroundService(i);
-            sharing = true;
+            try {
+                if (sharing) stopService(new Intent(this, ShareService.class));
+                startForegroundService(i);
+                sharing = true;
+            } catch (Throwable t) {
+                sharing = false;
+                setStatus("启动屏幕分享失败：" + t.getClass().getSimpleName());
+            }
             setStatus("已开始分享，等待对方连接…" + (ControlService.isReady() ? "" : "（未开无障碍，只能看不能点）"));
         } else if (req == REQ_PROJECTION) {
             setStatus("你取消了屏幕分享");
@@ -214,7 +231,8 @@ public class MainActivity extends android.app.Activity {
 
         d.setOnShowListener(x -> d.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
                 .setOnClickListener(v -> {
-                    String r = et.getText().toString().trim().toLowerCase();
+                    String r = et.getText().toString().trim().toLowerCase()
+                            .replaceAll("[^a-z0-9]", "");
                     if (r.length() < 4) {
                         Toast.makeText(this, "房间号至少 4 位", Toast.LENGTH_SHORT).show();
                         return;

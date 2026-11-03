@@ -23,9 +23,10 @@ public class TouchOverlay {
     private static FrameLayout view;
     private static final Handler H = new Handler(Looper.getMainLooper());
     private static float dx = -1, dy = -1;
+    private static boolean failed = false;   // 加不上就不再加了
 
     private static void ensure(Context ctx) {
-        if (view != null) return;
+        if (view != null || failed) return;
         Context app = ctx.getApplicationContext();
         wm = (WindowManager) app.getSystemService(Context.WINDOW_SERVICE);
 
@@ -49,7 +50,8 @@ public class TouchOverlay {
         try {
             wm.addView(view, lp);
         } catch (Throwable t) {
-            view = null;  // 没给悬浮窗权限就静默放弃，不影响主功能
+            view = null;
+            failed = true;   // 没给悬浮窗权限就放弃，不再反复尝试
         }
     }
 

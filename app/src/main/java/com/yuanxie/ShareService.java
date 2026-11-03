@@ -150,13 +150,24 @@ public class ShareService extends Service {
     }
 
     private void createDisplay() {
-        reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3);
-        vd = projection.createVirtualDisplay("yuanxie", w, h, dpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, null);
+        try {
+            reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3);
+            vd = projection.createVirtualDisplay("yuanxie", w, h, dpi,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, null);
+            if (vd == null) {
+                // 投影已被系统回收，直接停服务
+                alive.set(false);
+                stopSelf();
+            }
+        } catch (Throwable t) {
+            alive.set(false);
+            stopSelf();
+        }
     }
 
     /** 屏幕尺寸变了（横竖屏切换、分屏），按当前真实尺寸重建虚拟屏幕。 */
-    private void rebuildDisplay() {
+    private synchronized void rebuildDisplay() {
+        if (!alive.get()) return;
         try {
             DisplayMetrics dm = new DisplayMetrics();
             WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
@@ -166,17 +177,14 @@ public class ShareService extends Service {
             int nh = Math.max(2, (int) (dm.heightPixels * (double) TARGET_LONG / longSide) & ~1);
             if (nw == w && nh == h) return;   // 尺寸没变，不用动
 
-            alive.set(false);
-            try { Thread.sleep(60); } catch (InterruptedException ignored) {}
-            if (vd != null) { vd.release(); vd = null; }
-            if (reader != null) { reader.close(); reader = null; }
+            if (vd != null) { try { vd.release(); } catch (Throwable ignored) {} vd = null; }
+            if (reader != null) { try { reader.close(); } catch (Throwable ignored) {} reader = null; }
 
             w = nw; h = nh;
             realW = dm.widthPixels;
             realH = dm.heightPixels;
             createDisplay();
             lastJpg = null;
-            alive.set(true);
         } catch (Throwable ignored) {}
     }
 
@@ -236,8 +244,10 @@ public class ShareService extends Service {
 
     private byte[] capture() {
         Image img = null;
+        ImageReader r = reader;
+        if (r == null) return null;
         try {
-            img = reader.acquireLatestImage();
+            img = r.acquireLatestImage();
             if (img == null) return null;
 
             Image.Plane plane = img.getPlanes()[0];
@@ -245,8 +255,15 @@ public class ShareService extends Service {
             int pixelStride = plane.getPixelStride();
             int rowStride = plane.getRowStride();
             int rowPadding = rowStride - pixelStride * w;
+            if (rowPadding < 0) { img.close(); img = null; return null; }
             // 抓到的图和当前设定的宽高对不上，说明屏幕尺寸变了，重建后再等下一帧
-            if (rowStride < pixelStride * w) { rebuildDisplay(); return null; }
+            if (rowStride < pixelStride * w) {
+                // 屏幕尺寸变了，重建采集（帧已确认，先关掉再重建）
+                img.close();
+                img = null;
+                rebuildDisplay();
+                return null;
+            }
 
             Bitmap raw = Bitmap.createBitmap(w + rowPadding / pixelStride, h, Bitmap.Config.ARGB_8888);
             raw.copyPixelsFromBuffer(buf);

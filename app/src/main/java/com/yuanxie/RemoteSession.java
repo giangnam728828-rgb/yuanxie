@@ -133,11 +133,17 @@ public class RemoteSession extends android.app.Activity {
     }
 
     private void decode(byte[] jpg) {
+        Bitmap bmp = null;
+        boolean handed = false;
         try {
             BitmapFactory.Options o = new BitmapFactory.Options();
-            Bitmap bmp = BitmapFactory.decodeByteArray(jpg, 0, jpg.length, o);
-            if (bmp != null) render(bmp);
-        } catch (Exception ignored) {}
+            bmp = BitmapFactory.decodeByteArray(jpg, 0, jpg.length, o);
+            if (bmp != null) { render(bmp); handed = true; }
+        } catch (Throwable t) {
+            // 坏帧丢掉，不影响后续
+        } finally {
+            if (!handed && bmp != null && !bmp.isRecycled()) bmp.recycle();
+        }
     }
 
     /** 中继在每帧前带一个 JSON 头：{"M":[真实宽,真实高],"A":0/1} */
@@ -156,10 +162,15 @@ public class RemoteSession extends android.app.Activity {
         android.widget.Toast.makeText(c, s, android.widget.Toast.LENGTH_SHORT).show();
     }
 
+    private Bitmap showing;   // 当前显示的图，换新的之前先回收旧的
+
     private void render(Bitmap bmp) {
         runOnUiThread(() -> {
-            if (screen == null) return;
+            if (screen == null) { bmp.recycle(); return; }
+            Bitmap old = showing;
+            showing = bmp;
             screen.setImageBitmap(bmp);
+            if (old != null && old != bmp && !old.isRecycled()) old.recycle();
             if (tip != null && tip.getText().length() > 0) tip.setText("");
         });
     }
@@ -224,10 +235,7 @@ public class RemoteSession extends android.app.Activity {
     private float[] norm(float x, float y) {
         if (screen == null) return null;
         int dw = frameW, dh = frameH;
-        if (dw <= 0 || dh <= 0) {
-            // 还没收到元信息，说明画面还没来，直接忽略这次操作
-            return null;
-        }
+        if (dw <= 0 || dh <= 0) return null;
         if (dw <= 0 || dh <= 0) return null;
         float vw = screen.getWidth(), vh = screen.getHeight();
         if (vw <= 0 || vh <= 0) return null;
@@ -249,6 +257,8 @@ public class RemoteSession extends android.app.Activity {
     @Override protected void onDestroy() {
         if (current == this) current = null;
         if (signal != null) signal.stop();
+        if (showing != null && !showing.isRecycled()) showing.recycle();
+        showing = null;
         super.onDestroy();
     }
 }

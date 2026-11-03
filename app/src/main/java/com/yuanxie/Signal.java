@@ -26,6 +26,7 @@ public class Signal {
     private volatile boolean running;
     /** 连上中继之前攒下的消息先存在这里，连上后补发 */
     private final java.util.Queue<String> pending = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private static final int PENDING_MAX = 20;
 
     public Signal(String room, String role, String relayBase, Listener listener) {
         this.room = room == null ? "" : room.trim().toLowerCase();
@@ -59,6 +60,7 @@ public class Signal {
         okhttp3.Request req = new okhttp3.Request.Builder().url(url()).build();
         ws = client.newWebSocket(req, new okhttp3.WebSocketListener() {
             @Override public void onOpen(okhttp3.WebSocket w, okhttp3.Response r) {
+                retry = 0;
                 String s;
                 while ((s = pending.poll()) != null) {
                     try { w.send(s); } catch (Exception ignored) {}
@@ -79,13 +81,13 @@ public class Signal {
             }
 
             @Override public void onFailure(okhttp3.WebSocket w, Throwable t, okhttp3.Response r) {
-                if (!running) return;
+                if (!running || ws != w) return;
                 if (listener != null) listener.onClosed("连接断开，正在重连…");
                 reconnectLater();
             }
 
             @Override public void onClosed(okhttp3.WebSocket w, int code, String reason) {
-                if (!running) return;
+                if (!running || ws != w) return;
                 if (listener != null) listener.onClosed("连接已关闭，正在重连…");
                 reconnectLater();
             }
@@ -120,9 +122,15 @@ public class Signal {
         if (rs != null && o.has("M")) rs.setMeta(o);
     }
 
+    private volatile int retry = 0;
+
     private void reconnectLater() {
+        if (!running) return;
+        // 指数退避：2s, 4s, 8s…最多 30s，避免断网时疯狂重连耗电
+        retry = Math.min(retry + 1, 5);
+        long delay = Math.min(30000L, 2000L * (1L << (retry - 1)));
         new Thread(() -> {
-            try { Thread.sleep(2000); } catch (InterruptedException ignored) {}
+            try { Thread.sleep(delay); } catch (InterruptedException ignored) {}
             if (running) connect();
         }).start();
     }
@@ -130,11 +138,14 @@ public class Signal {
     public void send(JSONObject o) {
         String s = o.toString();
         okhttp3.WebSocket w = ws;
-        if (w == null) { pending.add(s); return; }
+        if (w == null) {
+            if (pending.size() < PENDING_MAX) pending.add(s);
+            return;
+        }
         try {
-            if (!w.send(s)) pending.add(s);
+            if (!w.send(s) && pending.size() < PENDING_MAX) pending.add(s);
         } catch (Exception e) {
-            pending.add(s);
+            if (pending.size() < PENDING_MAX) pending.add(s);
         }
     }
 
@@ -159,6 +170,7 @@ public class Signal {
 
     public void stop() {
         running = false;
+        pending.clear();
         okhttp3.WebSocket w = ws;
         ws = null;
         try { if (w != null) w.close(1000, "bye"); } catch (Exception ignored) {}
