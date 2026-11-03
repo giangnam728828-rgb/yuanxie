@@ -12,8 +12,6 @@ android {
         targetSdk 34
         versionCode 1
         versionName "1.0"
-        // 中继地址，改这里就能换服务器，不用改代码
-        resValue "string", "relay_base", (project.findProperty("relayBase") ?: "wss://yuanxie-relay.YOUR-SUBDOMAIN.workers.dev")
     }
 
     buildTypes {

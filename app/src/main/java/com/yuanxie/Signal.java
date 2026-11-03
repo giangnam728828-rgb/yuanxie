@@ -142,15 +142,20 @@ public class Signal {
         try {
             JSONObject o = new JSONObject(payload.toString());
             o.put("tag", tag);
+            o.put("role", myRole);
             send(o);
         } catch (Exception ignored) {}
     }
 
+    /** 发送一帧画面；还没连上就丢弃（画面不需要排队，旧帧没意义）。 */
     public void sendBytes(byte[] data) {
         okhttp3.WebSocket w = ws;
         if (w == null || data == null || data.length == 0) return;
         try { w.send(okio.ByteString.of(data)); } catch (Exception ignored) {}
     }
+
+    /** 判断当前是否真的连上了中继，供界面显示用。 */
+    public boolean connected() { return ws != null; }
 
     public void stop() {
         running = false;

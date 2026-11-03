@@ -237,7 +237,10 @@ public class MainActivity extends android.app.Activity {
             @Override public void onMessage(JSONObject obj) {
                 String tag = obj.optString("tag");
                 if ("hello".equals(tag)) {
-                    // 自己发出去的回声，忽略
+                    String from = obj.optString("role", "");
+                    if ("guest".equals(from) || "host".equals(from)) {
+                        setStatus("对方已进来" + (sharing ? "，正在传画面…" : "，请点「开始分享屏幕」"));
+                    }
                 } else if ("peer".equals(tag)) {
                     boolean online = obj.optBoolean("online", true);
                     setStatus(online ? "对方已进入" : "对方已离开");
