@@ -105,7 +105,7 @@ public class ShareService extends Service {
                     ControlService.runScreenSpace(ShareService.this, obj, tag.startsWith("swipe"));
                     TouchOverlay.dot(ShareService.this, obj.optDouble("x", 0), obj.optDouble("y", 0));
                 } else if ("back".equals(tag)) {
-                    TouchOverlay.pressBack(ShareService.this);
+                    ControlService.pressBack();
                 } else if ("home".equals(tag)) {
                     Intent h = new Intent(Intent.ACTION_MAIN);
                     h.addCategory(Intent.CATEGORY_HOME);
