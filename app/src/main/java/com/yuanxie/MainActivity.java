@@ -179,6 +179,8 @@ public class MainActivity extends android.app.Activity {
             i.putExtra(ShareService.EXTRA_RESULT_CODE, res);
             i.putExtra(ShareService.EXTRA_RESULT_DATA, data);
             i.putExtra(ShareService.EXTRA_ROOM, room);
+            // 先停掉上一次的分享，避免两个虚拟屏幕同时抢画面
+            if (sharing) stopService(new Intent(this, ShareService.class));
             startForegroundService(i);
             sharing = true;
             setStatus("已开始分享，等待对方连接…" + (ControlService.isReady() ? "" : "（未开无障碍，只能看不能点）"));
@@ -244,8 +246,12 @@ public class MainActivity extends android.app.Activity {
                 } else if ("peer".equals(tag)) {
                     boolean online = obj.optBoolean("online", true);
                     setStatus(online ? "对方已进入" : "对方已离开");
-                } else if ("cmd".equals(tag)) {
+                } else if ("cmd".equals(tag) || "tapScreen".equals(tag) || "swipeScreen".equals(tag)) {
+                    if (!ControlService.isReady()) setStatus("对方在操作，但你没开无障碍，动作被忽略了");
                     ControlService.run(MainActivity.this, obj);
+                } else if ("back".equals(tag)) {
+                    if (!ControlService.isReady()) setStatus("对方按了返回键，但你没开无障碍");
+                    ControlService.pressBack();
                 }
             }
             @Override public void onClosed(String why) { setStatus(why); }
@@ -259,6 +265,16 @@ public class MainActivity extends android.app.Activity {
         if (sharing) {
             stopService(new Intent(this, ShareService.class));
             sharing = false;
+        }
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        // 从设置页开完无障碍回来，刷新提示
+        if (statusView != null && sharing) {
+            setStatus(ControlService.isReady()
+                    ? "无障碍已开启，对方现在可以操作你的屏幕"
+                    : "无障碍没开，对方只能看不能点");
         }
     }
 

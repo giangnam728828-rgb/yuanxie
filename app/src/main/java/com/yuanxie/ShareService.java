@@ -49,6 +49,8 @@ public class ShareService extends Service {
     private String room;
     private int w, h, dpi;
     private int realW, realH;
+    private android.hardware.display.DisplayManager displayMgr;
+    private android.hardware.display.DisplayManager.DisplayListener displayListener;
     private final AtomicBoolean alive = new AtomicBoolean(false);
     private volatile byte[] lastJpg;
     private long lastSentAt;
@@ -59,7 +61,11 @@ public class ShareService extends Service {
     private static final long MIN_INTERVAL_MS = 90;
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent == null) return START_NOT_STICKY;
+        if (intent == null) {
+            // 被系统回收后重启：MediaProjection 的授权已经失效，无法静默恢复
+            stopSelf();
+            return START_NOT_STICKY;
+        }
 
         startForegroundSelf();
 
@@ -87,12 +93,32 @@ public class ShareService extends Service {
         dpi = (int) (dm.densityDpi * scale);
 
         projection.registerCallback(new MediaProjection.Callback() {
-            @Override public void onStop() { stopSelf(); }
+            @Override public void onStop() {
+                alive.set(false);
+                stopSelf();
+            }
         }, null);
 
-        reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3);
-        vd = projection.createVirtualDisplay("yuanxie", w, h, dpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, null);
+        createDisplay();
+
+        // 旋转/折叠屏变化时重建，否则抓帧会一直失败
+        try {
+            android.hardware.display.DisplayManager dmg =
+                    (android.hardware.display.DisplayManager) getSystemService(DISPLAY_SERVICE);
+            if (dmg != null) {
+                displayListener = new android.hardware.display.DisplayManager.DisplayListener() {
+                    @Override public void onDisplayAdded(int id) {}
+                    @Override public void onDisplayRemoved(int id) {}
+                    @Override public void onDisplayChanged(int id) {
+                        if (id == android.view.Display.DEFAULT_DISPLAY) {
+                            new Thread(ShareService.this::rebuildDisplay).start();
+                        }
+                    }
+                };
+                dmg.registerDisplayListener(displayListener, null);
+                displayMgr = dmg;
+            }
+        } catch (Throwable ignored) {}
 
         out = new Signal(room, "host", RelayConfig.base(this), new Signal.Listener() {
             @Override public void onOpen() {}
@@ -121,6 +147,37 @@ public class ShareService extends Service {
         worker = Executors.newSingleThreadExecutor();
         worker.execute(this::loop);
         return START_STICKY;
+    }
+
+    private void createDisplay() {
+        reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3);
+        vd = projection.createVirtualDisplay("yuanxie", w, h, dpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, null);
+    }
+
+    /** 屏幕尺寸变了（横竖屏切换、分屏），按当前真实尺寸重建虚拟屏幕。 */
+    private void rebuildDisplay() {
+        try {
+            DisplayMetrics dm = new DisplayMetrics();
+            WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+            wm.getDefaultDisplay().getRealMetrics(dm);
+            int longSide = Math.max(dm.widthPixels, dm.heightPixels);
+            int nw = Math.max(2, (int) (dm.widthPixels * (double) TARGET_LONG / longSide) & ~1);
+            int nh = Math.max(2, (int) (dm.heightPixels * (double) TARGET_LONG / longSide) & ~1);
+            if (nw == w && nh == h) return;   // 尺寸没变，不用动
+
+            alive.set(false);
+            try { Thread.sleep(60); } catch (InterruptedException ignored) {}
+            if (vd != null) { vd.release(); vd = null; }
+            if (reader != null) { reader.close(); reader = null; }
+
+            w = nw; h = nh;
+            realW = dm.widthPixels;
+            realH = dm.heightPixels;
+            createDisplay();
+            lastJpg = null;
+            alive.set(true);
+        } catch (Throwable ignored) {}
     }
 
     private void startForegroundSelf() {
@@ -188,6 +245,8 @@ public class ShareService extends Service {
             int pixelStride = plane.getPixelStride();
             int rowStride = plane.getRowStride();
             int rowPadding = rowStride - pixelStride * w;
+            // 抓到的图和当前设定的宽高对不上，说明屏幕尺寸变了，重建后再等下一帧
+            if (rowStride < pixelStride * w) { rebuildDisplay(); return null; }
 
             Bitmap raw = Bitmap.createBitmap(w + rowPadding / pixelStride, h, Bitmap.Config.ARGB_8888);
             raw.copyPixelsFromBuffer(buf);
@@ -223,6 +282,13 @@ public class ShareService extends Service {
     @Override public void onDestroy() {
         alive.set(false);
         if (worker != null) worker.shutdownNow();
+        try { if (worker != null) worker.awaitTermination(300, java.util.concurrent.TimeUnit.MILLISECONDS); }
+        catch (InterruptedException ignored) {}
+        try {
+            if (displayMgr != null && displayListener != null) {
+                displayMgr.unregisterDisplayListener(displayListener);
+            }
+        } catch (Throwable ignored) {}
         if (vd != null) vd.release();
         if (reader != null) reader.close();
         if (projection != null) projection.stop();

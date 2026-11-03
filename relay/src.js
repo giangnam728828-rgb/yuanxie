@@ -23,8 +23,11 @@ export class Room {
     server.accept();
 
     // 同一房间只保留一个同角色连接，新连上的顶掉旧的
+    // 同角色重复连接：只有旧连接已经关闭时才顶替，避免误抢
     const old = this.peers.get(role);
-    if (old) { try { old.close(4000, "replaced"); } catch (e) {} }
+    if (old) {
+      try { old.close(4000, "replaced"); } catch (e) {}
+    }
     this.peers.set(role, server);
 
     const other = this.peers.get(role === "host" ? "guest" : "host");

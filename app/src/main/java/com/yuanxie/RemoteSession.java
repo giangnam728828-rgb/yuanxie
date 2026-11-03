@@ -60,8 +60,8 @@ public class RemoteSession extends android.app.Activity {
         root.setBackgroundColor(Color.BLACK);
 
         screen = new ImageView(this);
+        // FIT_CENTER：等比缩放居中，两侧可能留黑边，和下面的坐标换算一致
         screen.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        // 画面等比缩放时边缘可能露出黑边，触摸事件依旧由 ImageView 接收
         screen.setAdjustViewBounds(false);
         root.addView(screen, new FrameLayout.LayoutParams(-1, -1));
         screen.setOnTouchListener(this::onTouch);
@@ -103,12 +103,20 @@ public class RemoteSession extends android.app.Activity {
     private void connect() {
         signal = new Signal(room, "guest", RelayConfig.base(this), new Signal.Listener() {
             @Override public void onOpen() {
-                runOnUiThread(() -> { if (tip != null) tip.setText("已连上房间，等待画面…"); });
+                signal.sendTag("hello", new JSONObject());
+                runOnUiThread(() -> { if (tip != null) tip.setText("已连上房间，等待对方开始分享…"); });
             }
             @Override public void onMessage(JSONObject obj) {
                 String t = obj.optString("t", obj.optString("tag"));
-                if ("peer".equals(t) && obj.optBoolean("online", false)) {
-                    runOnUiThread(() -> { if (tip != null && tip.getText().length() > 0) tip.setText("对方在线，等待画面…"); });
+                if ("hello".equals(t)) {
+                    runOnUiThread(() -> {
+                        if (tip != null && tip.getText().length() > 0) tip.setText("对方已在线，等待画面…");
+                    });
+                } else if ("peer".equals(t)) {
+                    boolean online = obj.optBoolean("online", false);
+                    runOnUiThread(() -> {
+                        if (tip != null) tip.setText(online ? "对方已在线，等待画面…" : "对方已离线");
+                    });
                 }
             }
             @Override public void onClosed(String why) {
@@ -217,10 +225,8 @@ public class RemoteSession extends android.app.Activity {
         if (screen == null) return null;
         int dw = frameW, dh = frameH;
         if (dw <= 0 || dh <= 0) {
-            // 还没收到元信息，退化为用当前画面尺寸
-            if (screen.getDrawable() == null) return null;
-            dw = screen.getDrawable().getIntrinsicWidth();
-            dh = screen.getDrawable().getIntrinsicHeight();
+            // 还没收到元信息，说明画面还没来，直接忽略这次操作
+            return null;
         }
         if (dw <= 0 || dh <= 0) return null;
         float vw = screen.getWidth(), vh = screen.getHeight();
