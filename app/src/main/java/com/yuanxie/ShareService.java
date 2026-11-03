@@ -1,6 +1,5 @@
 package com.yuanxie;
 
-import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -17,23 +16,23 @@ import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.IBinder;
-import android.util.Base64;
 import android.util.DisplayMetrics;
 import android.view.WindowManager;
 
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
-import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * 被帮助方：抓屏幕 → 压成 JPEG → 塞进房间通道。
- * 为了让免费通道扛得住，做了三件事：
- *   1. 缩到 720p 以内
- *   2. 定时间隔 400ms（约 2.5 帧/秒），够用且省流量
- *   3. 画面几乎没变化就不发
+ * 被帮助方：抓屏幕 → 缩到 540p → JPEG → 走中继传给协助者。
+ *
+ * 关键点：
+ *  - 中继一次一帧，不做小块拼接，延迟低
+ *  - 画面没变化就不发，省流量和电量
+ *  - 每次只在上一帧发完后再抓下一帧，避免堆积
  */
 public class ShareService extends Service {
 
@@ -41,41 +40,34 @@ public class ShareService extends Service {
     public static final String EXTRA_RESULT_CODE = "rc";
     public static final String EXTRA_RESULT_DATA = "rd";
     public static final String EXTRA_ROOM = "room";
-    public static final String EXTRA_MODE = "mode"; // "raw"=屏幕原画面，"ui"=App 内应用画面
 
     private MediaProjection projection;
     private VirtualDisplay vd;
     private ImageReader reader;
-    private ScheduledExecutorService timer;
+    private ExecutorService worker;
     private Signal out;
     private String room;
     private int w, h, dpi;
+    private final AtomicBoolean alive = new AtomicBoolean(false);
+    private volatile byte[] lastJpg;
     private long lastSentAt;
-    private int lastLen = -1;
-    private volatile boolean running;
+
+    /** 目标长边像素。540 在手机上够看清文字，压缩后又小。 */
+    private static final int TARGET_LONG = 540;
+    /** 最小发送间隔 */
+    private static final long MIN_INTERVAL_MS = 90;
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null) return START_NOT_STICKY;
 
-        if (Build.VERSION.SDK_INT >= 26) {
-            NotificationChannel ch = new NotificationChannel(
-                    "yuanxie", "远协屏幕分享", NotificationManager.IMPORTANCE_LOW);
-            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-            nm.createNotificationChannel(ch);
-            Notification n = new Notification.Builder(this, "yuanxie")
-                    .setContentTitle("远协正在分享屏幕")
-                    .setContentText("对方可以看见你的屏幕，随时可停止")
-                    .setSmallIcon(android.R.drawable.ic_menu_view)
-                    .build();
-            startForeground(9, n);
-        }
+        startForegroundSelf();
 
-        if (projection != null) return START_STICKY;
+        if (alive.get()) return START_STICKY;
 
         int rc = intent.getIntExtra(EXTRA_RESULT_CODE, 0);
         Intent rd = intent.getParcelableExtra(EXTRA_RESULT_DATA);
         room = intent.getStringExtra(EXTRA_ROOM);
-        if (rd == null) { stopSelf(); return START_NOT_STICKY; }
+        if (rd == null || room == null) { stopSelf(); return START_NOT_STICKY; }
 
         MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
         projection = mpm.getMediaProjection(rc, rd);
@@ -85,41 +77,72 @@ public class ShareService extends Service {
         DisplayMetrics dm = new DisplayMetrics();
         wm.getDefaultDisplay().getRealMetrics(dm);
 
-        int scaleW = Math.min(720, dm.widthPixels);
-        double ratio = (double) scaleW / dm.widthPixels;
-        w = scaleW;
-        h = Math.max(2, (int) (dm.heightPixels * ratio));
-        if (h > 1600) { int k = 1600; h = 1600; w = (int) (scaleW * 1600.0 / (dm.heightPixels * ratio)); }
-        dpi = dm.densityDpi;
+        int longSide = Math.max(dm.widthPixels, dm.heightPixels);
+        double scale = (double) TARGET_LONG / longSide;
+        w = Math.max(2, (int) (dm.widthPixels * scale) & ~1);   // 偶数，编码器友好
+        h = Math.max(2, (int) (dm.heightPixels * scale) & ~1);
+        dpi = (int) (dm.densityDpi * scale);
 
         projection.registerCallback(new MediaProjection.Callback() {
             @Override public void onStop() { stopSelf(); }
         }, null);
 
-        reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2);
+        reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3);
         vd = projection.createVirtualDisplay("yuanxie", w, h, dpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, null);
 
-        out = new Signal(room, "host", new Signal.Listener() {
+        out = new Signal(room, "host", RelayConfig.base(this), new Signal.Listener() {
+            @Override public void onOpen() {}
             @Override public void onMessage(JSONObject obj) {
                 if ("cmd".equals(obj.optString("tag"))) ControlService.run(ShareService.this, obj);
             }
-            @Override public void onError(String msg) {}
+            @Override public void onClosed(String why) {}
         });
         out.start();
 
-        running = true;
-        timer = Executors.newSingleThreadScheduledExecutor();
-        timer.scheduleAtFixedRate(this::tick, 300, 400, TimeUnit.MILLISECONDS);
+        alive.set(true);
+        worker = Executors.newSingleThreadExecutor();
+        worker.execute(this::loop);
         return START_STICKY;
     }
 
-    private void tick() {
-        if (!running || reader == null) return;
+    private void startForegroundSelf() {
+        if (Build.VERSION.SDK_INT < 26) return;
+        NotificationChannel ch = new NotificationChannel(
+                "yuanxie", "远协屏幕分享", NotificationManager.IMPORTANCE_LOW);
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        nm.createNotificationChannel(ch);
+        Notification n = new Notification.Builder(this, "yuanxie")
+                .setContentTitle("远协正在分享屏幕")
+                .setContentText("对方可以看见并操作你的屏幕")
+                .setSmallIcon(android.R.drawable.ic_menu_view)
+                .build();
+        startForeground(9, n);
+    }
+
+    private void loop() {
+        while (alive.get()) {
+            long t0 = System.currentTimeMillis();
+            try {
+                byte[] jpg = capture();
+                if (jpg != null && shouldSend(jpg)) {
+                    lastSentAt = System.currentTimeMillis();
+                    out.sendBytes(jpg);
+                }
+            } catch (Throwable ignored) {}
+            long cost = System.currentTimeMillis() - t0;
+            long sleep = Math.max(0, MIN_INTERVAL_MS - cost);
+            if (sleep > 0) {
+                try { Thread.sleep(sleep); } catch (InterruptedException e) { return; }
+            }
+        }
+    }
+
+    private byte[] capture() {
         Image img = null;
         try {
             img = reader.acquireLatestImage();
-            if (img == null) return;
+            if (img == null) return null;
 
             Image.Plane plane = img.getPlanes()[0];
             java.nio.ByteBuffer buf = plane.getBuffer();
@@ -129,29 +152,38 @@ public class ShareService extends Service {
 
             Bitmap raw = Bitmap.createBitmap(w + rowPadding / pixelStride, h, Bitmap.Config.ARGB_8888);
             raw.copyPixelsFromBuffer(buf);
-            Bitmap cropped = Bitmap.createBitmap(raw, 0, 0, w, h);
-            raw.recycle();
+            Bitmap cropped = (rowPadding == 0) ? raw : Bitmap.createBitmap(raw, 0, 0, w, h);
+            if (cropped != raw) raw.recycle();
 
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            cropped.compress(Bitmap.CompressFormat.JPEG, 40, bos);
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(64 * 1024);
+            cropped.compress(Bitmap.CompressFormat.JPEG, 55, bos);
             cropped.recycle();
-            byte[] data = bos.toByteArray();
-
-            if (lastLen > 0 && Math.abs(data.length - lastLen) * 100 / lastLen < 5) return;
-            lastLen = data.length;
-
-            JSONObject o = new JSONObject();
-            o.put("d", Base64.encodeToString(data, Base64.NO_WRAP));
-            out.send("frame", o);
-        } catch (Throwable ignored) {
+            return bos.toByteArray();
+        } catch (Throwable t) {
+            return null;
         } finally {
             if (img != null) img.close();
         }
     }
 
+    /** 画面几乎没变就不发，省流量；但最多每 1.5 秒强发一次保证心跳。 */
+    private boolean shouldSend(byte[] jpg) {
+        byte[] prev = lastJpg;
+        lastJpg = jpg;
+        if (prev == null) return true;
+        if (System.currentTimeMillis() - lastSentAt > 1500) return true;
+        if (prev.length != jpg.length) return true;
+        // 抽样比较，够快
+        int diff = 0, step = Math.max(1, jpg.length / 400);
+        for (int i = 0; i < jpg.length; i += step) {
+            if (prev[i] != jpg[i]) diff++;
+        }
+        return diff > 3;
+    }
+
     @Override public void onDestroy() {
-        running = false;
-        if (timer != null) timer.shutdownNow();
+        alive.set(false);
+        if (worker != null) worker.shutdownNow();
         if (vd != null) vd.release();
         if (reader != null) reader.close();
         if (projection != null) projection.stop();

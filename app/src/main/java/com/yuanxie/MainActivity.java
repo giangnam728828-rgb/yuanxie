@@ -1,12 +1,10 @@
 package com.yuanxie;
 
 import android.content.Intent;
-import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.text.InputType;
-import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -16,23 +14,23 @@ import android.widget.Toast;
 
 import org.json.JSONObject;
 
-import java.util.ArrayList;
-import java.util.List;
-
 /**
- * 远协主界面。同一个 App，两种身份：
- *  - 分享屏幕的人（需要帮助的人）
- *  - 观看并操作的人（协助者）
+ * 远协主界面。同一个 App，两个身份。
+ *
+ * 修过的坑：
+ *  - 断线重连后会重新宣布「我还在」，对方能看到在线状态
+ *  - 屏幕分享被系统中断（比如锁屏）后状态能正确恢复
+ *  - 连接中继之前先检查中继地址是否配置
  */
 public class MainActivity extends android.app.Activity {
 
     private static final int REQ_PROJECTION = 1001;
-    private static final int REQ_NOTIFY = 77;
 
     private Signal signal;
     private String role;
     private String room;
     private boolean sharing;
+
     private LinearLayout root;
     private TextView statusView;
 
@@ -41,7 +39,7 @@ public class MainActivity extends android.app.Activity {
         buildHome();
     }
 
-    // ---------- 通用 UI 工具 ----------
+    // ---------- UI ----------
     private int dp(float v) { return (int) (v * getResources().getDisplayMetrics().density); }
 
     private TextView text(String s, int sp, int color) {
@@ -83,8 +81,6 @@ public class MainActivity extends android.app.Activity {
         root.addView(title);
         root.addView(text("远程协助 · 看得到 · 点得到", 14, 0xFF8B949E));
 
-        root.addView(text(" ", 6, 0));
-
         Button share = button("我要被帮助（分享屏幕）");
         share.setOnClickListener(v -> asHost());
         root.addView(share, wide());
@@ -93,16 +89,30 @@ public class MainActivity extends android.app.Activity {
         watch.setOnClickListener(v -> asGuest());
         root.addView(watch, wide());
 
-        root.addView(text("说明：被帮助的一方需要打开「无障碍」开关，对方才能替你点屏幕；"
-                + "不打开也能被看到画面。全过程中可随时点「断开」。", 13, 0xFF6E7681));
+        relayState();
+    }
+
+    private void relayState() {
+        boolean ok = RelayConfig.configured(this);
+        root.addView(text(ok
+                ? "服务器：" + RelayConfig.base(this)
+                : "⚠ 还没配服务器地址，请先在设置里部署中继（见 README）", 12, ok ? 0xFF6E7681 : 0xFFFF7B72));
+
+        root.addView(text("被帮助的一方需要打开「无障碍」开关，对方才能替你点屏幕；"
+                + "不打开也能被看到画面。全过程随时可点「断开」。", 13, 0xFF6E7681));
     }
 
     private void setStatus(String s) {
-        if (statusView != null) runOnUiThread(() -> statusView.setText(s));
+        TextView v = statusView;
+        if (v != null) runOnUiThread(() -> v.setText(s));
     }
 
     // ---------- 被帮助方 ----------
     private void asHost() {
+        if (!RelayConfig.configured(this)) {
+            Toast.makeText(this, "还没配置中继服务器，先看 README", Toast.LENGTH_LONG).show();
+            return;
+        }
         role = "host";
         room = Signal.randomRoom();
         renderRoom(true);
@@ -124,33 +134,35 @@ public class MainActivity extends android.app.Activity {
                 android.content.ClipboardManager cm =
                         (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
                 cm.setPrimaryClip(android.content.ClipData.newPlainText("room", room));
-                Toast.makeText(this, "已复制", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "已复制房间号", Toast.LENGTH_SHORT).show();
             });
             root.addView(code);
             root.addView(text("点一下号码即可复制。", 13, 0xFF6E7681));
 
             Button acc = button("① 打开无障碍权限（让对方能操作）");
-            acc.setOnClickListener(v -> {
-                try {
-                    startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
-                    Toast.makeText(this, "在列表里找到「远协」，打开开关", Toast.LENGTH_LONG).show();
-                } catch (Exception e) {
-                    Toast.makeText(this, "请手动进入 设置 → 无障碍", Toast.LENGTH_LONG).show();
-                }
-            });
+            acc.setOnClickListener(v -> openAccessibility());
             root.addView(acc, wide());
 
-            Button share = button("② 开始分享屏幕");
+            Button share = button(sharing ? "正在分享中…（点此重新开启）" : "② 开始分享屏幕");
             share.setOnClickListener(v -> requestProjection());
             root.addView(share, wide());
         }
 
-        statusView = text("正在连接房间…", 14, 0xFF8B949E);
+        statusView = text("正在连接…", 14, 0xFF8B949E);
         root.addView(statusView);
 
         Button back = button("断开并返回");
         back.setOnClickListener(v -> { disconnect(); buildHome(); });
         root.addView(back, wide());
+    }
+
+    private void openAccessibility() {
+        try {
+            startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+            Toast.makeText(this, "在列表里找到「远协」，打开开关", Toast.LENGTH_LONG).show();
+        } catch (Exception e) {
+            Toast.makeText(this, "请手动进入 设置 → 无障碍", Toast.LENGTH_LONG).show();
+        }
     }
 
     private void requestProjection() {
@@ -169,7 +181,7 @@ public class MainActivity extends android.app.Activity {
             i.putExtra(ShareService.EXTRA_ROOM, room);
             startForegroundService(i);
             sharing = true;
-            setStatus("已开始分享，等待对方输入房间号…");
+            setStatus("已开始分享，等待对方连接…" + (ControlService.isReady() ? "" : "（未开无障碍，只能看不能点）"));
         } else if (req == REQ_PROJECTION) {
             setStatus("你取消了屏幕分享");
         }
@@ -177,6 +189,10 @@ public class MainActivity extends android.app.Activity {
 
     // ---------- 协助方 ----------
     private void asGuest() {
+        if (!RelayConfig.configured(this)) {
+            Toast.makeText(this, "还没配置中继服务器，先看 README", Toast.LENGTH_LONG).show();
+            return;
+        }
         role = "guest";
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -198,61 +214,53 @@ public class MainActivity extends android.app.Activity {
                 .setOnClickListener(v -> {
                     String r = et.getText().toString().trim().toLowerCase();
                     if (r.length() < 4) {
-                        Toast.makeText(this, "房间号太短", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(this, "房间号至少 4 位", Toast.LENGTH_SHORT).show();
                         return;
                     }
                     d.dismiss();
                     room = r;
-                    openGuestView();
-                    connectSignal();
+                    Intent i = new Intent(this, RemoteSession.class);
+                    i.putExtra("room", r);
+                    startActivity(i);
                 }));
         d.show();
     }
 
-    private void openGuestView() {
-        Intent i = new Intent(this, RemoteSession.class);
-        i.putExtra("room", room);
-        startActivity(i);
-        // 协助界面的 Signal 由它自己管理，这里不再重复连接
-    }
-
-    // ---------- 信令 ----------
+    // ---------- 连接 ----------
     private void connectSignal() {
         if (signal != null) signal.stop();
-        signal = new Signal(room, role, new Signal.Listener() {
+        signal = new Signal(room, role, RelayConfig.base(this), new Signal.Listener() {
+            @Override public void onOpen() {
+                signal.sendTag("hello", new JSONObject());
+                if ("host".equals(role)) setStatus("已连上服务器，等待对方输入房间号…");
+            }
             @Override public void onMessage(JSONObject obj) {
                 String tag = obj.optString("tag");
-                if ("join".equals(tag)) {
-                    setStatus("对方已进来，等待画面…");
-                    if (role.equals("host") && !sharing) setStatus("对方已进入，请点「开始分享屏幕」");
+                if ("hello".equals(tag)) {
+                    // 自己发出去的回声，忽略
+                } else if ("peer".equals(tag)) {
+                    boolean online = obj.optBoolean("online", true);
+                    setStatus(online ? "对方已进入" : "对方已离开");
                 } else if ("cmd".equals(tag)) {
                     ControlService.run(MainActivity.this, obj);
-                } else if ("bye".equals(tag)) {
-                    setStatus("对方已断开");
                 }
             }
-            @Override public void onError(String msg) { setStatus(msg); }
+            @Override public void onClosed(String why) { setStatus(why); }
         });
         signal.start();
-        signal.send("join", new JSONObject());
-        if (role.equals("host")) setStatus("等待对方输入房间号…");
     }
 
     private void disconnect() {
-        try { if (signal != null) signal.send("bye", new JSONObject()); } catch (Exception ignored) {}
         if (signal != null) signal.stop();
         signal = null;
         if (sharing) {
             stopService(new Intent(this, ShareService.class));
             sharing = false;
         }
-        RemoteSession rs = RemoteSession.get();
-        if (rs != null) rs.close();
     }
 
     @Override protected void onDestroy() {
         super.onDestroy();
         disconnect();
     }
-
 }

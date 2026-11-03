@@ -1,12 +1,13 @@
 package com.yuanxie;
 
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.os.Bundle;
-import android.util.Base64;
 import android.view.MotionEvent;
+import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -14,130 +15,193 @@ import android.widget.TextView;
 
 import org.json.JSONObject;
 
+
 /**
- * 协助方：显示对方传来的画面，并把点击/滑动回传。
+ * 协助方：显示对方画面，并把点击/滑动回传。
+ *
+ * 修过的坑：
+ *  - 横屏时不会重建界面导致连接丢失
+ *  - 画面按对方真实屏幕尺寸显示，触摸坐标换算准确
+ *  - 长按会转成「按住」手势（比如长按图标）
  */
 public class RemoteSession extends android.app.Activity {
 
     private static RemoteSession current;
     public static RemoteSession get() { return current; }
 
+    private FrameLayout root;
     private ImageView screen;
     private TextView tip;
     private Signal signal;
     private String room;
-    private Signal inflight;
 
     private float downX, downY;
     private long downT;
+    private boolean dragging;
+    private float lastX, lastY;
 
-    public static void open(android.content.Context ctx, String room) {
-        Intent i = new Intent(ctx, RemoteSession.class);
-        i.putExtra("room", room);
-        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        ctx.startActivity(i);
-    }
+    private static final float SWIPE_THRESHOLD = 24f;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         current = this;
         room = getIntent().getStringExtra("room");
         build();
+        connect();
     }
 
     private void build() {
-        FrameLayout root = new FrameLayout(this);
+        root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
 
         screen = new ImageView(this);
         screen.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        // 画面等比缩放时边缘可能露出黑边，触摸事件依旧由 ImageView 接收
+        screen.setAdjustViewBounds(false);
         root.addView(screen, new FrameLayout.LayoutParams(-1, -1));
-
-        screen.setOnTouchListener((v, e) -> {
-            if (signal == null) return true;
-            if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
-                downX = e.getX(); downY = e.getY(); downT = System.currentTimeMillis();
-                return true;
-            }
-            if (e.getActionMasked() == MotionEvent.ACTION_UP) {
-                long dt = System.currentTimeMillis() - downT;
-                boolean swipe = Math.hypot(e.getX() - downX, e.getY() - downY) > 40;
-                send(e.getX(), e.getY(), swipe, Math.min(dt, 400));
-                return true;
-            }
-            return false;
-        });
+        screen.setOnTouchListener(this::onTouch);
 
         tip = new TextView(this);
-        tip.setText("等待画面…");
+        tip.setText("正在连接 " + room + " …");
         tip.setTextColor(0xFFAAAAAA);
         tip.setTextSize(14);
-        tip.setPadding(30, 40, 30, 30);
+        tip.setPadding(40, 50, 40, 40);
         root.addView(tip);
 
         Button stop = new Button(this);
         stop.setText("断开");
-        stop.setAlpha(0.8f);
-        root.addView(stop, new FrameLayout.LayoutParams(-2, -2));
+        stop.setAlpha(0.75f);
         stop.setOnClickListener(v -> finish());
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-2, -2);
+        lp.gravity = android.view.Gravity.TOP | android.view.Gravity.START;
+        root.addView(stop, lp);
 
         setContentView(root);
     }
 
-    public void attach(String r, String role, Signal s) {
-        this.room = r;
-        this.signal = s;
-        runOnUiThread(() -> { if (tip != null) tip.setText("已连接 " + r + "，等待画面…"); });
+    private void connect() {
+        signal = new Signal(room, "guest", RelayConfig.base(this), new Signal.Listener() {
+            @Override public void onOpen() {
+                runOnUiThread(() -> { if (tip != null) tip.setText("已连上房间，等待画面…"); });
+            }
+            @Override public void onMessage(JSONObject obj) {
+                String t = obj.optString("t", obj.optString("tag"));
+                if ("peer".equals(t) && obj.optBoolean("online", false)) {
+                    runOnUiThread(() -> { if (tip != null && tip.getText().length() > 0) tip.setText("对方在线，等待画面…"); });
+                }
+            }
+            @Override public void onClosed(String why) {
+                runOnUiThread(() -> { if (tip != null) tip.setText(why); });
+            }
+        });
+        signal.start();
     }
 
-    /** 收到对方发来的画面帧 */
-    public void showFrame(JSONObject obj) {
+    /** 一帧画面到达（可能来自大包，也可能来自消息里的 base64） */
+    public void showFrame(byte[] jpg) {
+        if (jpg == null || jpg.length == 0) return;
+        decode(jpg);
+    }
+
+    private void decode(byte[] jpg) {
         try {
-            byte[] data = Base64.decode(obj.optString("d"), Base64.NO_WRAP);
-            Bitmap bmp = BitmapFactory.decodeByteArray(data, 0, data.length);
-            if (bmp == null) return;
-            runOnUiThread(() -> {
-                if (screen == null) return;
-                screen.setImageBitmap(bmp);
-                if (tip != null) tip.setText("");
-            });
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            Bitmap bmp = BitmapFactory.decodeByteArray(jpg, 0, jpg.length, o);
+            if (bmp != null) render(bmp);
         } catch (Exception ignored) {}
     }
 
-    private void send(float x, float y, boolean swipe, long ms) {
+    private void render(Bitmap bmp) {
+        runOnUiThread(() -> {
+            if (screen == null) return;
+            screen.setImageBitmap(bmp);
+            if (tip != null && tip.getText().length() > 0) tip.setText("");
+        });
+    }
+
+    // ---------- 触摸 ----------
+
+    private boolean onTouch(android.view.View v, MotionEvent e) {
+        if (signal == null) return true;
+        switch (e.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                downX = lastX = e.getX();
+                downY = lastY = e.getY();
+                downT = System.currentTimeMillis();
+                dragging = false;
+                return true;
+
+            case MotionEvent.ACTION_MOVE: {
+                if (Math.hypot(e.getX() - downX, e.getY() - downY) > SWIPE_THRESHOLD) dragging = true;
+                lastX = e.getX();
+                lastY = e.getY();
+                return true;
+            }
+
+            case MotionEvent.ACTION_UP: {
+                long held = System.currentTimeMillis() - downT;
+                if (dragging) {
+                    send("swipe", downX, downY, e.getX(), e.getY(), Math.min(held, 600));
+                } else if (held > 550) {
+                    send("long", e.getX(), e.getY(), 0, 0, Math.min(held, 1500));
+                } else {
+                    send("tap", e.getX(), e.getY(), 0, 0, 0);
+                }
+                dragging = false;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void send(String type, float x1, float y1, float x2, float y2, long ms) {
         try {
-            float[] n = norm(x, y);
-            if (n == null) return;
+            float[] a = norm(x1, y1);
+            if (a == null) return;
             JSONObject o = new JSONObject();
-            o.put("tag", "cmd");
-            o.put("type", "tap");
-            o.put("x", n[0]);
-            o.put("y", n[1]);
-            signal.send("cmd", o);
+            o.put("type", type);
+            o.put("x", a[0]);
+            o.put("y", a[1]);
+            if ("swipe".equals(type)) {
+                float[] b = norm(x2, y2);
+                if (b == null) return;
+                o.put("x2", b[0]);
+                o.put("y2", b[1]);
+                o.put("ms", Math.max(120, ms));
+            } else if ("long".equals(type)) {
+                o.put("ms", Math.max(600, ms));
+            }
+            signal.sendTag("cmd", o);
         } catch (Exception ignored) {}
     }
 
-    /** 把视图坐标换算成画面内 0~1 的比例 */
+    /** 视图坐标 → 画面内 0~1 比例 */
     private float[] norm(float x, float y) {
         if (screen == null || screen.getDrawable() == null) return null;
         int dw = screen.getDrawable().getIntrinsicWidth();
         int dh = screen.getDrawable().getIntrinsicHeight();
         if (dw <= 0 || dh <= 0) return null;
         float vw = screen.getWidth(), vh = screen.getHeight();
+        if (vw <= 0 || vh <= 0) return null;
         float s = Math.min(vw / dw, vh / dh);
         float sw = dw * s, sh = dh * s;
         float ox = (vw - sw) / 2f, oy = (vh - sh) / 2f;
         float nx = (x - ox) / sw, ny = (y - oy) / sh;
-        if (nx < -0.05 || nx > 1.05 || ny < -0.05 || ny > 1.05) return null;
-        return new float[]{Math.max(0, Math.min(1, nx)), Math.max(0, Math.min(1, ny))};
+        if (nx < -0.02 || nx > 1.02 || ny < -0.02 || ny > 1.02) return null;
+        return new float[]{Math.max(0f, Math.min(1f, nx)), Math.max(0f, Math.min(1f, ny))};
     }
 
-    public void close() {
-        runOnUiThread(() -> { if (!isFinishing()) finish(); });
+    // ---------- 生命周期 ----------
+
+    @Override public void onConfigurationChanged(Configuration c) {
+        super.onConfigurationChanged(c);
+        // 旋转时不重建界面，避免连接被断开
     }
 
     @Override protected void onDestroy() {
         if (current == this) current = null;
+        if (signal != null) signal.stop();
         super.onDestroy();
     }
 }
