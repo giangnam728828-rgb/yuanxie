@@ -134,17 +134,59 @@ public class Signal {
             }
 
             @Override public void onFailure(okhttp3.WebSocket w, Throwable t, okhttp3.Response r) {
-                if (!running || ws != w) return;
-                if (listener != null) listener.onClosed("连接断开，正在重连…");
-                reconnectLater();
+                if (running && ws == w) {
+                    // 把真实原因报出来，否则出问题只能看到一句笼统的"连接断开"
+                    String why = describe(t, r);
+                    if (listener != null) listener.onClosed(why);
+                    reconnectLater();
+                }
             }
 
             @Override public void onClosed(okhttp3.WebSocket w, int code, String reason) {
                 if (!running || ws != w) return;
-                if (listener != null) listener.onClosed("连接已关闭，正在重连…");
+                if (listener != null) listener.onClosed("中继关闭了连接（" + code + "），正在重连…");
                 reconnectLater();
             }
         });
+    }
+
+    /** 供外部（自检）复用的原因翻译。 */
+    public static String describeThrowable(Throwable t) {
+        String cls = t == null ? "" : t.getClass().getSimpleName();
+        String msg = t == null ? "" : String.valueOf(t.getMessage());
+        if (cls.contains("UnknownHost")) return "解析不了域名，检查手机网络或 DNS";
+        if (cls.contains("SSL") || cls.contains("Handshake") || msg.contains("Certificate"))
+            return "安全连接失败，网络可能被拦截";
+        if (cls.contains("Timeout") || msg.contains("timed out")) return "连接超时，网络太慢或被拦";
+        if (cls.contains("Connect") || cls.contains("Socket")) return "无法建立连接，检查网络";
+        return cls + "：" + msg;
+    }
+
+    /** 把连接失败的原因翻译成人能看懂的一句话。 */
+    private String describe(Throwable t, okhttp3.Response r) {
+        int code = r == null ? 0 : r.code();
+        String msg = t == null ? "" : String.valueOf(t.getMessage());
+        String cls = t == null ? "" : t.getClass().getSimpleName();
+
+        if (code == 404 || code == 1011) {
+            return "中继地址不对（" + code + "），请检查服务器地址";
+        }
+        if (code == 401 || code == 403) {
+            return "中继拒绝了这个请求（" + code + "）";
+        }
+        if (code > 0) {
+            return "中继返回错误 " + code + "，正在重试…";
+        }
+        if (cls.contains("UnknownHost")) {
+            return "解析不了中继域名，检查手机的网络或 DNS";
+        }
+        if (cls.contains("SSL") || cls.contains("Handshake") || msg.contains("Certificate")) {
+            return "安全连接失败，可能是网络拦截了 HTTPS";
+        }
+        if (cls.contains("Connect") || cls.contains("Socket") || cls.contains("Timeout")) {
+            return "连不上中继服务器，检查网络是否正常";
+        }
+        return "连接失败（" + cls + "），正在重试…";
     }
 
     /** 二进制包开头可能是 JSON 头，格式：[0x00][4 字节长度][JSON]，之后才是图像数据。 */

@@ -140,6 +140,49 @@ public class MainActivity extends android.app.Activity {
         root.addView(watch, wide());
 
         relayState();
+
+        // 自检按钮：直接测一遍中继，把失败原因显示出来
+        Button diag = button("检查服务器连接");
+        diag.setOnClickListener(v -> runSelfCheck(diag));
+        root.addView(diag, wide());
+    }
+
+    /** 一步一步测中继，失败在哪步就报哪步，不用猜。 */
+    private void runSelfCheck(Button btn) {
+        btn.setEnabled(false);
+        btn.setText("正在检查…");
+        setStatus("正在检查服务器连接…");
+
+        new Thread(() -> {
+            String base = RelayConfig.base(this);
+            String result;
+            try {
+                String http = base.replaceFirst("^ws", "http");
+                if (!http.endsWith("/")) http += "/";
+                okhttp3.OkHttpClient c = new okhttp3.OkHttpClient.Builder()
+                        .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                        .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                        .build();
+                okhttp3.Request req = new okhttp3.Request.Builder().url(http).build();
+                try (okhttp3.Response resp = c.newCall(req).execute()) {
+                    String body = resp.body() == null ? "" : resp.body().string();
+                    if (resp.code() == 200 && body.contains("yuanxie relay ok")) {
+                        result = "服务器正常：" + base;
+                    } else {
+                        result = "服务器回应异常（HTTP " + resp.code() + "）："
+                                + body.substring(0, Math.min(120, body.length()));
+                    }
+                }
+            } catch (Throwable t) {
+                result = "连不上服务器：" + Signal.describeThrowable(t);
+            }
+            final String r = result;
+            runOnUiThread(() -> {
+                btn.setEnabled(true);
+                btn.setText("再检查一次");
+                setStatus(r);
+            });
+        }).start();
     }
 
     private void relayState() {
