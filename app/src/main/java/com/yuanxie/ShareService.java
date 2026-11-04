@@ -59,17 +59,27 @@ public class ShareService extends Service {
     private volatile byte[] lastJpg;
     private long lastSentAt;
 
-    /** 目标长边像素。540 在手机上够看清文字，压缩后又小。 */
-    private static final int TARGET_LONG = 540;
+    /**
+     * 画质分档：从清楚到省流量。
+     * 网络好的时候用高清，卡了就自动往下退，不用手动调。
+     */
+    private static final int[] QUALITY_LONG   = { 1080, 810, 720, 540, 432 };
+    private static final int[] QUALITY_JPEG   = {   70,  60,  55,  45,  35 };
 
     /** 自适应帧率区间：网络好时快，差了自动降。 */
-    private static final long MIN_INTERVAL_MS = 120;    // 最快约 8 帧/秒
-    private static final long MAX_INTERVAL_MS = 1200;   // 最慢约 0.8 帧/秒
+    private static final long MIN_INTERVAL_MS = 70;     // 最快约 14 帧/秒
+    private static final long MAX_INTERVAL_MS = 1000;   // 最慢约 1 帧/秒
 
     /** 单帧字节上限，超过就降画质重压。中继对单条 WebSocket 消息有大小限制。 */
-    private static final int MAX_FRAME_BYTES = 180 * 1024;
-    /** 带宽上限：每秒最多发这么多字节，防止把中继和对面打爆 */
-    private static final int BYTES_PER_SECOND = 400 * 1024;
+    private static final int MAX_FRAME_BYTES = 400 * 1024;
+
+    /** 带宽上限：起始按 1.2MB/s 放开，扛不住会自动往下降档 */
+    private int bytesPerSecond = 1200 * 1024;
+
+    /** 当前画质档位，0 最清楚 */
+    private volatile int qualityLevel = 0;
+    /** 需要按新画质重建虚拟屏幕（由抓帧循环执行，避免并发抢资源） */
+    private volatile boolean needRebuild = false;
 
     private volatile long currentInterval = MIN_INTERVAL_MS;
     private long windowStart = 0;
@@ -102,7 +112,7 @@ public class ShareService extends Service {
         realW = dm.widthPixels;
         realH = dm.heightPixels;
         int longSide = Math.max(dm.widthPixels, dm.heightPixels);
-        double scale = (double) TARGET_LONG / longSide;
+        double scale = (double) qualityLong() / longSide;
         w = Math.max(2, (int) (dm.widthPixels * scale) & ~1);   // 偶数，编码器友好
         h = Math.max(2, (int) (dm.heightPixels * scale) & ~1);
         dpi = (int) (dm.densityDpi * scale);
@@ -228,8 +238,8 @@ public class ShareService extends Service {
             wm.getDefaultDisplay().getRealMetrics(dm);
             int longSide = Math.max(dm.widthPixels, dm.heightPixels);
             if (longSide <= 0) return;
-            int nw = Math.max(2, (int) (dm.widthPixels * (double) TARGET_LONG / longSide) & ~1);
-            int nh = Math.max(2, (int) (dm.heightPixels * (double) TARGET_LONG / longSide) & ~1);
+            int nw = Math.max(2, (int) (dm.widthPixels * (double) qualityLong() / longSide) & ~1);
+            int nh = Math.max(2, (int) (dm.heightPixels * (double) qualityLong() / longSide) & ~1);
 
             // 注意：不能因为「算出来的尺寸一样」就跳过。
             // 有些机型旋转时报告的尺寸会晚几百毫秒，拿到的还是旧值，
@@ -271,6 +281,10 @@ public class ShareService extends Service {
         while (alive.get()) {
             long t0 = System.currentTimeMillis();
             try {
+                if (needRebuild) {
+                    needRebuild = false;
+                    rebuildDisplay();
+                }
                 // 背压：如果中继排队太多，这一轮直接跳过，别越堆越多
                 if (out != null && out.backlog() > 4) {
                     slowDown();
@@ -280,7 +294,7 @@ public class ShareService extends Service {
                         byte[] framed = withMeta(jpg);
                         if (framed.length > MAX_FRAME_BYTES) {
                             // 太大就降画质重来一次
-                            jpg = recompress(jpg, 35);
+                            jpg = recompress(jpg, Math.max(25, qualityJpeg() - 15));
                             if (jpg != null) framed = withMeta(jpg);
                         }
                         if (framed.length <= MAX_FRAME_BYTES && withinBudget(framed.length)) {
@@ -301,12 +315,47 @@ public class ShareService extends Service {
         }
     }
 
+    private int qualityLong() { return QUALITY_LONG[Math.min(qualityLevel, QUALITY_LONG.length - 1)]; }
+    private int qualityJpeg() { return QUALITY_JPEG[Math.min(qualityLevel, QUALITY_JPEG.length - 1)]; }
+
+    /** 网络扛不住：先降帧率，还不行再降画质。 */
+    private void degrade() {
+        if (currentInterval < MAX_INTERVAL_MS) {
+            currentInterval = Math.min(MAX_INTERVAL_MS, currentInterval + 90);
+            return;
+        }
+        if (qualityLevel < QUALITY_LONG.length - 1) {
+            qualityLevel++;
+            bytesPerSecond = Math.max(150 * 1024, bytesPerSecond / 2);
+            needRebuild = true;   // 交给抓帧循环重建，避免和当前抓帧抢 reader
+        }
+    }
+
+    /** 网络变好：先恢复画质，再恢复帧率。 */
+    private void upgrade() {
+        if (qualityLevel > 0 && currentInterval <= MIN_INTERVAL_MS + 60) {
+            qualityLevel--;
+            bytesPerSecond = Math.min(2400 * 1024, bytesPerSecond * 2);
+            needRebuild = true;
+        } else if (currentInterval > MIN_INTERVAL_MS) {
+            currentInterval = Math.max(MIN_INTERVAL_MS, currentInterval - 20);
+        }
+    }
+
+    private int goodStreak = 0;
+
     private void speedUp() {
-        currentInterval = Math.max(MIN_INTERVAL_MS, currentInterval - 12);
+        currentInterval = Math.max(MIN_INTERVAL_MS, currentInterval - 14);
+        // 连续顺畅一段时间再提画质，避免网络一抖就来回跳档
+        if (++goodStreak >= 40) {
+            goodStreak = 0;
+            upgrade();
+        }
     }
 
     private void slowDown() {
-        currentInterval = Math.min(MAX_INTERVAL_MS, currentInterval + 80);
+        goodStreak = 0;
+        degrade();
     }
 
     /** 每秒发送字节数配额，超了就等下一轮。 */
@@ -316,7 +365,7 @@ public class ShareService extends Service {
             windowStart = now;
             windowBytes = 0;
         }
-        if (windowBytes + bytes > BYTES_PER_SECOND) return false;
+        if (windowBytes + bytes > bytesPerSecond) return false;
         windowBytes += bytes;
         return true;
     }
@@ -387,7 +436,7 @@ public class ShareService extends Service {
 
             failCount = 0;
             ByteArrayOutputStream bos = new ByteArrayOutputStream(64 * 1024);
-            cropped.compress(Bitmap.CompressFormat.JPEG, 45, bos);
+            cropped.compress(Bitmap.CompressFormat.JPEG, qualityJpeg(), bos);
             cropped.recycle();
             return bos.toByteArray();
         } catch (Throwable t) {

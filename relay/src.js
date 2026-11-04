@@ -55,7 +55,8 @@ export class Room {
     const role = url.searchParams.get("role") === "host" ? "host" : "guest";
 
     // 普通 HTTP 探活
-    if (req.headers.get("Upgrade") !== "websocket") {
+    const upgrade = (req.headers.get("Upgrade") || "").trim().toLowerCase();
+    if (upgrade !== "websocket") {
       return new Response(JSON.stringify({
         ok: true,
         peers: this.ctx.getWebSockets().map((ws) => roleOf(ws))
@@ -75,21 +76,28 @@ export class Room {
       try { ws.close(4001, "replaced"); } catch (e) {}
     }
 
-    // 关键：用 acceptWebSocket 而不是 server.accept()
+    // 用 acceptWebSocket 而不是 server.accept()，这样 Durable Object 可以休眠
     this.ctx.acceptWebSocket(server);
     try { server.serializeAttachment({ role: role }); } catch (e) {}
 
-    // 立刻回一条 ready：
-    // 客户端连上后如果长时间收不到任何数据，会误判为假死而反复重连。
-    // 房间只有自己一个人时也必须回，否则两边都会陷入「重连」。
-    safeSend(server, { t: "ready", tag: "ready", who: role, peers: this.ctx.getWebSockets().length });
-
-    // 双向告知在线状态
-    const peer = findPeer(this.ctx, role, server);
-    if (peer) {
-      safeSend(peer, { t: "peer", tag: "peer", online: true, who: role });
-      safeSend(server, { t: "peer", tag: "peer", online: true, who: other(role) });
-    }
+    // 重要：不能在这里直接 server.send()。
+    // 此时 HTTP 101 还没返回，客户端仍在等握手响应，这时发出的消息会丢失。
+    // 所以要等响应交出去之后再发。
+    const peerBefore = findPeer(this.ctx, role, server);
+    this.ctx.waitUntil?.((async () => {
+      // 让出一轮事件循环，确保 101 已经交给客户端
+      await new Promise((r) => setTimeout(r, 0));
+      try {
+        safeSend(server, {
+          t: "ready", tag: "ready", who: role,
+          peers: this.ctx.getWebSockets().length
+        });
+        if (peerBefore) {
+          safeSend(peerBefore, { t: "peer", tag: "peer", online: true, who: role });
+          safeSend(server, { t: "peer", tag: "peer", online: true, who: other(role) });
+        }
+      } catch (e) {}
+    })());
 
     return new Response(null, { status: 101, webSocket: client });
   }
