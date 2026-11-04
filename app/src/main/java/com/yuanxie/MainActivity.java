@@ -29,6 +29,7 @@ public class MainActivity extends android.app.Activity {
     private static final int REQ_PROJECTION = 1001;
     public static final String EXTRA_RESUME_SHARE = "resume_share";
     public static final String EXTRA_ROOM = "resume_room";
+    private boolean soundOn = true;
 
     private Signal signal;
     private String role;
@@ -43,6 +44,11 @@ public class MainActivity extends android.app.Activity {
     static MainActivity current;
     public void onPeerChanged(boolean online) {
         runOnUiThread(() -> setStatus(online ? "对方已进入" : "对方已离开"));
+    }
+
+    /** 分享服务连不上中继时回调，让用户立刻知道，而不是以为在正常分享 */
+    public void onRelayProblem(String why) {
+        runOnUiThread(() -> setStatus("⚠ " + why));
     }
 
     @Override protected void onCreate(Bundle b) {
@@ -244,6 +250,22 @@ public class MainActivity extends android.app.Activity {
             Button share = button(sharing ? "正在分享中…（点此重新开启）" : "② 开始分享屏幕");
             share.setOnClickListener(v -> requestProjection());
             root.addView(share, wide());
+
+            // 声音开关：想省流量或不想被听到时可以关
+            Button snd = button(soundOn ? "🔊 声音：一起分享" : "🔇 声音：不分享");
+            snd.setOnClickListener(v -> {
+                soundOn = !soundOn;
+                snd.setText(soundOn ? "🔊 声音：一起分享" : "🔇 声音：不分享");
+                Toast.makeText(this, soundOn
+                        ? "对方能听到你手机里播放的声音（不含通话）"
+                        : "只分享画面，不分享声音", Toast.LENGTH_SHORT).show();
+            });
+            root.addView(snd, wide());
+
+            if (!AudioShare.supported()) {
+                snd.setEnabled(false);
+                snd.setText("🔇 这台手机系统版本太低，不支持分享声音");
+            }
         }
 
         statusView = text("正在连接…", 14, 0xFF8B949E);
@@ -285,6 +307,7 @@ public class MainActivity extends android.app.Activity {
             i.putExtra(ShareService.EXTRA_RESULT_CODE, res);
             i.putExtra(ShareService.EXTRA_RESULT_DATA, data);
             i.putExtra(ShareService.EXTRA_ROOM, room);
+            i.putExtra(ShareService.EXTRA_AUDIO, soundOn);
             boolean started = false;
             if (sharing) {
                 try { stopService(new Intent(this, ShareService.class)); } catch (Throwable ignored) {}

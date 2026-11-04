@@ -196,19 +196,30 @@ public class Signal {
             jsonLen = ((buf[1] & 0xFF) << 24) | ((buf[2] & 0xFF) << 16) | ((buf[3] & 0xFF) << 8) | (buf[4] & 0xFF);
             if (jsonLen < 0 || jsonLen > buf.length - 5) jsonLen = 0;
         }
+
         RemoteSession rs = RemoteSession.get();
         int offset = 5 + jsonLen;
+        int kind = 0;   // 0 = 画面，1 = 声音
+
         if (jsonLen > 0) {
             try {
                 String json = new String(buf, 5, jsonLen, java.nio.charset.StandardCharsets.UTF_8);
                 JSONObject meta = new JSONObject(json);
-                if (rs != null) rs.setMeta(meta);
+                kind = meta.optInt("K", 0);
+                if (kind == 0 && rs != null) rs.setMeta(meta);
             } catch (Exception ignored) {}
         }
+
         if (offset >= buf.length) return;
-        byte[] jpg = new byte[buf.length - offset];
-        System.arraycopy(buf, offset, jpg, 0, jpg.length);
-        if (rs != null) rs.showFrame(jpg);
+        byte[] payload = new byte[buf.length - offset];
+        System.arraycopy(buf, offset, payload, 0, payload.length);
+
+        if (kind == 1) {
+            // 声音：交给播放器，绝不走画面解码
+            if (rs != null) rs.onAudio(payload);
+        } else {
+            if (rs != null) rs.showFrame(payload);
+        }
     }
 
     /** 某些环境会把头部当成独立消息发来，这里兜一下。 */
@@ -271,8 +282,8 @@ public class Signal {
         } catch (Exception ignored) {}
     }
 
-    /** 判断当前是否真的连上了中继，供界面显示用。 */
-    public boolean connected() { return ws != null; }
+    /** 判断当前是否真的连上了中继。必须确认握手完成过，光有 ws 不算。 */
+    public boolean connected() { return ws != null && connectedAt > 0; }
 
     /** OkHttp 内部还没发出去的队列长度，用来做背压判断。 */
     public int backlog() {

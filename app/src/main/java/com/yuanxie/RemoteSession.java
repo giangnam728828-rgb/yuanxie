@@ -46,6 +46,8 @@ public class RemoteSession extends android.app.Activity {
 
     private static final float SWIPE_THRESHOLD = 24f;
     private long lastFrameAt = 0;
+    private AudioPlay player;
+    private boolean soundOn = true;
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
 
     @Override protected void onCreate(Bundle b) {
@@ -62,6 +64,16 @@ public class RemoteSession extends android.app.Activity {
         created = System.currentTimeMillis();
         build();
         connect();
+
+        // 声音开关随时可关（省流量，或者不想被吵）
+        player = new AudioPlay();
+        player.start();
+    }
+
+    /** 收到一段对方传来的声音。 */
+    public void onAudio(byte[] pcm) {
+        if (!soundOn || player == null) return;
+        player.feed(pcm);
     }
 
     private void build() {
@@ -89,6 +101,20 @@ public class RemoteSession extends android.app.Activity {
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-2, -2);
         lp.gravity = android.view.Gravity.TOP | android.view.Gravity.START;
         root.addView(stop, lp);
+
+        // 声音开关
+        Button soundBtn = new Button(this);
+        soundBtn.setText("🔊 声音：开");
+        soundBtn.setAlpha(0.75f);
+        soundBtn.setOnClickListener(v -> {
+            soundOn = !soundOn;
+            soundBtn.setText(soundOn ? "🔊 声音：开" : "🔇 声音：关");
+            if (!soundOn && player != null) player.stop();
+            if (soundOn && player != null) player.start();
+        });
+        FrameLayout.LayoutParams sl = new FrameLayout.LayoutParams(-2, -2);
+        sl.gravity = android.view.Gravity.TOP | android.view.Gravity.END;
+        root.addView(soundBtn, sl);
 
         // 底部操作条：对方屏幕上常见的两个动作
         Button backBtn = new Button(this);
@@ -328,6 +354,7 @@ public class RemoteSession extends android.app.Activity {
         if (showing != null && !showing.isRecycled()) showing.recycle();
         showing = null;
         try { decoder.shutdownNow(); } catch (Throwable ignored) {}
+        if (player != null) { player.stop(); player = null; }
         super.onDestroy();
     }
 }
