@@ -68,13 +68,25 @@ public class Signal {
                 okhttp3.WebSocket w = ws;
                 if (w == null) continue;
                 long now = System.currentTimeMillis();
-                // 刚连上时给 45 秒宽限：对方可能还没开始分享，
-                // 这一段本来就不会有任何数据，不能误判成假死。
-                if (now - connectedAt < 45000 && lastRecvAt == 0) continue;
 
-                long idle = now - Math.max(lastRecvAt, connectedAt);
-                if (idle > 15000) {
-                    // 15 秒没收到任何东西，判定假死，主动断开重连
+                // 判据：距「上次收到数据」的间隔，而不是和连接建立时刻比。
+                // 之前用 Math.max(lastRecvAt, connectedAt) 是错的：
+                // 连接建立后一直没有数据时，idle 会等于连接时长，
+                // 宽限期一过就必然触发重连，形成永远重连的死循环。
+                if (lastRecvAt == 0) {
+                    // 还没收到过任何数据：只要没超过 45 秒就不算异常
+                    if (now - connectedAt < 45000) continue;
+                    // 超过 45 秒仍无任何数据，才算真有问题
+                    if (listener != null) listener.onClosed("连不上中继，正在重试…");
+                    try { w.cancel(); } catch (Exception ignored) {}
+                    ws = null;
+                    reconnectLater();
+                    continue;
+                }
+
+                long idle = now - lastRecvAt;
+                if (idle > 20000) {
+                    // 20 秒没收到任何东西，判定假死，主动断开重连
                     if (listener != null) listener.onClosed("连接似乎卡住了，正在重连…");
                     try { w.cancel(); } catch (Exception ignored) {}
                     ws = null;
@@ -94,6 +106,7 @@ public class Signal {
             ws = null;
             try { old.cancel(); } catch (Exception ignored) {}
         }
+        lastRecvAt = 0;
         okhttp3.Request req = new okhttp3.Request.Builder().url(url()).build();
         ws = client.newWebSocket(req, new okhttp3.WebSocketListener() {
             @Override public void onOpen(okhttp3.WebSocket w, okhttp3.Response r) {

@@ -338,7 +338,11 @@ public class MainActivity extends android.app.Activity {
             @Override public void onMessage(JSONObject obj) {
                 // 中继发的通知用 t 字段，端上发的用 tag，两种都认
                 String tag = obj.optString("tag", obj.optString("t"));
-                if ("hello".equals(tag)) {
+                if ("ready".equals(tag)) {
+                    int peers = obj.optInt("peers", 1);
+                    setStatus(peers > 1 ? "已连上服务器，双方都在房间里"
+                                        : "已连上服务器，等待对方输入房间号…");
+                } else if ("hello".equals(tag)) {
                     String from = obj.optString("role", "");
                     if (from.equals(role)) return;   // 自己的回声，忽略
                     if ("guest".equals(from)) {

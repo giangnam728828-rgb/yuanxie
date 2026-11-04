@@ -35,10 +35,11 @@ function roleOf(ws) {
   }
 }
 
-function findPeer(ctx, myRole) {
+function findPeer(ctx, myRole, self) {
   const want = other(myRole);
   for (const ws of ctx.getWebSockets()) {
     if (ws === null || ws === undefined) continue;
+    if (self !== undefined && ws === self) continue;   // 绝不把自己当对端
     if (roleOf(ws) === want) return ws;
   }
   return null;
@@ -78,8 +79,13 @@ export class Room {
     this.ctx.acceptWebSocket(server);
     try { server.serializeAttachment({ role: role }); } catch (e) {}
 
+    // 立刻回一条 ready：
+    // 客户端连上后如果长时间收不到任何数据，会误判为假死而反复重连。
+    // 房间只有自己一个人时也必须回，否则两边都会陷入「重连」。
+    safeSend(server, { t: "ready", tag: "ready", who: role, peers: this.ctx.getWebSockets().length });
+
     // 双向告知在线状态
-    const peer = findPeer(this.ctx, role);
+    const peer = findPeer(this.ctx, role, server);
     if (peer) {
       safeSend(peer, { t: "peer", tag: "peer", online: true, who: role });
       safeSend(server, { t: "peer", tag: "peer", online: true, who: other(role) });
@@ -92,7 +98,7 @@ export class Room {
 
   async webSocketMessage(ws, message) {
     const myRole = roleOf(ws);
-    const target = findPeer(this.ctx, myRole);
+    const target = findPeer(this.ctx, myRole, ws);
     if (!target) return;
     try {
       target.send(message);
@@ -104,14 +110,14 @@ export class Room {
   async webSocketClose(ws, code, reason, wasClean) {
     const myRole = roleOf(ws);
     try { ws.close(code === 1005 || code === 1006 ? 1000 : code, reason || ""); } catch (e) {}
-    const p = findPeer(this.ctx, myRole);
+    const p = findPeer(this.ctx, myRole, ws);
     if (p) safeSend(p, { t: "peer", tag: "peer", online: false, who: myRole });
   }
 
   async webSocketError(ws, error) {
     const myRole = roleOf(ws);
     try { ws.close(1011, "error"); } catch (e) {}
-    const p = findPeer(this.ctx, myRole);
+    const p = findPeer(this.ctx, myRole, ws);
     if (p) safeSend(p, { t: "peer", tag: "peer", online: false, who: myRole });
   }
 }

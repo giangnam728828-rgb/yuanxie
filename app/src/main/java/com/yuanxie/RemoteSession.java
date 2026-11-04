@@ -117,7 +117,12 @@ public class RemoteSession extends android.app.Activity {
             }
             @Override public void onMessage(JSONObject obj) {
                 String t = obj.optString("tag", obj.optString("t"));
-                if ("hello".equals(t)) {
+                if ("ready".equals(t)) {
+                    int peers = obj.optInt("peers", 1);
+                    runOnUiThread(() -> {
+                        if (tip != null) tip.setText(peers > 1 ? "已连上，对方也在房间里…" : "已连上房间，等待对方开始分享…");
+                    });
+                } else if ("hello".equals(t)) {
                     runOnUiThread(() -> {
                         if (tip != null && tip.getText().length() > 0) tip.setText("对方已在线，等待画面…");
                     });
