@@ -58,6 +58,10 @@ public class ShareService extends Service {
     private android.hardware.display.DisplayManager.DisplayListener displayListener;
     private final AtomicBoolean alive = new AtomicBoolean(false);
     private long lastSentAt;
+    /** 上一帧的画面指纹，用来判断有没有变化 */
+    private long lastPrint = 0;
+    /** 强制补帧间隔：就算画面看着没变，也定期补一帧，避免对方永久停在旧画面 */
+    private static final long FORCE_FRAME_MS = 700;
 
     /**
      * 画质分档：从清楚到省流量。
