@@ -16,15 +16,6 @@ import android.widget.TextView;
 
 import org.json.JSONObject;
 
-
-/**
- * 协助方：显示对方画面，并把点击/滑动回传。
- *
- * 修过的坑：
- *  - 横屏时不会重建界面导致连接丢失
- *  - 画面按对方真实屏幕尺寸显示，触摸坐标换算准确
- *  - 长按会转成「按住」手势（比如长按图标）
- */
 public class RemoteSession extends android.app.Activity {
 
     private static RemoteSession current;
@@ -36,19 +27,17 @@ public class RemoteSession extends android.app.Activity {
     private Signal signal;
     private String room;
 
-    private int frameW = 0, frameH = 0;   // 对方屏幕真实尺寸
+    private int frameW = 0, frameH = 0;
     private boolean lastIsAppFrame = false;
-
     private float downX, downY;
     private long downT;
     private boolean dragging;
-    private float lastX, lastY;
-
     private static final float SWIPE_THRESHOLD = 24f;
     private long lastFrameAt = 0;
     private AudioPlay player;
     private boolean soundOn = true;
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
+    private VoiceChat voiceChat;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -65,12 +54,10 @@ public class RemoteSession extends android.app.Activity {
         build();
         connect();
 
-        // 声音开关随时可关（省流量，或者不想被吵）
         player = new AudioPlay();
         player.start();
     }
 
-    /** 收到一段对方传来的声音。 */
     public void onAudio(byte[] pcm) {
         if (!soundOn || player == null) return;
         player.feed(pcm);
@@ -81,7 +68,6 @@ public class RemoteSession extends android.app.Activity {
         root.setBackgroundColor(Color.BLACK);
 
         screen = new ImageView(this);
-        // FIT_CENTER：等比缩放居中，两侧可能留黑边，和下面的坐标换算一致
         screen.setScaleType(ImageView.ScaleType.FIT_CENTER);
         screen.setAdjustViewBounds(false);
         root.addView(screen, new FrameLayout.LayoutParams(-1, -1));
@@ -102,7 +88,6 @@ public class RemoteSession extends android.app.Activity {
         lp.gravity = android.view.Gravity.TOP | android.view.Gravity.START;
         root.addView(stop, lp);
 
-        // 声音开关
         Button soundBtn = new Button(this);
         soundBtn.setText("🔊 声音：开");
         soundBtn.setAlpha(0.75f);
@@ -116,7 +101,32 @@ public class RemoteSession extends android.app.Activity {
         sl.gravity = android.view.Gravity.TOP | android.view.Gravity.END;
         root.addView(soundBtn, sl);
 
-        // 底部操作条：对方屏幕上常见的两个动作
+        Button talk = new Button(this);
+        talk.setText("🎙️ 按住说话");
+        talk.setAlpha(0.75f);
+        talk.setOnTouchListener((v, e) -> {
+            if (signal == null) return true;
+            if (!signal.connected()) {
+                Toast(this, "还没连上对方，先等连接成功");
+                return true;
+            }
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    startVoiceChat();
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    stopVoiceChat();
+                    return true;
+                default:
+                    return false;
+            }
+        });
+        FrameLayout.LayoutParams tl = new FrameLayout.LayoutParams(-2, -2);
+        tl.gravity = android.view.Gravity.BOTTOM | android.view.Gravity.END;
+        tl.bottomMargin = 40;
+        root.addView(talk, tl);
+
         Button backBtn = new Button(this);
         backBtn.setText("← 返回键");
         backBtn.setAlpha(0.75f);
@@ -133,6 +143,27 @@ public class RemoteSession extends android.app.Activity {
         root.addView(backBtn, bl);
 
         setContentView(root);
+    }
+
+    private void startVoiceChat() {
+        if (voiceChat == null) {
+            voiceChat = new VoiceChat(this, pcm -> {
+                if (signal != null && signal.connected()) {
+                    signal.sendBytes(VoiceChat.frame(pcm));
+                }
+            });
+        }
+        if (!voiceChat.startMic()) {
+            Toast(this, "没有麦克风权限或录音初始化失败");
+            return;
+        }
+        Toast(this, "正在说话…");
+    }
+
+    private void stopVoiceChat() {
+        if (voiceChat != null) {
+            voiceChat.stopMic();
+        }
     }
 
     private void connect() {
@@ -174,7 +205,6 @@ public class RemoteSession extends android.app.Activity {
         signal.start();
     }
 
-    /** 一帧画面到达（可能来自大包，也可能来自消息里的 base64） */
     public void showFrame(byte[] jpg) {
         if (jpg == null || jpg.length == 0) return;
         decode(jpg);
@@ -182,7 +212,6 @@ public class RemoteSession extends android.app.Activity {
 
     private void decode(byte[] jpg) {
         if (jpg == null || jpg.length == 0) return;
-        // 上一帧还在解就直接丢掉这帧，永远只显示最新的
         if (!decoding.compareAndSet(false, true)) return;
         final byte[] data = jpg;
         try {
@@ -191,7 +220,7 @@ public class RemoteSession extends android.app.Activity {
                 boolean handed = false;
                 try {
                     BitmapFactory.Options o = new BitmapFactory.Options();
-                    o.inPreferredConfig = Bitmap.Config.RGB_565;   // 省一半内存
+                    o.inPreferredConfig = Bitmap.Config.RGB_565;
                     bmp = BitmapFactory.decodeByteArray(data, 0, data.length, o);
                     if (bmp != null) { render(bmp); handed = true; }
                 } catch (Throwable ignored) {
@@ -205,7 +234,6 @@ public class RemoteSession extends android.app.Activity {
         }
     }
 
-    /** 中继在每帧前带一个 JSON 头：{"M":[真实宽,真实高],"A":0/1} */
     public void setMeta(JSONObject meta) {
         try {
             org.json.JSONArray m = meta.optJSONArray("M");
@@ -222,10 +250,8 @@ public class RemoteSession extends android.app.Activity {
     }
 
     private Bitmap showing;
-    private final java.util.concurrent.ExecutorService decoder =
-            java.util.concurrent.Executors.newSingleThreadExecutor();
-    private final java.util.concurrent.atomic.AtomicBoolean decoding =
-            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.ExecutorService decoder = java.util.concurrent.Executors.newSingleThreadExecutor();
+    private final java.util.concurrent.atomic.AtomicBoolean decoding = new java.util.concurrent.atomic.AtomicBoolean(false);
 
     @Override protected void onStart() {
         super.onStart();
@@ -236,7 +262,6 @@ public class RemoteSession extends android.app.Activity {
         @Override public void run() {
             if (isFinishing() || isDestroyed()) return;
             long idle = System.currentTimeMillis() - Math.max(lastFrameAt, created);
-            // 只在「曾经收到过画面」之后才提示，避免刚进来等对方开始分享时乱报
             if (lastFrameAt > 0 && idle > 20000 && tip != null) {
                 tip.setText("已经 20 秒没收到画面了。\n可能是对方锁屏、切走了，或者网络不好。");
             }
@@ -247,7 +272,7 @@ public class RemoteSession extends android.app.Activity {
     private long created = 0;
 
     private void render(Bitmap bmp) {
-        lastFrameAt = System.currentTimeMillis();   // 收到过画面才置位
+        lastFrameAt = System.currentTimeMillis();
         runOnUiThread(() -> {
             if (screen == null || isFinishing() || isDestroyed()) {
                 if (!bmp.isRecycled()) bmp.recycle();
@@ -260,8 +285,6 @@ public class RemoteSession extends android.app.Activity {
             if (tip != null && tip.getText().length() > 0) tip.setText("");
         });
     }
-
-    // ---------- 触摸 ----------
 
     private boolean onTouch(android.view.View v, MotionEvent e) {
         if (signal == null) return true;
@@ -317,11 +340,9 @@ public class RemoteSession extends android.app.Activity {
         } catch (Exception ignored) {}
     }
 
-    /** 视图坐标 → 画面内 0~1 比例 */
     private float[] norm(float x, float y) {
         if (screen == null) return null;
         int dw = frameW, dh = frameH;
-        if (dw <= 0 || dh <= 0) return null;
         if (dw <= 0 || dh <= 0) return null;
         float vw = screen.getWidth(), vh = screen.getHeight();
         if (vw <= 0 || vh <= 0) return null;
@@ -333,15 +354,10 @@ public class RemoteSession extends android.app.Activity {
         return new float[]{Math.max(0f, Math.min(1f, nx)), Math.max(0f, Math.min(1f, ny))};
     }
 
-    // ---------- 生命周期 ----------
-
-    @Override public void onBackPressed() {
-        finish();
-    }
+    @Override public void onBackPressed() { finish(); }
 
     @Override public void onConfigurationChanged(Configuration c) {
         super.onConfigurationChanged(c);
-        // 旋转时不重建界面，避免连接被断开
     }
 
     @Override protected void onDestroy() {
@@ -350,6 +366,10 @@ public class RemoteSession extends android.app.Activity {
         if (signal != null) {
             try { signal.sendTag("bye", new JSONObject()); } catch (Throwable ignored) {}
             signal.stop();
+        }
+        if (voiceChat != null) {
+            voiceChat.stopMic();
+            voiceChat = null;
         }
         if (showing != null && !showing.isRecycled()) showing.recycle();
         showing = null;

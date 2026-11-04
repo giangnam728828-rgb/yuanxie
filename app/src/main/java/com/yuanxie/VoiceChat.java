@@ -33,11 +33,14 @@ public final class VoiceChat {
     }
 
     public static byte[] frame(byte[] pcm) {
-        byte[] json = ("{\"K\":2,\"S\":" + RATE + ",\"C\":1}").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        if (pcm == null || pcm.length == 0) return new byte[0];
+        byte[] json = ("{\"K\":1,\"S\":" + RATE + ",\"C\":1}").getBytes(java.nio.charset.StandardCharsets.UTF_8);
         byte[] out = new byte[5 + json.length + pcm.length];
         out[0] = 0;
-        out[1] = (byte)(json.length >>> 24); out[2] = (byte)(json.length >>> 16);
-        out[3] = (byte)(json.length >>> 8); out[4] = (byte)json.length;
+        out[1] = (byte)(json.length >>> 24);
+        out[2] = (byte)(json.length >>> 16);
+        out[3] = (byte)(json.length >>> 8);
+        out[4] = (byte)json.length;
         System.arraycopy(json, 0, out, 5, json.length);
         System.arraycopy(pcm, 0, out, 5 + json.length, pcm.length);
         return out;
@@ -46,7 +49,6 @@ public final class VoiceChat {
     public static void onIncoming(byte[] pcm) {
         if (pcm == null || pcm.length == 0) return;
         ensurePlayback();
-        // Bound latency: discard stale voice instead of growing an unbounded queue.
         while (received.remainingCapacity() == 0) received.poll();
         received.offer(pcm);
     }
@@ -60,12 +62,18 @@ public final class VoiceChat {
                 int min = AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
                 if (min <= 0) return;
                 local = new AudioTrack.Builder()
-                        .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
-                        .setAudioFormat(new AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                                .setSampleRate(RATE).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+                        .setAudioAttributes(new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build())
+                        .setAudioFormat(new AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(RATE)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                .build())
                         .setBufferSizeInBytes(Math.max(min * 2, RATE / 5))
-                        .setTransferMode(AudioTrack.MODE_STREAM).build();
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .build();
                 if (local.getState() != AudioTrack.STATE_INITIALIZED) return;
                 track = local;
                 local.play();
@@ -104,11 +112,19 @@ public final class VoiceChat {
             int min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
             if (min <= 0) return false;
             int chunk = RATE * CHUNK_MS / 1000 * 2;
-            record = new AudioRecord.Builder().setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
-                    .setAudioFormat(new AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(RATE).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build())
-                    .setBufferSizeInBytes(Math.max(min * 2, chunk * 4)).build();
-            if (record.getState() != AudioRecord.STATE_INITIALIZED) { releaseRecord(); return false; }
+            record = new AudioRecord.Builder()
+                    .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+                    .setAudioFormat(new AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(RATE)
+                            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                            .build())
+                    .setBufferSizeInBytes(Math.max(min * 2, chunk * 4))
+                    .build();
+            if (record.getState() != AudioRecord.STATE_INITIALIZED) {
+                releaseRecord();
+                return false;
+            }
             record.startRecording();
             recording = true;
             captureThread = new Thread(() -> capture(chunk), "yuanxie-voice-capture");
@@ -148,6 +164,8 @@ public final class VoiceChat {
         if (t != null) t.interrupt();
         releaseRecord();
     }
+
+    public synchronized boolean isRecording() { return recording; }
 
     private synchronized void releaseRecord() {
         AudioRecord r = record;

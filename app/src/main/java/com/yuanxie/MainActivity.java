@@ -7,6 +7,7 @@ import android.graphics.Typeface;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.text.InputType;
+import android.view.MotionEvent;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -16,14 +17,6 @@ import android.widget.Toast;
 
 import org.json.JSONObject;
 
-/**
- * 远协主界面。同一个 App，两个身份。
- *
- * 修过的坑：
- *  - 断线重连后会重新宣布「我还在」，对方能看到在线状态
- *  - 屏幕分享被系统中断（比如锁屏）后状态能正确恢复
- *  - 连接中继之前先检查中继地址是否配置
- */
 public class MainActivity extends android.app.Activity {
 
     private static final int REQ_PROJECTION = 1001;
@@ -40,13 +33,12 @@ public class MainActivity extends android.app.Activity {
     private TextView statusView;
 
     private android.content.BroadcastReceiver peerReceiver;
-    /** 分享服务回头找界面用；品牌机后台广播不可靠时靠它 */
     static MainActivity current;
+
     public void onPeerChanged(boolean online) {
         runOnUiThread(() -> setStatus(online ? "对方已进入" : "对方已离开"));
     }
 
-    /** 分享服务连不上中继时回调，让用户立刻知道，而不是以为在正常分享 */
     public void onRelayProblem(String why) {
         runOnUiThread(() -> setStatus("⚠ " + why));
     }
@@ -71,7 +63,6 @@ public class MainActivity extends android.app.Activity {
                 registerReceiver(peerReceiver, f);
             }
         } catch (Throwable ignored) {
-            // 注册失败不影响使用，服务会直接回调界面
         }
     }
 
@@ -81,7 +72,6 @@ public class MainActivity extends android.app.Activity {
         handleResumeShare(intent);
     }
 
-    /** 录制被系统打断后，界面被叫回来，提示用户重新点一次开始。 */
     private void handleResumeShare(Intent intent) {
         if (intent == null || !intent.getBooleanExtra(EXTRA_RESUME_SHARE, false)) return;
         intent.removeExtra(EXTRA_RESUME_SHARE);
@@ -95,7 +85,6 @@ public class MainActivity extends android.app.Activity {
         setStatus("屏幕分享被系统中断了，请再点一次「开始分享屏幕」");
     }
 
-    // ---------- UI ----------
     private int dp(float v) { return (int) (v * getResources().getDisplayMetrics().density); }
 
     private TextView text(String s, int sp, int color) {
@@ -147,13 +136,11 @@ public class MainActivity extends android.app.Activity {
 
         relayState();
 
-        // 自检按钮：直接测一遍中继，把失败原因显示出来
         Button diag = button("检查服务器连接");
         diag.setOnClickListener(v -> runSelfCheck(diag));
         root.addView(diag, wide());
     }
 
-    /** 一步一步测中继，失败在哪步就报哪步，不用猜。 */
     private void runSelfCheck(Button btn) {
         btn.setEnabled(false);
         btn.setText("正在检查…");
@@ -175,8 +162,7 @@ public class MainActivity extends android.app.Activity {
                     if (resp.code() == 200 && body.contains("yuanxie relay ok")) {
                         result = "服务器正常：" + base;
                     } else {
-                        result = "服务器回应异常（HTTP " + resp.code() + "）："
-                                + body.substring(0, Math.min(120, body.length()));
+                        result = "服务器回应异常（HTTP " + resp.code() + "）：" + body.substring(0, Math.min(120, body.length()));
                     }
                 }
             } catch (Throwable t) {
@@ -206,7 +192,6 @@ public class MainActivity extends android.app.Activity {
         if (v != null) runOnUiThread(() -> v.setText(s));
     }
 
-    // ---------- 被帮助方 ----------
     private void asHost() {
         if (!RelayConfig.configured(this)) {
             Toast.makeText(this, "还没配置中继服务器，先看 README", Toast.LENGTH_LONG).show();
@@ -251,14 +236,11 @@ public class MainActivity extends android.app.Activity {
             share.setOnClickListener(v -> requestProjection());
             root.addView(share, wide());
 
-            // 声音开关：想省流量或不想被听到时可以关
             Button snd = button(soundOn ? "🔊 声音：一起分享" : "🔇 声音：不分享");
             snd.setOnClickListener(v -> {
                 soundOn = !soundOn;
                 snd.setText(soundOn ? "🔊 声音：一起分享" : "🔇 声音：不分享");
-                Toast.makeText(this, soundOn
-                        ? "对方能听到你手机里播放的声音（不含通话）"
-                        : "只分享画面，不分享声音", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, soundOn ? "对方能听到你手机里播放的声音（不含通话）" : "只分享画面，不分享声音", Toast.LENGTH_SHORT).show();
             });
             root.addView(snd, wide());
 
@@ -312,8 +294,6 @@ public class MainActivity extends android.app.Activity {
             if (sharing) {
                 try { stopService(new Intent(this, ShareService.class)); } catch (Throwable ignored) {}
             }
-            // 品牌机（小米/华为/OPPO/vivo 等）在 Android 12+ 会限制后台启动前台服务。
-            // 先按标准方式启动，被拒就退一步用普通 startService，再不行才提示用户。
             try {
                 if (android.os.Build.VERSION.SDK_INT >= 26) {
                     startForegroundService(i);
@@ -331,18 +311,15 @@ public class MainActivity extends android.app.Activity {
             }
             sharing = started;
             if (started) {
-                setStatus("已开始分享，等待对方连接…"
-                        + (ControlService.isReady() ? "" : "（未开无障碍，只能看不能点）"));
+                setStatus("已开始分享，等待对方连接…" + (ControlService.isReady() ? "" : "（未开无障碍，只能看不能点）"));
             } else {
-                setStatus("系统不允许启动屏幕分享。请把「远协」加入后台运行白名单后重试：\n"
-                        + "设置 → 应用管理 → 远协 → 省电策略 → 无限制");
+                setStatus("系统不允许启动屏幕分享。请把「远协」加入后台运行白名单后重试：\n设置 → 应用管理 → 远协 → 省电策略 → 无限制");
             }
         } else if (req == REQ_PROJECTION) {
             setStatus("你取消了屏幕分享");
         }
     }
 
-    // ---------- 协助方 ----------
     private void asGuest() {
         if (!RelayConfig.configured(this)) {
             Toast.makeText(this, "还没配置中继服务器，先看 README", Toast.LENGTH_LONG).show();
@@ -367,8 +344,7 @@ public class MainActivity extends android.app.Activity {
 
         d.setOnShowListener(x -> d.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
                 .setOnClickListener(v -> {
-                    String r = et.getText().toString().trim().toLowerCase()
-                            .replaceAll("[^a-z0-9]", "");
+                    String r = et.getText().toString().trim().toLowerCase().replaceAll("[^a-z0-9]", "");
                     if (r.length() < 4) {
                         Toast.makeText(this, "房间号至少 4 位", Toast.LENGTH_SHORT).show();
                         return;
@@ -384,16 +360,12 @@ public class MainActivity extends android.app.Activity {
                         startActivity(i);
                         d.dismiss();
                     } catch (Throwable t) {
-                        // 打不开就明确说，绝不闪退
-                        Toast.makeText(this,
-                                "打不开协助界面：" + t.getClass().getSimpleName(),
-                                Toast.LENGTH_LONG).show();
+                        Toast.makeText(this, "打不开协助界面：" + t.getClass().getSimpleName(), Toast.LENGTH_LONG).show();
                     }
                 }));
         d.show();
     }
 
-    // ---------- 连接 ----------
     private void connectSignal() {
         if (signal != null) signal.stop();
         signal = new Signal(room, role, RelayConfig.base(this), new Signal.Listener() {
@@ -402,15 +374,13 @@ public class MainActivity extends android.app.Activity {
                 if ("host".equals(role)) setStatus("已连上服务器，等待对方输入房间号…");
             }
             @Override public void onMessage(JSONObject obj) {
-                // 中继发的通知用 t 字段，端上发的用 tag，两种都认
                 String tag = obj.optString("tag", obj.optString("t"));
                 if ("ready".equals(tag)) {
                     int peers = obj.optInt("peers", 1);
-                    setStatus(peers > 1 ? "已连上服务器，双方都在房间里"
-                                        : "已连上服务器，等待对方输入房间号…");
+                    setStatus(peers > 1 ? "已连上服务器，双方都在房间里" : "已连上服务器，等待对方输入房间号…");
                 } else if ("hello".equals(tag)) {
                     String from = obj.optString("role", "");
-                    if (from.equals(role)) return;   // 自己的回声，忽略
+                    if (from.equals(role)) return;
                     if ("guest".equals(from)) {
                         setStatus(sharing ? "对方已进入，正在传画面…" : "对方已进入，请点「② 开始分享屏幕」");
                     } else if ("host".equals(from)) {
@@ -435,12 +405,11 @@ public class MainActivity extends android.app.Activity {
     }
 
     private void disconnect() {
-        sharing = false;
         if (signal != null) {
             try { signal.sendTag("bye", new JSONObject()); } catch (Throwable ignored) {}
             signal.stop();
+            signal = null;
         }
-        signal = null;
         if (sharing) {
             stopService(new Intent(this, ShareService.class));
             sharing = false;
@@ -449,16 +418,13 @@ public class MainActivity extends android.app.Activity {
 
     @Override protected void onResume() {
         super.onResume();
-        // 从设置页开完无障碍回来，刷新提示
         if (statusView != null && sharing && !ShareService.isRunning()) {
             sharing = false;
             setStatus("屏幕分享已经停了，请重新点「开始分享屏幕」");
             return;
         }
         if (statusView != null && sharing) {
-            setStatus(ControlService.isReady()
-                    ? "无障碍已开启，对方现在可以操作你的屏幕"
-                    : "无障碍没开，对方只能看不能点");
+            setStatus(ControlService.isReady() ? "无障碍已开启，对方现在可以操作你的屏幕" : "无障碍没开，对方只能看不能点");
         }
     }
 
