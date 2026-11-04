@@ -110,7 +110,7 @@ public class RemoteSession extends android.app.Activity {
                 runOnUiThread(() -> { if (tip != null) tip.setText("已连上房间，等待对方开始分享…"); });
             }
             @Override public void onMessage(JSONObject obj) {
-                String t = obj.optString("t", obj.optString("tag"));
+                String t = obj.optString("tag", obj.optString("t"));
                 if ("hello".equals(t)) {
                     runOnUiThread(() -> {
                         if (tip != null && tip.getText().length() > 0) tip.setText("对方已在线，等待画面…");
@@ -192,7 +192,6 @@ public class RemoteSession extends android.app.Activity {
 
     @Override protected void onStart() {
         super.onStart();
-        lastFrameAt = System.currentTimeMillis();
         ui.postDelayed(stallCheck, 5000);
     }
 
@@ -200,8 +199,9 @@ public class RemoteSession extends android.app.Activity {
         @Override public void run() {
             if (isFinishing() || isDestroyed()) return;
             long idle = System.currentTimeMillis() - Math.max(lastFrameAt, created);
-            if (idle > 10000 && tip != null) {
-                tip.setText("已经 10 秒没收到画面了。\n可能是对方锁屏、切走了，或者网络不好。");
+            // 只在「曾经收到过画面」之后才提示，避免刚进来等对方开始分享时乱报
+            if (lastFrameAt > 0 && idle > 20000 && tip != null) {
+                tip.setText("已经 20 秒没收到画面了。\n可能是对方锁屏、切走了，或者网络不好。");
             }
             ui.postDelayed(this, 3000);
         }
@@ -210,7 +210,7 @@ public class RemoteSession extends android.app.Activity {
     private long created = 0;
 
     private void render(Bitmap bmp) {
-        lastFrameAt = System.currentTimeMillis();
+        lastFrameAt = System.currentTimeMillis();   // 收到过画面才置位
         runOnUiThread(() -> {
             if (screen == null || isFinishing() || isDestroyed()) {
                 if (!bmp.isRecycled()) bmp.recycle();

@@ -1,6 +1,8 @@
 package com.yuanxie;
 
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.provider.Settings;
@@ -36,10 +38,25 @@ public class MainActivity extends android.app.Activity {
     private LinearLayout root;
     private TextView statusView;
 
+    private android.content.BroadcastReceiver peerReceiver;
+
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         buildHome();
         handleResumeShare(getIntent());
+
+        peerReceiver = new android.content.BroadcastReceiver() {
+            @Override public void onReceive(android.content.Context c, Intent i) {
+                boolean online = i.getBooleanExtra("online", false);
+                setStatus(online ? "对方已进入" : "对方已离开");
+            }
+        };
+        IntentFilter f = new IntentFilter(ShareService.ACTION_PEER);
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(peerReceiver, f, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(peerReceiver, f);
+        }
     }
 
     @Override protected void onNewIntent(Intent intent) {
@@ -282,7 +299,8 @@ public class MainActivity extends android.app.Activity {
                 if ("host".equals(role)) setStatus("已连上服务器，等待对方输入房间号…");
             }
             @Override public void onMessage(JSONObject obj) {
-                String tag = obj.optString("tag");
+                // 中继发的通知用 t 字段，端上发的用 tag，两种都认
+                String tag = obj.optString("tag", obj.optString("t"));
                 if ("hello".equals(tag)) {
                     String from = obj.optString("role", "");
                     if (from.equals(role)) return;   // 自己的回声，忽略
@@ -338,6 +356,7 @@ public class MainActivity extends android.app.Activity {
     }
 
     @Override protected void onDestroy() {
+        try { if (peerReceiver != null) unregisterReceiver(peerReceiver); } catch (Throwable ignored) {}
         super.onDestroy();
         disconnect();
     }

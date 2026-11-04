@@ -67,9 +67,14 @@ public class Signal {
                 if (!running) return;
                 okhttp3.WebSocket w = ws;
                 if (w == null) continue;
-                long idle = System.currentTimeMillis() - Math.max(lastRecvAt, connectedAt);
-                if (idle > 12000) {
-                    // 12 秒没收到任何东西，判定假死，主动断开重连
+                long now = System.currentTimeMillis();
+                // 刚连上时给 45 秒宽限：对方可能还没开始分享，
+                // 这一段本来就不会有任何数据，不能误判成假死。
+                if (now - connectedAt < 45000 && lastRecvAt == 0) continue;
+
+                long idle = now - Math.max(lastRecvAt, connectedAt);
+                if (idle > 15000) {
+                    // 15 秒没收到任何东西，判定假死，主动断开重连
                     if (listener != null) listener.onClosed("连接似乎卡住了，正在重连…");
                     try { w.cancel(); } catch (Exception ignored) {}
                     ws = null;
@@ -83,6 +88,12 @@ public class Signal {
 
     private void connect() {
         if (!running) return;
+        // 建新连接前先收掉旧的，否则会同时存在两条连接互相抢消息
+        okhttp3.WebSocket old = ws;
+        if (old != null) {
+            ws = null;
+            try { old.cancel(); } catch (Exception ignored) {}
+        }
         okhttp3.Request req = new okhttp3.Request.Builder().url(url()).build();
         ws = client.newWebSocket(req, new okhttp3.WebSocketListener() {
             @Override public void onOpen(okhttp3.WebSocket w, okhttp3.Response r) {
@@ -154,14 +165,20 @@ public class Signal {
     private volatile int retry = 0;
     private volatile long lastRecvAt = 0;
     private volatile long connectedAt = 0;
+    private final java.util.concurrent.atomic.AtomicBoolean reconnecting =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
 
     private void reconnectLater() {
         if (!running) return;
+        // 同一时间只允许一条重连线程，避免并发建出多条连接
+        if (!reconnecting.compareAndSet(false, true)) return;
+
         // 指数退避：2s, 4s, 8s…最多 30s，避免断网时疯狂重连耗电
         retry = Math.min(retry + 1, 5);
         long delay = Math.min(30000L, 2000L * (1L << (retry - 1)));
         new Thread(() -> {
             try { Thread.sleep(delay); } catch (InterruptedException ignored) {}
+            reconnecting.set(false);
             if (running) connect();
         }).start();
     }
@@ -214,6 +231,7 @@ public class Signal {
 
     public void stop() {
         running = false;
+        reconnecting.set(false);
         pending.clear();
         okhttp3.WebSocket w = ws;
         ws = null;

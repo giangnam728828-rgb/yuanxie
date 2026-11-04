@@ -40,6 +40,7 @@ public class ShareService extends Service {
     public static final String EXTRA_RESULT_CODE = "rc";
     public static final String EXTRA_RESULT_DATA = "rd";
     public static final String EXTRA_ROOM = "room";
+    public static final String ACTION_PEER = "com.yuanxie.PEER";
 
     private MediaProjection projection;
     private VirtualDisplay vd;
@@ -139,8 +140,11 @@ public class ShareService extends Service {
         out = new Signal(room, "host", RelayConfig.base(this), new Signal.Listener() {
             @Override public void onOpen() {}
             @Override public void onMessage(JSONObject obj) {
-                String tag = obj.optString("tag");
-                if ("cmd".equals(tag)) {
+                String tag = obj.optString("tag", obj.optString("t"));
+                if ("peer".equals(tag)) {
+                    // 协助方上下线，通知前台界面刷新状态
+                    sendBroadcast(new Intent(ACTION_PEER).putExtra("online", obj.optBoolean("online", false)));
+                } else if ("cmd".equals(tag)) {
                     ControlService.run(ShareService.this, obj);
                     TouchOverlay.dot(ShareService.this, obj.optDouble("x", 0), obj.optDouble("y", 0));
                 } else if ("tapScreen".equals(tag) || "swipeScreen".equals(tag)) {

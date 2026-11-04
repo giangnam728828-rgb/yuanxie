@@ -81,8 +81,8 @@ export class Room {
     // 双向告知在线状态
     const peer = findPeer(this.ctx, role);
     if (peer) {
-      safeSend(peer, { t: "peer", online: true, who: role });
-      safeSend(server, { t: "peer", online: true, who: other(role) });
+      safeSend(peer, { t: "peer", tag: "peer", online: true, who: role });
+      safeSend(server, { t: "peer", tag: "peer", online: true, who: other(role) });
     }
 
     return new Response(null, { status: 101, webSocket: client });
@@ -105,14 +105,14 @@ export class Room {
     const myRole = roleOf(ws);
     try { ws.close(code === 1005 || code === 1006 ? 1000 : code, reason || ""); } catch (e) {}
     const p = findPeer(this.ctx, myRole);
-    if (p) safeSend(p, { t: "peer", online: false, who: myRole });
+    if (p) safeSend(p, { t: "peer", tag: "peer", online: false, who: myRole });
   }
 
   async webSocketError(ws, error) {
     const myRole = roleOf(ws);
     try { ws.close(1011, "error"); } catch (e) {}
     const p = findPeer(this.ctx, myRole);
-    if (p) safeSend(p, { t: "peer", online: false, who: myRole });
+    if (p) safeSend(p, { t: "peer", tag: "peer", online: false, who: myRole });
   }
 }
 
