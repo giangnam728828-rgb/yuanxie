@@ -57,11 +57,15 @@ public class MainActivity extends android.app.Activity {
                 setStatus(online ? "对方已进入" : "对方已离开");
             }
         };
-        IntentFilter f = new IntentFilter(ShareService.ACTION_PEER);
-        if (android.os.Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(peerReceiver, f, Context.RECEIVER_NOT_EXPORTED);
-        } else {
-            registerReceiver(peerReceiver, f);
+        try {
+            IntentFilter f = new IntentFilter(ShareService.ACTION_PEER);
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(peerReceiver, f, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(peerReceiver, f);
+            }
+        } catch (Throwable ignored) {
+            // 注册失败不影响使用，服务会直接回调界面
         }
     }
 
@@ -307,11 +311,18 @@ public class MainActivity extends android.app.Activity {
                         Toast.makeText(this, "房间号太长了", Toast.LENGTH_SHORT).show();
                         return;
                     }
-                    d.dismiss();
                     room = r;
                     Intent i = new Intent(this, RemoteSession.class);
                     i.putExtra("room", r);
-                    startActivity(i);
+                    try {
+                        startActivity(i);
+                        d.dismiss();
+                    } catch (Throwable t) {
+                        // 打不开就明确说，绝不闪退
+                        Toast.makeText(this,
+                                "打不开协助界面：" + t.getClass().getSimpleName(),
+                                Toast.LENGTH_LONG).show();
+                    }
                 }));
         d.show();
     }

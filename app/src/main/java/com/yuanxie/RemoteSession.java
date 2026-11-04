@@ -53,6 +53,12 @@ public class RemoteSession extends android.app.Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         current = this;
         room = getIntent().getStringExtra("room");
+        if (room == null || room.trim().isEmpty()) {
+            android.widget.Toast.makeText(this, "房间号是空的，请返回重新输入", android.widget.Toast.LENGTH_LONG).show();
+            finish();
+            return;
+        }
+        room = room.trim().toLowerCase();
         created = System.currentTimeMillis();
         build();
         connect();

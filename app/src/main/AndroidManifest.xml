@@ -27,6 +27,15 @@
             </intent-filter>
         </activity>
 
+        <!-- 协助方看的画面在这里显示。
+             没有这段注册，startActivity 会抛 ActivityNotFoundException 直接闪退。 -->
+        <activity
+            android:name=".RemoteSession"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.YuanXie" />
+
         <service
             android:name=".ControlService"
             android:exported="true"
