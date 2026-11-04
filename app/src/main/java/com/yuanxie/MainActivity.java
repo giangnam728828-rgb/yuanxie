@@ -39,12 +39,18 @@ public class MainActivity extends android.app.Activity {
     private TextView statusView;
 
     private android.content.BroadcastReceiver peerReceiver;
+    /** 分享服务回头找界面用；品牌机后台广播不可靠时靠它 */
+    static MainActivity current;
+    public void onPeerChanged(boolean online) {
+        runOnUiThread(() -> setStatus(online ? "对方已进入" : "对方已离开"));
+    }
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         buildHome();
         handleResumeShare(getIntent());
 
+        current = this;
         peerReceiver = new android.content.BroadcastReceiver() {
             @Override public void onReceive(android.content.Context c, Intent i) {
                 boolean online = i.getBooleanExtra("online", false);
@@ -232,15 +238,35 @@ public class MainActivity extends android.app.Activity {
             i.putExtra(ShareService.EXTRA_RESULT_CODE, res);
             i.putExtra(ShareService.EXTRA_RESULT_DATA, data);
             i.putExtra(ShareService.EXTRA_ROOM, room);
-            try {
-                if (sharing) stopService(new Intent(this, ShareService.class));
-                startForegroundService(i);
-                sharing = true;
-            } catch (Throwable t) {
-                sharing = false;
-                setStatus("启动屏幕分享失败：" + t.getClass().getSimpleName());
+            boolean started = false;
+            if (sharing) {
+                try { stopService(new Intent(this, ShareService.class)); } catch (Throwable ignored) {}
             }
-            setStatus("已开始分享，等待对方连接…" + (ControlService.isReady() ? "" : "（未开无障碍，只能看不能点）"));
+            // 品牌机（小米/华为/OPPO/vivo 等）在 Android 12+ 会限制后台启动前台服务。
+            // 先按标准方式启动，被拒就退一步用普通 startService，再不行才提示用户。
+            try {
+                if (android.os.Build.VERSION.SDK_INT >= 26) {
+                    startForegroundService(i);
+                } else {
+                    startService(i);
+                }
+                started = true;
+            } catch (Throwable t1) {
+                try {
+                    startService(i);
+                    started = true;
+                } catch (Throwable t2) {
+                    started = false;
+                }
+            }
+            sharing = started;
+            if (started) {
+                setStatus("已开始分享，等待对方连接…"
+                        + (ControlService.isReady() ? "" : "（未开无障碍，只能看不能点）"));
+            } else {
+                setStatus("系统不允许启动屏幕分享。请把「远协」加入后台运行白名单后重试：\n"
+                        + "设置 → 应用管理 → 远协 → 省电策略 → 无限制");
+            }
         } else if (req == REQ_PROJECTION) {
             setStatus("你取消了屏幕分享");
         }
@@ -356,6 +382,7 @@ public class MainActivity extends android.app.Activity {
     }
 
     @Override protected void onDestroy() {
+        if (current == this) current = null;
         try { if (peerReceiver != null) unregisterReceiver(peerReceiver); } catch (Throwable ignored) {}
         super.onDestroy();
         disconnect();

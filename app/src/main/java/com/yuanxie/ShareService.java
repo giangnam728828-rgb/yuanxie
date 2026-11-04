@@ -142,8 +142,14 @@ public class ShareService extends Service {
             @Override public void onMessage(JSONObject obj) {
                 String tag = obj.optString("tag", obj.optString("t"));
                 if ("peer".equals(tag)) {
-                    // 协助方上下线，通知前台界面刷新状态
-                    sendBroadcast(new Intent(ACTION_PEER).putExtra("online", obj.optBoolean("online", false)));
+                    // 协助方上下线。品牌机可能限制后台广播，所以直接回调界面，
+                    // 广播只作为兜底（界面不在前台时靠它）。
+                    boolean online = obj.optBoolean("online", false);
+                    MainActivity ui = MainActivity.current;
+                    if (ui != null) ui.onPeerChanged(online);
+                    try {
+                        sendBroadcast(new Intent(ACTION_PEER).putExtra("online", online));
+                    } catch (Throwable ignored) {}
                 } else if ("cmd".equals(tag)) {
                     ControlService.run(ShareService.this, obj);
                     TouchOverlay.dot(ShareService.this, obj.optDouble("x", 0), obj.optDouble("y", 0));
@@ -244,6 +250,10 @@ public class ShareService extends Service {
     }
 
     private void startForegroundSelf() {
+        try { startForegroundSelfInner(); } catch (Throwable ignored) {}
+    }
+
+    private void startForegroundSelfInner() {
         if (Build.VERSION.SDK_INT < 26) return;
         NotificationChannel ch = new NotificationChannel(
                 "yuanxie", "远协屏幕分享", NotificationManager.IMPORTANCE_LOW);
