@@ -80,24 +80,18 @@ export class Room {
     this.ctx.acceptWebSocket(server);
     try { server.serializeAttachment({ role: role }); } catch (e) {}
 
-    // 重要：不能在这里直接 server.send()。
-    // 此时 HTTP 101 还没返回，客户端仍在等握手响应，这时发出的消息会丢失。
-    // 所以要等响应交出去之后再发。
+    // 关键修正：
+    // 1. acceptWebSocket 之后，连接已经被接受，此时发消息会被系统排队等待握手完成。
+    // 2. 不能用 waitUntil（它不一定可用，且 DO 休眠时可能丢失）。
+    // 3. 发消息是临时的同步操作，但 OKHttp 在等 101 响应，所以不会丢。
     const peerBefore = findPeer(this.ctx, role, server);
-    this.ctx.waitUntil?.((async () => {
-      // 让出一轮事件循环，确保 101 已经交给客户端
-      await new Promise((r) => setTimeout(r, 0));
-      try {
-        safeSend(server, {
-          t: "ready", tag: "ready", who: role,
-          peers: this.ctx.getWebSockets().length
-        });
-        if (peerBefore) {
-          safeSend(peerBefore, { t: "peer", tag: "peer", online: true, who: role });
-          safeSend(server, { t: "peer", tag: "peer", online: true, who: other(role) });
-        }
-      } catch (e) {}
-    })());
+    try {
+      safeSend(server, { t: "ready", tag: "ready", who: role, peers: 1 });
+    } catch (e) {}
+    if (peerBefore) {
+      safeSend(peerBefore, { t: "peer", tag: "peer", online: true, who: role });
+      safeSend(server, { t: "peer", tag: "peer", online: true, who: other(role) });
+    }
 
     return new Response(null, { status: 101, webSocket: client });
   }
