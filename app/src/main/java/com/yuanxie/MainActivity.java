@@ -170,15 +170,58 @@ public class MainActivity extends android.app.Activity {
                         .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
                         .build();
                 okhttp3.Request req = new okhttp3.Request.Builder().url(http).build();
+                String httpResult;
                 try (okhttp3.Response resp = c.newCall(req).execute()) {
                     String body = resp.body() == null ? "" : resp.body().string();
                     if (resp.code() == 200 && body.contains("yuanxie relay ok")) {
-                        result = "服务器正常：" + base;
+                        httpResult = "第一步 普通连接：正常";
                     } else {
-                        result = "服务器回应异常（HTTP " + resp.code() + "）："
-                                + body.substring(0, Math.min(120, body.length()));
+                        httpResult = "第一步 普通连接：异常 HTTP " + resp.code();
                     }
                 }
+
+                // 第二步：真正测 WebSocket（这才是实际用的协议）
+                String wsResult;
+                try {
+                    String testUrl = base + "/test" + (System.currentTimeMillis() % 100000);
+                    final java.util.concurrent.CountDownLatch latch =
+                            new java.util.concurrent.CountDownLatch(1);
+                    final StringBuilder note = new StringBuilder();
+                    okhttp3.OkHttpClient wc = new okhttp3.OkHttpClient.Builder()
+                            .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                            .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                            .build();
+                    okhttp3.Request wreq = new okhttp3.Request.Builder().url(testUrl + "?role=host").build();
+                    okhttp3.WebSocket sock = wc.newWebSocket(wreq, new okhttp3.WebSocketListener() {
+                        @Override public void onOpen(okhttp3.WebSocket w, okhttp3.Response r) {
+                            note.append("第二步 长连接通道：连接成功（握手正常）");
+                            try { w.close(1000, "test done"); } catch (Throwable ignored) {}
+                            latch.countDown();
+                        }
+                        @Override public void onFailure(okhttp3.WebSocket w, Throwable t, okhttp3.Response r) {
+                            note.append("第二步 长连接通道：失败 — ").append(Signal.describeThrowable(t));
+                            if (r != null) note.append("（HTTP ").append(r.code()).append("）");
+                            latch.countDown();
+                        }
+                        @Override public void onClosed(okhttp3.WebSocket w, int code, String reason) {
+                            if (latch.getCount() > 0) {
+                                note.append("第二步 长连接通道：被关闭 code=").append(code);
+                                latch.countDown();
+                            }
+                        }
+                    });
+                    boolean done = latch.await(20, java.util.concurrent.TimeUnit.SECONDS);
+                    if (!done) {
+                        wsResult = "第二步 长连接通道：超时（20 秒没反应）";
+                        try { sock.cancel(); } catch (Throwable ignored) {}
+                    } else {
+                        wsResult = note.toString();
+                    }
+                } catch (Throwable t) {
+                    wsResult = "第二步 长连接通道：异常 — " + Signal.describeThrowable(t);
+                }
+
+                result = httpResult + "\n" + wsResult;
             } catch (Throwable t) {
                 result = "连不上服务器：" + Signal.describeThrowable(t);
             }

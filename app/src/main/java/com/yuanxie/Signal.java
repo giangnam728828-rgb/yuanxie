@@ -54,12 +54,32 @@ public class Signal {
         running = true;
         connect();
         startWatchdog();
+        pingPeer();
     }
 
     /**
      * 看门狗：长时间收不到任何数据就主动重连。
      * 中继休眠、网络抖动之后，连接可能"假活"——看着没断，其实收不到东西。
      */
+    /** 连接建立后检测对端是否回应，避免「 handshake 成功但消息被_Durable Object_延误 」 */
+    private void pingPeer() {
+        okhttp3.WebSocket w = ws;
+        if (w == null) return;
+        Thread t = new Thread(() -> {
+            try {
+                Thread.sleep(10000);
+                if (!running) return;
+                if (lastRecvAt == 0 && connectedAt > 0
+                        && System.currentTimeMillis() - connectedAt > 10000) {
+                    // 10 秒了还没收到任何数据，主动发消息测试
+                    try { w.send("{"tag":"ping"}"); } catch (Exception ignored) {}
+                }
+            } catch (Throwable ignored) {}
+        });
+        t.setDaemon(true);
+        t.start();
+    }
+
     private void startWatchdog() {
         Thread t = new Thread(() -> {
             while (running) {
