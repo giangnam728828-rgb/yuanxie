@@ -9,3 +9,10 @@
 .externalNativeBuild
 .cxx
 local.properties
+
+# 签名文件绝不能上传到公开仓库
+yuanxie-signing/
+*.p12
+*.keystore
+*.jks
+signing.properties

@@ -22,8 +22,35 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v3
 
+      # 还原固定签名文件。
+      # 这样每次打出来的 APK 签名都一样，新版本可以直接覆盖安装，
+      # 不用先卸载（卸载会把房间号和设置清掉）。
+      - name: Restore fixed signing key
+        env:
+          KEY_BASE64: ${{ secrets.YUANXIE_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEY_BASE64" ]; then
+            mkdir -p yuanxie-signing
+            echo "$KEY_BASE64" | base64 -d > yuanxie-signing/yuanxie.p12
+            echo "已还原固定签名文件（${{ secrets.YUANXIE_KEY_ALIAS }}）"
+          else
+            echo "::warning::没有配置签名密钥，本次将使用临时签名，装新版前需要先卸载旧版"
+          fi
+
       - name: Build APK
+        env:
+          YUANXIE_KEYSTORE: ${{ github.workspace }}/yuanxie-signing/yuanxie.p12
+          YUANXIE_STORE_PASS: ${{ secrets.YUANXIE_STORE_PASS }}
+          YUANXIE_KEY_ALIAS: ${{ secrets.YUANXIE_KEY_ALIAS }}
+          YUANXIE_KEY_PASS: ${{ secrets.YUANXIE_KEY_PASS }}
         run: gradle wrapper --gradle-version 8.7 && ./gradlew assembleDebug --no-daemon
+
+      # 把签名指纹打出来，方便核对每次是不是同一个签名
+      - name: Show signing fingerprint
+        run: |
+          APK=$(ls app/build/outputs/apk/debug/*.apk | head -1)
+          echo "APK: $APK"
+          keytool -printcert -jarfile "$APK" | grep -E "SHA256|Owner" || true
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
@@ -37,7 +64,10 @@ jobs:
           tag_name: build-${{ github.run_number }}
           name: 远协 build ${{ github.run_number }}
           body: |
-            下载 yuanxie-debug.apk 安装即可。
+            直接覆盖安装即可，不用先卸载（已改用固定签名）。
+
+            如果是从 build-21 或更早的版本升级，这一次需要先卸载旧版再装；
+            从本版本开始，以后都不用再卸载了。
           files: app/build/outputs/apk/debug/*.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
