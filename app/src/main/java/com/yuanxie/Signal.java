@@ -138,14 +138,14 @@ public class Signal {
                     continue;
                 }
 
-                long idle = now - lastRecvAt;
-                if (idle > 20000) {
-                    // 20 秒没收到任何东西，判定假死，主动断开重连
-                    if (listener != null) listener.onClosed("连接似乎卡住了，正在重连…");
-                    try { w.cancel(); } catch (Exception ignored) {}
-                    ws = null;
-                    reconnectLater();
-                }
+                // 情况三：连上了、也收到过数据，只是暂时没人说话。
+                // 这里以前是「20 秒没收到东西就重连」——这是错的：
+                // 房间里只有自己一个人时，本来就没有任何数据下行，
+                // 于是一条完全健康的连接每 20 秒就被自己掐断一次；
+                // 再叠加 connectedAt 不重置的旧问题，就会卡死在重连循环里。
+                // 真正的假死检测交给 OkHttp 的 pingInterval(15s)：
+                // 它靠 PING/PONG 帧判断，收不到 PONG 会自己触发 onFailure，
+                // 比按「有没有业务数据」猜要可靠得多。所以这里不再主动掐。
             }
         });
         t.setDaemon(true);
