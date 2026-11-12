@@ -136,8 +136,15 @@ public class RemoteSession extends android.app.Activity {
         soundBtn.setOnClickListener(v -> {
             soundOn = !soundOn;
             soundBtn.setText(soundOn ? "🔊 声音：开" : "🔇 声音：关");
-            if (!soundOn && player != null) player.stop();
-            if (soundOn && player != null) player.start();
+            // 两路播放器一起开关：只关系统声音的话，
+            // 用户以为静音了，结果对方说话还在响，会很难受。
+            if (!soundOn) {
+                if (player != null) player.stop();
+                if (voiceIn != null) voiceIn.stop();
+            } else {
+                if (player != null) player.start();
+                if (voiceIn != null) voiceIn.start();
+            }
         });
         FrameLayout.LayoutParams sl = new FrameLayout.LayoutParams(-2, -2);
         sl.gravity = android.view.Gravity.TOP | android.view.Gravity.END;
