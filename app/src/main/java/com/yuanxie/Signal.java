@@ -108,15 +108,30 @@ public class Signal {
                 if (w == null) continue;
                 long now = System.currentTimeMillis();
 
-                // 判据：距「上次收到数据」的间隔，而不是和连接建立时刻比。
-                // 之前用 Math.max(lastRecvAt, connectedAt) 是错的：
-                // 连接建立后一直没有数据时，idle 会等于连接时长，
-                // 宽限期一过就必然触发重连，形成永远重连的死循环。
+                // 判据分三段，各自用正确的时间基准：
+                //   1) 还没握手成功 → 从 attemptAt 算，给 20 秒
+                //   2) 握上了但没数据 → 从 connectedAt 算，给 45 秒
+                //   3) 平时 → 距上次收到数据超过 20 秒判假死
+                // 历史坑：这三段以前共用了 connectedAt，而它在握手成功前恒为 0，
+                // 于是 now-0 永远大于阈值，新连接还没握手就被自己杀掉，
+                // 表现为一直显示「连不上中继，正在重试…」且永远好不了。
+                // 情况一：还没握手成功。用「本次尝试」的起点来算超时。
+                // 以前这里用 connectedAt，而它握手成功前一直是 0，导致
+                // now - 0 恒大于 45 秒 —— 新连接刚建好就被自己杀掉。
+                if (connectedAt == 0) {
+                    if (now - attemptAt < 20000) continue;   // 给握手 20 秒
+                    if (listener != null) listener.onClosed("连接中继超时"
+                            + (lastWhy.isEmpty() ? "" : "：" + lastWhy) + "，正在重试…");
+                    try { w.cancel(); } catch (Exception ignored) {}
+                    ws = null;
+                    reconnectLater();
+                    continue;
+                }
+
                 if (lastRecvAt == 0) {
-                    // 还没收到过任何数据：只要没超过 45 秒就不算异常
+                    // 握手成功了但一条数据都没来：从握手成功时刻算，给 45 秒
                     if (now - connectedAt < 45000) continue;
-                    // 超过 45 秒仍无任何数据，才算真有问题
-                    if (listener != null) listener.onClosed("连不上中继，正在重试…");
+                    if (listener != null) listener.onClosed("已连上中继，但一直没收到回应，正在重试…");
                     try { w.cancel(); } catch (Exception ignored) {}
                     ws = null;
                     reconnectLater();
@@ -146,6 +161,12 @@ public class Signal {
             try { old.cancel(); } catch (Exception ignored) {}
         }
         lastRecvAt = 0;
+        // 关键：必须把 connectedAt 清零、把 attemptAt 设成本次尝试的时刻。
+        // 之前不清零，重连时看门狗拿旧的 connectedAt 一算就判定「超时」，
+        // 新连接在握手完成前就被杀掉，形成永远连不上的死循环。
+        connectedAt = 0;
+        attemptAt = System.currentTimeMillis();
+        lastWhy = "";
         okhttp3.Request req = new okhttp3.Request.Builder().url(url()).build();
         ws = client.newWebSocket(req, new okhttp3.WebSocketListener() {
             @Override public void onOpen(okhttp3.WebSocket w, okhttp3.Response r) {
@@ -176,6 +197,10 @@ public class Signal {
                 if (running && ws == w) {
                     // 把真实原因报出来，否则出问题只能看到一句笼统的"连接断开"
                     String why = describe(t, r);
+                    lastWhy = why;
+                    // 必须清空 ws：否则看门狗还会盯着这条已死的连接，
+                    // 过一会儿用一句笼统的「连不上中继」把真实原因覆盖掉
+                    ws = null;
                     if (listener != null) listener.onClosed(why);
                     reconnectLater();
                 }
@@ -183,6 +208,7 @@ public class Signal {
 
             @Override public void onClosed(okhttp3.WebSocket w, int code, String reason) {
                 if (!running || ws != w) return;
+                ws = null;
                 if (listener != null) listener.onClosed("中继关闭了连接（" + code + "），正在重连…");
                 reconnectLater();
             }
@@ -292,7 +318,12 @@ public class Signal {
 
     private volatile int retry = 0;
     private volatile long lastRecvAt = 0;
+    /** 握手成功的时间；重连时会被清零，不能拿它去衡量「这次尝试」的耗时 */
     private volatile long connectedAt = 0;
+    /** 本次连接尝试的开始时间。看门狗必须用它来算握手超时，否则会错杀新连接 */
+    private volatile long attemptAt = 0;
+    /** 上一次失败的原始原因，重试提示里带上，免得只剩一句笼统的话 */
+    private volatile String lastWhy = "";
     private final java.util.concurrent.atomic.AtomicBoolean reconnecting =
             new java.util.concurrent.atomic.AtomicBoolean(false);
 
