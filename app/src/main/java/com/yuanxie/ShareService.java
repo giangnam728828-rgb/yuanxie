@@ -409,7 +409,7 @@ public class ShareService extends Service {
                 .setContentText(micOn
                         ? "对方能看见屏幕，并且能听见你说话"
                         : "对方可以看见并操作你的屏幕")
-                .setSmallIcon(android.R.drawable.ic_menu_view)
+                .setSmallIcon(R.drawable.ic_notify)
                 .build();
         // 带上类型再 startForeground：安卓 14+ 必须显式声明这次用到哪些前台类型，
         // 只声明 mediaProjection 的话，麦克风会在后台被静默掐断（听起来就是没声音）。
@@ -441,7 +441,7 @@ public class ShareService extends Service {
                     .setContentText(micOn
                             ? "对方能看见屏幕，并且能听见你说话"
                             : "对方可以看见并操作你的屏幕")
-                    .setSmallIcon(android.R.drawable.ic_menu_view)
+                    .setSmallIcon(R.drawable.ic_notify)
                     .build();
             nm.notify(9, n);
         } catch (Throwable ignored) {}

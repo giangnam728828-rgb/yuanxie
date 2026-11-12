@@ -9,6 +9,7 @@ import android.provider.Settings;
 import android.text.InputType;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -34,7 +35,13 @@ public class MainActivity extends android.app.Activity {
     private boolean soundOn = true;
     /** 开始分享时想不想同时开麦 */
     private boolean micWant = false;
-    private Button micBtn;
+    /** 麦克风那一行的容器，用来改底色表示「正在开麦」 */
+    private LinearLayout micRowView;
+    /** 是否在房间页（决定返回键行为） */
+    private boolean inRoom;
+    private boolean inRoomHost;
+    /** 房间页顶部的状态胶囊 */
+    private TextView statusPill;
 
     private Signal signal;
     private String role;
@@ -59,7 +66,7 @@ public class MainActivity extends android.app.Activity {
     /** 麦克风开/关状态变化（服务那边通知过来） */
     public void onMicChanged(boolean on) {
         runOnUiThread(() -> {
-            if (micBtn != null) micBtn.setText(micLabel(on));
+            syncMicUi(on);
             if (on) setStatus("麦克风已开：对方能听见你说话");
         });
     }
@@ -109,65 +116,110 @@ public class MainActivity extends android.app.Activity {
     }
 
     // ---------- UI ----------
-    private int dp(float v) { return (int) (v * getResources().getDisplayMetrics().density); }
-
-    private TextView text(String s, int sp, int color) {
-        TextView t = new TextView(this);
-        t.setText(s);
-        t.setTextSize(sp);
-        t.setTextColor(color);
-        t.setPadding(0, dp(8), 0, dp(8));
-        t.setLineSpacing(dp(4), 1f);
-        return t;
-    }
-
-    private Button button(String label) {
-        Button b = new Button(this);
-        b.setText(label);
-        b.setTextSize(17);
-        b.setAllCaps(false);
-        return b;
-    }
-
-    private LinearLayout.LayoutParams wide() {
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        p.topMargin = dp(8);
-        return p;
-    }
+    private int dp(float v) { return Ui.dp(this, v); }
 
     private void buildHome() {
+        inRoom = false;
+        joinPage = false;
+        statusPill = null;
+        micRowView = null;
         ScrollView sc = new ScrollView(this);
-        sc.setBackgroundColor(0xFF0D1117);
+        sc.setFillViewport(true);
+        sc.setBackground(Ui.vGradient(this, Ui.BG_TOP, Ui.BG, 0));
+
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(22), dp(30), dp(22), dp(30));
+        root.setPadding(dp(20), dp(28), dp(20), dp(28));
         sc.addView(root);
         setContentView(sc);
 
-        TextView title = text("远协", 32, 0xFFFFFFFF);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        root.addView(title);
-        root.addView(text("远程协助 · 看得到 · 点得到", 14, 0xFF8B949E));
+        // 顶部品牌区：图标 + 名字 + 一句话说明
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        top.addView(Ui.iconBadge(this, R.drawable.ic_share_screen, 0xFFFFFFFF,
+                Ui.PRIMARY, 52));
+        LinearLayout names = new LinearLayout(this);
+        names.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        nlp.leftMargin = dp(14);
+        top.addView(names, nlp);
+        names.addView(Ui.label(this, "远协", 26, Ui.TEXT, true));
+        TextView tag = Ui.label(this, "远程协助 · 看得到 · 点得到", 13, Ui.TEXT_2);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        tlp.topMargin = dp(3);
+        names.addView(tag, tlp);
+        root.addView(top);
 
-        Button share = button("我要被帮助（分享屏幕）");
-        share.setOnClickListener(v -> asHost());
-        root.addView(share, wide());
+        root.addView(Ui.gap(this, 26));
 
-        Button watch = button("我要帮人（观看并操作）");
-        watch.setOnClickListener(v -> asGuest());
-        root.addView(watch, wide());
+        // 两个身份入口：做成大卡片，比原来的灰按钮清楚
+        LinearLayout helpMe = Ui.actionCard(this, R.drawable.ic_share_screen,
+                "我要被帮助", "把屏幕分享给对方，让对方看着并替我操作",
+                Ui.PRIMARY, this::asHost);
+        root.addView(helpMe, Ui.wide(this, 0));
 
-        relayState();
+        root.addView(Ui.gap(this, 12));
 
-        // 自检按钮：直接测一遍中继，把失败原因显示出来
-        Button diag = button("检查服务器连接");
+        LinearLayout helpOther = Ui.actionCard(this, R.drawable.ic_control,
+                "我要帮人", "输入对方的房间号，能看到画面并直接点击",
+                Ui.GREEN, this::asGuest);
+        root.addView(helpOther, Ui.wide(this, 0));
+
+        root.addView(Ui.gap(this, 24));
+
+        // 服务器状态
+        LinearLayout srv = Ui.card(this);
+        LinearLayout srvRow = new LinearLayout(this);
+        srvRow.setOrientation(LinearLayout.HORIZONTAL);
+        srvRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        boolean ok = RelayConfig.configured(this);
+        srvRow.addView(Ui.iconBadge(this, R.drawable.ic_link,
+                ok ? Ui.GREEN : Ui.AMBER, Ui.withAlpha(ok ? Ui.GREEN : Ui.AMBER, 0.14f), 36));
+        LinearLayout srvCol = new LinearLayout(this);
+        srvCol.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams sclp = new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        sclp.leftMargin = dp(12);
+        srvRow.addView(srvCol, sclp);
+        srvCol.addView(Ui.label(this, ok ? "服务器已就绪" : "还没配置服务器", 14, Ui.TEXT, true));
+        TextView addr = Ui.label(this,
+                ok ? RelayConfig.base(this) : "请先部署中继，详见 README", 11.5f, Ui.TEXT_3);
+        addr.setLineSpacing(dp(2), 1f);
+        LinearLayout.LayoutParams al = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        al.topMargin = dp(3);
+        srvCol.addView(addr, al);
+        srvRow.addView(Ui.pill(this, ok ? "在线" : "未配置", ok ? Ui.GREEN : Ui.AMBER));
+        srv.addView(srvRow);
+
+        srv.addView(Ui.gap(this, 12));
+
+        TextView diag = Ui.outlineButton(this, "检查服务器连接", Ui.PRIMARY);
         diag.setOnClickListener(v -> runSelfCheck(diag));
-        root.addView(diag, wide());
+        srv.addView(diag, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        root.addView(srv);
+
+        // 首页也需要一个能显示文字的地方：检查服务器连接的结果就显示在这
+        statusView = Ui.label(this, "", 12, Ui.TEXT_2);
+        statusView.setLineSpacing(dp(4), 1f);
+        statusView.setVisibility(android.view.View.GONE);
+        root.addView(statusView, Ui.wide(this, 14));
+
+        root.addView(Ui.gap(this, 16));
+
+        TextView hint = Ui.label(this,
+                "被帮助的一方要打开「无障碍」，对方才能替你点屏幕；不开也能被看到画面。"
+                        + "全程随时可以点「断开」。", 12, Ui.TEXT_3);
+        hint.setLineSpacing(dp(4), 1f);
+        root.addView(hint);
     }
 
     /** 一步一步测中继，失败在哪步就报哪步，不用猜。 */
-    private void runSelfCheck(Button btn) {
+    private void runSelfCheck(TextView btn) {
         btn.setEnabled(false);
         btn.setText("正在检查…");
         setStatus("正在检查服务器连接…");
@@ -247,19 +299,27 @@ public class MainActivity extends android.app.Activity {
         }).start();
     }
 
-    private void relayState() {
-        boolean ok = RelayConfig.configured(this);
-        root.addView(text(ok
-                ? "服务器：" + RelayConfig.base(this)
-                : "⚠ 还没配服务器地址，请先在设置里部署中继（见 README）", 12, ok ? 0xFF6E7681 : 0xFFFF7B72));
-
-        root.addView(text("被帮助的一方需要打开「无障碍」开关，对方才能替你点屏幕；"
-                + "不打开也能被看到画面。全过程随时可点「断开」。", 13, 0xFF6E7681));
-    }
-
     private void setStatus(String s) {
         TextView v = statusView;
-        if (v != null) runOnUiThread(() -> v.setText(s));
+        if (v != null) runOnUiThread(() -> {
+            v.setText(s);
+            v.setVisibility(s == null || s.isEmpty()
+                    ? android.view.View.GONE : android.view.View.VISIBLE);
+        });
+        // 顺手更新顶部胶囊，让用户在滚动上方也能看到当前状态
+        if (statusPill != null) {
+            String t = s;
+            boolean bad = t.startsWith("⚠") || t.contains("失败") || t.contains("不允许")
+                    || t.contains("断开") || t.contains("连不上");
+            boolean good = t.contains("已开") || t.contains("已进入") || t.contains("已开始")
+                    || t.contains("正常");
+            runOnUiThread(() -> {
+                if (statusPill == null) return;
+                if (bad) setPill("需要注意", Ui.AMBER);
+                else if (good) setPill("已连接", Ui.GREEN);
+                else setPill("连接中…", Ui.AMBER);
+            });
+        }
     }
 
     // ---------- 被帮助方 ----------
@@ -275,72 +335,284 @@ public class MainActivity extends android.app.Activity {
     }
 
     private void renderRoom(boolean host) {
-        root.removeAllViews();
+        inRoom = true;
+        inRoomHost = host;
 
-        TextView h = text(host ? "把房间号告诉对方" : "房间 " + room, 22, 0xFFFFFFFF);
-        h.setTypeface(Typeface.DEFAULT_BOLD);
-        root.addView(h);
+        // 房间页也换成可滚动的整页，和首页同一套底色
+        ScrollView sc = new ScrollView(this);
+        sc.setFillViewport(true);
+        sc.setBackground(Ui.vGradient(this, Ui.BG_TOP, Ui.BG, 0));
+        root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(20), dp(18), dp(20), dp(28));
+        sc.addView(root);
+        setContentView(sc);
+
+        // ---- 顶栏：返回箭头 + 标题 + 状态 ----
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(android.view.Gravity.CENTER_VERTICAL);
+
+        ImageView backIcon = new ImageView(this);
+        backIcon.setImageResource(R.drawable.ic_back);
+        backIcon.setColorFilter(Ui.TEXT);
+        LinearLayout backWrap = new LinearLayout(this);
+        backWrap.setGravity(android.view.Gravity.CENTER);
+        backWrap.setBackground(Ui.pressable(Ui.round(this, Ui.SURFACE, 12, Ui.BORDER, 1),
+                Ui.withAlpha(0xFFFFFFFF, 0.10f)));
+        int bs = dp(40);
+        backWrap.addView(backIcon, new LinearLayout.LayoutParams(dp(20), dp(20)));
+        backWrap.setLayoutParams(new LinearLayout.LayoutParams(bs, bs));
+        backWrap.setClickable(true);
+        backWrap.setOnClickListener(v -> leaveRoom());
+        bar.addView(backWrap);
+
+        LinearLayout barCol = new LinearLayout(this);
+        barCol.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams bclp = new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        bclp.leftMargin = dp(12);
+        bar.addView(barCol, bclp);
+        barCol.addView(Ui.label(this, host ? "等待对方进入" : "房间 " + room, 18, Ui.TEXT, true));
+        statusPill = Ui.pill(this, "连接中…", Ui.AMBER);
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        plp.topMargin = dp(4);
+        barCol.addView(statusPill, plp);
+
+        root.addView(bar);
+        root.addView(Ui.gap(this, 18));
 
         if (host) {
-            TextView code = text(room, 46, 0xFF2EA043);
+            // ---- 房间号卡片：号码是主角，做成大号可点复制 ----
+            LinearLayout codeCard = Ui.card(this);
+            codeCard.setGravity(android.view.Gravity.CENTER_HORIZONTAL);
+            codeCard.setBackground(Ui.round(this, Ui.SURFACE, 20, Ui.withAlpha(Ui.PRIMARY, 0.5f), 1));
+            codeCard.addView(Ui.label(this, "把下面这串号念给对方", 12.5f, Ui.TEXT_2));
+
+            TextView code = Ui.label(this, room, 40,
+                    Ui.PRIMARY, true);
             code.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            code.setLetterSpacing(0.12f);
             code.setTextIsSelectable(true);
-            code.setOnClickListener(v -> {
-                try {
-                    android.content.ClipboardManager cm =
-                            (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-                    if (cm == null) throw new IllegalStateException();
-                    cm.setPrimaryClip(android.content.ClipData.newPlainText("room", room));
-                    Toast.makeText(this, "已复制房间号", Toast.LENGTH_SHORT).show();
-                } catch (Throwable t) {
-                    Toast.makeText(this, "复制失败，请手动记下：" + room, Toast.LENGTH_LONG).show();
-                }
-            });
-            root.addView(code);
-            root.addView(text("点一下号码即可复制。", 13, 0xFF6E7681));
+            code.setGravity(android.view.Gravity.CENTER);
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            clp.topMargin = dp(10);
+            codeCard.addView(code, clp);
 
-            Button acc = button("① 打开无障碍权限（让对方能操作）");
-            acc.setOnClickListener(v -> openAccessibility());
-            root.addView(acc, wide());
+            LinearLayout copyRow = new LinearLayout(this);
+            copyRow.setGravity(android.view.Gravity.CENTER);
+            TextView copy = Ui.label(this, "  点击复制  ", 12, Ui.PRIMARY, true);
+            copy.setBackground(Ui.pressable(Ui.round(this, Ui.withAlpha(Ui.PRIMARY, 0.14f), 999),
+                    Ui.withAlpha(Ui.PRIMARY, 0.25f)));
+            copy.setPadding(dp(14), dp(7), dp(14), dp(7));
+            copy.setOnClickListener(v -> copyRoom());
+            LinearLayout.LayoutParams cplp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            cplp.topMargin = dp(10);
+            copyRow.addView(copy, cplp);
+            codeCard.addView(copyRow);
+            code.setOnClickListener(v -> copyRoom());
 
-            Button share = button(sharing ? "正在分享中…（点此重新开启）" : "② 开始分享屏幕");
-            share.setOnClickListener(v -> requestProjection());
-            root.addView(share, wide());
+            root.addView(codeCard);
+            root.addView(Ui.gap(this, 14));
 
-            // 声音开关：想省流量或不想被听到时可以关
-            Button snd = button(soundOn ? "🔊 声音：一起分享" : "🔇 声音：不分享");
-            snd.setOnClickListener(v -> {
-                soundOn = !soundOn;
-                snd.setText(soundOn ? "🔊 声音：一起分享" : "🔇 声音：不分享");
-                Toast.makeText(this, soundOn
-                        ? "对方能听到你手机里播放的声音（不含通话）"
-                        : "只分享画面，不分享声音", Toast.LENGTH_SHORT).show();
-            });
-            root.addView(snd, wide());
+            // ---- 三步设置卡片 ----
+            LinearLayout cfg = Ui.card(this);
 
-            if (!AudioShare.supported()) {
-                snd.setEnabled(false);
-                snd.setText("🔇 这台手机系统版本太低，不支持分享声音");
+            // ① 无障碍
+            cfg.addView(Ui.switchRow(this, R.drawable.ic_accessibility,
+                    "让对方能操作屏幕", ControlService.isReady() ? "无障碍已开启" : "还没开，点了去系统设置里打开",
+                    ControlService.isReady(), (btn, checked) -> {
+                        if (!checked) {
+                            btn.setChecked(true);   // 这里不是开关，点了只是跳过去
+                        }
+                        openAccessibility();
+                    }));
+
+            cfg.addView(divider());
+
+            // ② 分享屏幕
+            LinearLayout shareRow = Ui.switchRow(this, R.drawable.ic_share_screen,
+                    "分享屏幕", sharing ? "正在分享中，点一下可重新开启" : "点了才会开始，随时可停",
+                    sharing, (btn, checked) -> {
+                        if (!checked) btn.setChecked(sharing);
+                        requestProjection();
+                    });
+            cfg.addView(shareRow);
+
+            cfg.addView(divider());
+
+            // ③ 手机里的声音
+            LinearLayout sndRow = Ui.switchRow(this, R.drawable.ic_speaker,
+                    "同时分享手机里的声音", AudioShare.supported()
+                            ? "对方能听到你手机上播放的声音" : "这台手机系统版本太低，不支持",
+                    soundOn && AudioShare.supported(), (btn, checked) -> {
+                        if (!AudioShare.supported()) {
+                            btn.setChecked(false);
+                            return;
+                        }
+                        soundOn = checked;
+                        Toast.makeText(this, soundOn
+                                ? "对方能听到你手机里播放的声音"
+                                : "只分享画面，不分享声音", Toast.LENGTH_SHORT).show();
+                    });
+            if (!AudioShare.supported()) sndRow.setAlpha(0.5f);
+            cfg.addView(sndRow);
+
+            cfg.addView(divider());
+
+            // ④ 麦克风
+            LinearLayout micRow = Ui.switchRow(this, R.drawable.ic_mic,
+                    "语音通话（我的麦克风）", micWant
+                            ? "已开：对方能听见你说话" : "关着：对方完全听不到你说话",
+                    micWant, (btn, checked) -> {
+                        if (checked != micWant) toggleMic();
+                        else btn.setChecked(micWant);
+                    });
+            micRowView = micRow;
+            if (micWant) {
+                micRow.setBackground(Ui.round(this, Ui.withAlpha(Ui.GREEN, 0.08f), 12));
             }
+            cfg.addView(micRow);
 
-            // 麦克风：开了之后对方能听见你说话（语音通话）
-            micBtn = button(micLabel(micWant));
-            micBtn.setOnClickListener(v -> toggleMic());
-            root.addView(micBtn, wide());
-            root.addView(text("开麦之后，对方能听见你说话；关掉就完全听不到。"
-                    + "开了麦克风时，手机通知栏会一直显示，随时能确认状态。", 12, 0xFF6E7681));
+            root.addView(cfg);
+
+            root.addView(Ui.gap(this, 12));
+            TextView note = Ui.label(this,
+                    "开麦后手机通知栏会一直显示，随时能确认状态；关掉就彻底不再采集。",
+                    11.5f, Ui.TEXT_3);
+            note.setLineSpacing(dp(4), 1f);
+            root.addView(note);
         }
 
-        statusView = text("正在连接…", 14, 0xFF8B949E);
-        root.addView(statusView);
+        root.addView(Ui.gap(this, 18));
 
-        Button back = button("断开并返回");
-        back.setOnClickListener(v -> { disconnect(); buildHome(); });
-        root.addView(back, wide());
+        // ---- 状态说明（连接结果、错误原因都显示在这） ----
+        LinearLayout st = Ui.card(this);
+        statusView = Ui.label(this,
+                "正在连接…", 13, Ui.TEXT_2);
+        statusView.setLineSpacing(dp(4), 1f);
+        st.addView(statusView);
+        root.addView(st);
+
+        root.addView(Ui.gap(this, 20));
+
+        // ---- 断开按钮：单独一行，红色描边，不抢视觉但一眼能找到 ----
+        TextView back = Ui.dangerButton(this, "断开并返回");
+        back.setOnClickListener(v -> {
+            String who = inRoomHost ? "停止分享" : "退出观看";
+            String msg = inRoomHost
+                    ? "断开后对方将看不到你的屏幕，麦克风也会关闭。"
+                    : "断开后你就看不到对方的屏幕了。";
+            new android.app.AlertDialog.Builder(this, R.style.Theme_YuanXie_Dialog)
+                    .setTitle("要" + who + "吗？")
+                    .setMessage(msg)
+                    .setNegativeButton("继续连着", null)
+                    .setPositiveButton("断开", (d, w) -> leaveRoom())
+                    .show();
+        });
+        root.addView(back);
+    }
+
+    /** 统一的分隔线 */
+    private android.view.View divider() {
+        android.view.View v = new android.view.View(this);
+        v.setBackgroundColor(Ui.BORDER);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, dp(0.6f)));
+        p.topMargin = dp(2);
+        p.bottomMargin = dp(2);
+        v.setLayoutParams(p);
+        return v;
+    }
+
+    /** 复制房间号，失败也要让用户能看见号码 */
+    private void copyRoom() {
+        try {
+            android.content.ClipboardManager cm =
+                    (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm == null) throw new IllegalStateException();
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("room", room));
+            Toast.makeText(this, "已复制房间号", Toast.LENGTH_SHORT).show();
+        } catch (Throwable t) {
+            Toast.makeText(this, "复制失败，请手动记下：" + room, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /**
+     * 离开房间：先断开，再回首页。
+     * 返回键和「断开并返回」按钮都走这里，保证行为一致。
+     */
+    private void leaveRoom() {
+        disconnect();
+        buildHome();
+    }
+
+    /**
+     * 系统返回键。
+     *
+     * 以前在房间里按返回是直接退出 App（因为房间页不是独立 Activity，
+     * 系统按默认逻辑就把整个界面关了）。现在改成：在房间里就回首页，
+     * 在首页才真正退出。这样和用户对「返回上一级」的直觉一致。
+     */
+    @Override public void onBackPressed() {
+        if (joinPage) {
+            joinPage = false;
+            buildHome();
+            return;
+        }
+        if (inRoom) {
+            // 房间里有正在进行的分享/连接，先确认一下，别手滑断开
+            String msg = inRoomHost
+                    ? "断开后对方将看不到你的屏幕，麦克风也会关闭。"
+                    : "断开后你就看不到对方的屏幕了。";
+            new android.app.AlertDialog.Builder(this, R.style.Theme_YuanXie_Dialog)
+                    .setTitle("要返回吗？")
+                    .setMessage(msg)
+                    .setNegativeButton("继续连着", null)
+                    .setPositiveButton("断开并返回", (d, w) -> leaveRoom())
+                    .show();
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    /** 房间页顶部状态胶囊跟着连接状态变 */
+    private void setPill(String text, int color) {
+        TextView p = statusPill;
+        if (p == null) return;
+        runOnUiThread(() -> {
+            p.setText(text);
+            p.setTextColor(color);
+            p.setBackground(Ui.round(this, Ui.withAlpha(color, 0.15f), 999));
+        });
     }
 
     private static String micLabel(boolean on) {
-        return on ? "🎤 麦克风：开（对方听得到你说话）" : "🎤 麦克风：关（点一下开）";
+        return on ? "麦克风：开" : "麦克风：关";
+    }
+
+    /**
+     * 把麦克风开关的界面状态跟真实状态对齐。
+     * 服务那边（通知栏、别的入口）改了状态，界面跟着变，不会显示错的。
+     */
+    private void syncMicUi(boolean on) {
+        runOnUiThread(() -> {
+            android.widget.Switch sw = Ui.switchIn(micRowView);
+            if (sw != null) sw.setChecked(on);
+            TextView sub = Ui.subIn(sw);
+            if (sub != null) {
+                sub.setText(on ? "已开：对方能听见你说话" : "关着：对方完全听不到你说话");
+                sub.setTextColor(on ? Ui.GREEN : Ui.TEXT_2);
+            }
+            if (micRowView != null) {
+                micRowView.setBackground(on
+                        ? Ui.round(this, Ui.withAlpha(Ui.GREEN, 0.08f), 12)
+                        : null);
+            }
+        });
     }
 
     /**
@@ -354,7 +626,7 @@ public class MainActivity extends android.app.Activity {
         if (micWant) {
             // 关麦
             micWant = false;
-            if (micBtn != null) micBtn.setText(micLabel(false));
+            syncMicUi(false);
             ShareService svc = liveService;
             if (svc != null) {
                 try { svc.stopMic(); } catch (Throwable ignored) {}
@@ -372,7 +644,7 @@ public class MainActivity extends android.app.Activity {
             return;
         }
         micWant = true;
-        if (micBtn != null) micBtn.setText(micLabel(true));
+        syncMicUi(true);
         if (sharing) {
             ShareService svc = liveService;
             if (svc != null) {
@@ -415,14 +687,14 @@ public class MainActivity extends android.app.Activity {
                     && res[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
             if (ok) {
                 micWant = true;
-                if (micBtn != null) micBtn.setText(micLabel(true));
+                syncMicUi(true);
                 ShareService svc = liveService;
                 if (svc != null) svc.startMic();
                 else if (ShareService.isRunning()) micCommand(true);
                 setStatus("麦克风已开：对方能听见你说话");
             } else {
                 micWant = false;
-                if (micBtn != null) micBtn.setText(micLabel(false));
+                syncMicUi(false);
                 setStatus("没给录音权限，对方听不到你说话（画面不受影响）");
             }
         }
@@ -503,48 +775,127 @@ public class MainActivity extends android.app.Activity {
             return;
         }
         role = "guest";
+        showJoinPage();
+    }
+
+    /**
+     * 输入房间号的整页界面。
+     * 用整页而不是弹窗：键盘弹出来不会把输入框挤没，
+     * 而且能直接看到说明文字，比一个光秃秃的对话框友好。
+     */
+    private void showJoinPage() {
+        ScrollView sc = new ScrollView(this);
+        sc.setFillViewport(true);
+        sc.setBackground(Ui.vGradient(this, Ui.BG_TOP, Ui.BG, 0));
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(18), dp(10), dp(18), dp(10));
+        box.setPadding(dp(20), dp(18), dp(20), dp(28));
+        sc.addView(box);
+        setContentView(sc);
+        root = box;
 
+        // 顶栏：返回
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        ImageView ic = new ImageView(this);
+        ic.setImageResource(R.drawable.ic_back);
+        ic.setColorFilter(Ui.TEXT);
+        LinearLayout backWrap = new LinearLayout(this);
+        backWrap.setGravity(android.view.Gravity.CENTER);
+        backWrap.setBackground(Ui.pressable(Ui.round(this, Ui.SURFACE, 12, Ui.BORDER, 1),
+                Ui.withAlpha(0xFFFFFFFF, 0.10f)));
+        backWrap.addView(ic, new LinearLayout.LayoutParams(dp(20), dp(20)));
+        int bs = dp(40);
+        backWrap.setLayoutParams(new LinearLayout.LayoutParams(bs, bs));
+        backWrap.setClickable(true);
+        backWrap.setOnClickListener(v -> buildHome());
+        bar.addView(backWrap);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        blp.leftMargin = dp(12);
+        bar.addView(Ui.label(this, "加入房间", 18, Ui.TEXT, true), blp);
+        box.addView(bar);
+
+        box.addView(Ui.gap(this, 26));
+
+        box.addView(Ui.label(this, "输入对方的房间号", 24, Ui.TEXT, true));
+        TextView sub = Ui.label(this, "对方点「我要被帮助」后，屏幕上会显示一串号码，照着输进来即可。",
+                13, Ui.TEXT_2);
+        sub.setLineSpacing(dp(4), 1f);
+        box.addView(sub, Ui.wide(this, 8));
+
+        box.addView(Ui.gap(this, 22));
+
+        // 输入框：大号、居中、等宽，输号码时一眼看清
         EditText et = new EditText(this);
-        et.setHint("6 位房间号");
-        et.setInputType(InputType.TYPE_CLASS_TEXT);
+        et.setHint("例如 a3k9f2");
+        et.setHintTextColor(Ui.TEXT_3);
+        et.setTextSize(26);
+        et.setTextColor(Ui.TEXT);
+        et.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        et.setGravity(android.view.Gravity.CENTER);
+        et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        et.setBackground(Ui.round(this, Ui.SURFACE, 16, Ui.withAlpha(Ui.PRIMARY, 0.45f), 1));
+        et.setPadding(dp(16), dp(18), dp(16), dp(18));
+        et.setSingleLine(true);
         box.addView(et);
 
-        android.app.AlertDialog d = new android.app.AlertDialog.Builder(this)
-                .setTitle("对方的房间号")
-                .setView(box)
-                .setPositiveButton("连接", null)
-                .setNegativeButton("取消", (x, y) -> buildHome())
-                .create();
+        box.addView(Ui.gap(this, 18));
 
-        d.setOnShowListener(x -> d.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
-                .setOnClickListener(v -> {
-                    String r = et.getText().toString().trim().toLowerCase()
-                            .replaceAll("[^a-z0-9]", "");
-                    if (r.length() < 4) {
-                        Toast.makeText(this, "房间号至少 4 位", Toast.LENGTH_SHORT).show();
-                        return;
-                    }
-                    if (r.length() > 24) {
-                        Toast.makeText(this, "房间号太长了", Toast.LENGTH_SHORT).show();
-                        return;
-                    }
-                    room = r;
-                    Intent i = new Intent(this, RemoteSession.class);
-                    i.putExtra("room", r);
-                    try {
-                        startActivity(i);
-                        d.dismiss();
-                    } catch (Throwable t) {
-                        // 打不开就明确说，绝不闪退
-                        Toast.makeText(this,
-                                "打不开协助界面：" + t.getClass().getSimpleName(),
-                                Toast.LENGTH_LONG).show();
-                    }
-                }));
-        d.show();
+        TextView go = Ui.primaryButton(this, "连接");
+        go.setOnClickListener(v -> joinWith(et.getText().toString()));
+        box.addView(go, Ui.wide(this, 0));
+
+        box.addView(Ui.gap(this, 14));
+
+        statusView = Ui.label(this, "", 12, Ui.TEXT_2);
+        statusView.setLineSpacing(dp(4), 1f);
+        statusView.setVisibility(android.view.View.GONE);
+        box.addView(statusView);
+
+        // 回车直接连
+        et.setOnEditorActionListener((v, actionId, ev) -> {
+            joinWith(et.getText().toString());
+            return true;
+        });
+
+        // 自动弹键盘并聚焦，少一次点击
+        et.requestFocus();
+        try {
+            android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager)
+                            getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null) imm.showSoftInput(et, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+        } catch (Throwable ignored) {}
+
+        // 输入页也支持返回键回首页
+        joinPage = true;
+    }
+
+    /** 是否在「加入房间」输入页（决定返回键行为） */
+    private boolean joinPage;
+
+    private void joinWith(String raw) {
+        String r = raw == null ? "" : raw.trim().toLowerCase().replaceAll("[^a-z0-9]", "");
+        if (r.length() < 4) {
+            setStatus("房间号至少 4 位，请检查一下");
+            return;
+        }
+        if (r.length() > 24) {
+            setStatus("房间号太长了，请检查一下");
+            return;
+        }
+        room = r;
+        joinPage = false;
+        Intent i = new Intent(this, RemoteSession.class);
+        i.putExtra("room", r);
+        try {
+            startActivity(i);
+        } catch (Throwable t) {
+            joinPage = true;
+            setStatus("打不开协助界面：" + t.getClass().getSimpleName());
+        }
     }
 
     // ---------- 连接 ----------

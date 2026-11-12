@@ -1,11 +1,34 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!--
+      全局主题：深色底 + 蓝色主色。
+      状态栏和导航栏都用页面底色，做成沉浸式，不再是突兀的黑条。
+      窗口背景用渐变，冷启动那一瞬间也不会闪一块纯黑。
+    -->
     <style name="Theme.YuanXie" parent="Theme.AppCompat.NoActionBar">
-        <item name="colorPrimary">#1F6FEB</item>
-        <item name="colorAccent">#2EA043</item>
-        <item name="android:windowBackground">#0D1117</item>
-        <item name="android:statusBarColor">#0D1117</item>
-        <item name="android:navigationBarColor">#0D1117</item>
-        <item name="android:textColorPrimary">#FFFFFFFF</item>
+        <item name="colorPrimary">#3B82F6</item>
+        <item name="colorPrimaryDark">#0A1019</item>
+        <item name="colorAccent">#3B82F6</item>
+        <item name="android:windowBackground">@drawable/bg_window</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:textColorPrimary">#FFF2F6FC</item>
+        <item name="android:textColorSecondary">#FF9AABC2</item>
+        <item name="android:textColorHint">#FF64748B</item>
+        <item name="android:colorControlActivated">#3B82F6</item>
+    </style>
+
+    <!-- 对话框也统一成深色，别在深色页面上弹一个白框 -->
+    <style name="Theme.YuanXie.Dialog" parent="Theme.AppCompat.Dialog.Alert">
+        <item name="colorAccent">#3B82F6</item>
+        <item name="android:textColorPrimary">#FFF2F6FC</item>
+        <item name="android:windowBackground">@drawable/bg_dialog</item>
+    </style>
+
+    <!-- 协助方全屏看画面，不要动画，避免闪一下 -->
+    <style name="Theme.YuanXie.Fullscreen" parent="Theme.YuanXie">
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:windowNoTitle">true</item>
     </style>
 </resources>

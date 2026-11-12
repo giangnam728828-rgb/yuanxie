@@ -12,6 +12,7 @@ import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import org.json.JSONObject;
@@ -55,7 +56,9 @@ public class RemoteSession extends android.app.Activity {
     /** 我这边的麦克风：让对方听到我说话 */
     private MicCapture mic;
     private boolean micOn = false;
-    private Button micBtn;
+    private TextView micBtn;
+    /** 右上角声音开关（浮层按钮，不是系统 Button） */
+    private TextView soundBtn;
     private boolean soundOn = true;
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
 
@@ -114,28 +117,34 @@ public class RemoteSession extends android.app.Activity {
         root.addView(screen, new FrameLayout.LayoutParams(-1, -1));
         screen.setOnTouchListener(this::onTouch);
 
-        tip = new TextView(this);
-        tip.setText("正在连接 " + room + " …");
-        tip.setTextColor(0xFFAAAAAA);
-        tip.setTextSize(14);
-        tip.setPadding(40, 50, 40, 40);
-        root.addView(tip);
+        // 连接中的提示：放在画面正中，带一层半透明底，读得清
+        tip = Ui.label(this, "正在连接 " + room + " …", 14, Ui.TEXT, false);
+        tip.setGravity(android.view.Gravity.CENTER);
+        tip.setPadding(Ui.dp(this, 16), Ui.dp(this, 10),
+                Ui.dp(this, 16), Ui.dp(this, 10));
+        tip.setBackground(Ui.round(this, 0xCC16223A, 12));
+        FrameLayout.LayoutParams tlp = new FrameLayout.LayoutParams(-2, -2);
+        tlp.gravity = android.view.Gravity.CENTER;
+        root.addView(tip, tlp);
 
-        Button stop = new Button(this);
-        stop.setText("断开");
-        stop.setAlpha(0.75f);
-        stop.setOnClickListener(v -> finish());
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-2, -2);
-        lp.gravity = android.view.Gravity.TOP | android.view.Gravity.START;
-        root.addView(stop, lp);
+        // ---- 顶部浮层条：左「断开」右「声音」 ----
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(android.view.Gravity.CENTER_VERTICAL);
 
-        // 声音开关
-        Button soundBtn = new Button(this);
-        soundBtn.setText("🔊 声音：开");
-        soundBtn.setAlpha(0.75f);
+        TextView stop = floatBtn("断开", Ui.RED);
+        stop.setOnClickListener(v -> confirmExit());
+        topBar.addView(stop);
+
+        // 中间留空，把声音按钮推到右边
+        topBar.addView(new android.view.View(this), new LinearLayout.LayoutParams(
+                0, 1, 1f));
+
+        soundBtn = floatBtn("🔊 声音：开", Ui.TEXT);
         soundBtn.setOnClickListener(v -> {
             soundOn = !soundOn;
             soundBtn.setText(soundOn ? "🔊 声音：开" : "🔇 声音：关");
+            soundBtn.setTextColor(soundOn ? Ui.TEXT : Ui.AMBER);
             // 两路播放器一起开关：只关系统声音的话，
             // 用户以为静音了，结果对方说话还在响，会很难受。
             if (!soundOn) {
@@ -146,14 +155,28 @@ public class RemoteSession extends android.app.Activity {
                 if (voiceIn != null) voiceIn.start();
             }
         });
-        FrameLayout.LayoutParams sl = new FrameLayout.LayoutParams(-2, -2);
-        sl.gravity = android.view.Gravity.TOP | android.view.Gravity.END;
-        root.addView(soundBtn, sl);
+        topBar.addView(soundBtn);
 
-        // 底部操作条：对方屏幕上常见的两个动作
-        Button backBtn = new Button(this);
-        backBtn.setText("← 返回键");
-        backBtn.setAlpha(0.75f);
+        FrameLayout.LayoutParams tpl = new FrameLayout.LayoutParams(-1, -2);
+        tpl.gravity = android.view.Gravity.TOP;
+        int m = Ui.dp(this, 10);
+        tpl.setMargins(m, Ui.dp(this, 8), m, 0);
+        root.addView(topBar, tpl);
+
+        // ---- 底部操作条：说话 / 返回键 ----
+        LinearLayout bottomBar = new LinearLayout(this);
+        bottomBar.setOrientation(LinearLayout.HORIZONTAL);
+        bottomBar.setGravity(android.view.Gravity.CENTER_VERTICAL);
+
+        // 说话开关：按下去就开麦，让对方听见我说话（语音通话）
+        micBtn = floatBtn("🎤 说话：关", Ui.TEXT);
+        micBtn.setOnClickListener(v -> toggleMic());
+        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        mlp.rightMargin = Ui.dp(this, 10);
+        bottomBar.addView(micBtn, mlp);
+
+        TextView backBtn = floatBtn("← 返回键", Ui.TEXT);
         backBtn.setOnClickListener(v -> {
             try {
                 JSONObject o = new JSONObject();
@@ -161,23 +184,38 @@ public class RemoteSession extends android.app.Activity {
                 Toast(this, "已按返回");
             } catch (Exception ignored) {}
         });
-        FrameLayout.LayoutParams bl = new FrameLayout.LayoutParams(-2, -2);
-        bl.gravity = android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL;
-        bl.bottomMargin = 40;
-        root.addView(backBtn, bl);
+        bottomBar.addView(backBtn);
 
-        // 说话开关：按下去就开麦，让对方听见我说话（语音通话）
-        micBtn = new Button(this);
-        micBtn.setText("🎤 说话：关");
-        micBtn.setAlpha(0.75f);
-        micBtn.setOnClickListener(v -> toggleMic());
-        FrameLayout.LayoutParams ml = new FrameLayout.LayoutParams(-2, -2);
-        ml.gravity = android.view.Gravity.BOTTOM | android.view.Gravity.START;
-        ml.bottomMargin = 40;
-        ml.leftMargin = 30;
-        root.addView(micBtn, ml);
+        bottomBar.setGravity(android.view.Gravity.CENTER);
+        FrameLayout.LayoutParams bl = new FrameLayout.LayoutParams(-1, -2);
+        bl.gravity = android.view.Gravity.BOTTOM;
+        bl.setMargins(m, 0, m, Ui.dp(this, 22));
+        root.addView(bottomBar, bl);
 
         setContentView(root);
+    }
+
+    /** 浮在画面上的小按钮：半透明深底 + 圆角 + 白字，不挡内容。 */
+    private TextView floatBtn(String text, int color) {
+        TextView b = Ui.label(this, text, 13, color, true);
+        b.setGravity(android.view.Gravity.CENTER);
+        b.setPadding(Ui.dp(this, 16), Ui.dp(this, 10), Ui.dp(this, 16), Ui.dp(this, 10));
+        b.setBackground(Ui.pressable(
+                Ui.round(this, 0xD91A2438, 999, 0x33FFFFFF, 1),
+                Ui.withAlpha(color == Ui.RED ? Ui.RED : 0xFFFFFFFF, 0.22f)));
+        b.setClickable(true);
+        b.setFocusable(true);
+        return b;
+    }
+
+    /** 退出前确认一次，免得手滑把正在进行的协助断掉。 */
+    private void confirmExit() {
+        new android.app.AlertDialog.Builder(this, R.style.Theme_YuanXie_Dialog)
+                .setTitle("要断开吗？")
+                .setMessage("断开后你就看不到对方的屏幕了。")
+                .setNegativeButton("继续看着", null)
+                .setPositiveButton("断开", (d, w) -> finish())
+                .show();
     }
 
     /**
@@ -257,7 +295,12 @@ public class RemoteSession extends android.app.Activity {
 
     private void updateMicButton() {
         runOnUiThread(() -> {
-            if (micBtn != null) micBtn.setText(micOn ? "🎤 说话：开" : "🎤 说话：关");
+            if (micBtn != null) {
+                micBtn.setText(micOn ? "🎤 说话：开" : "🎤 说话：关");
+                micBtn.setTextColor(micOn ? Ui.GREEN : Ui.TEXT);
+                micBtn.setBackground(Ui.round(this, micOn ? 0xD9143A2A : 0xD91A2438, 999,
+                        micOn ? Ui.GREEN : 0x33FFFFFF, 1));
+            }
         });
     }
 
