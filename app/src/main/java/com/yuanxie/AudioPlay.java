@@ -14,16 +14,32 @@ import java.util.concurrent.LinkedBlockingQueue;
  */
 public class AudioPlay {
 
+    /** 采样率：默认和对方保持一致 */
+    private final int rate;
+    /** 声道数：1 单声道 */
+    private final int channels;
+
     /** 抖动缓冲：攒够这么多字节才开始播（约 120ms 的声音） */
-    private static final int JITTER_BYTES = 16000 * 2 / 1000 * 120;
+    private final int jitterBytes;
     /** 队列上限：超过就丢最旧的，宁可丢也不要越拖越久 */
-    private static final int MAX_QUEUE_BYTES = 16000 * 2 * 2;
+    private final int maxQueueBytes;
 
     private volatile boolean running;
     private AudioTrack track;
     private Thread thread;
     private final LinkedBlockingQueue<byte[]> queue = new LinkedBlockingQueue<>();
     private volatile int queuedBytes = 0;
+
+    public AudioPlay() {
+        this(AudioShare.RATE, AudioShare.CHANNELS);
+    }
+
+    public AudioPlay(int rate, int channels) {
+        this.rate = rate > 0 ? rate : AudioShare.RATE;
+        this.channels = channels > 0 ? channels : AudioShare.CHANNELS;
+        this.jitterBytes = this.rate * 2 * this.channels / 1000 * 120;
+        this.maxQueueBytes = this.rate * 2 * this.channels * 2;
+    }
 
     public void start() {
         if (running) return;
@@ -36,7 +52,7 @@ public class AudioPlay {
     /** 收到一段声音，丢进缓冲队列。 */
     public void feed(byte[] pcm) {
         if (!running || pcm == null || pcm.length == 0) return;
-        if (queuedBytes > MAX_QUEUE_BYTES) {
+        if (queuedBytes > maxQueueBytes) {
             // 积压太多说明网络跟不上，丢掉最旧的，保证听到的是最新的
             byte[] old = queue.poll();
             if (old != null) queuedBytes -= old.length;
@@ -46,10 +62,11 @@ public class AudioPlay {
 
     private void loop() {
         try {
-            int minBuf = AudioTrack.getMinBufferSize(AudioShare.RATE,
-                    AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
-            if (minBuf <= 0) minBuf = AudioShare.RATE;
-            int bufSize = Math.max(minBuf * 2, JITTER_BYTES * 2);
+            int minBuf = AudioTrack.getMinBufferSize(rate,
+                    channels == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO,
+                    AudioFormat.ENCODING_PCM_16BIT);
+            if (minBuf <= 0) minBuf = rate;
+            int bufSize = Math.max(minBuf * 2, jitterBytes * 2);
 
             track = new AudioTrack.Builder()
                     .setAudioAttributes(new AudioAttributes.Builder()
@@ -58,8 +75,10 @@ public class AudioPlay {
                             .build())
                     .setAudioFormat(new AudioFormat.Builder()
                             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(AudioShare.RATE)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .setSampleRate(rate)
+                            .setChannelMask(channels == 1
+                                    ? AudioFormat.CHANNEL_OUT_MONO
+                                    : AudioFormat.CHANNEL_OUT_STEREO)
                             .build())
                     .setBufferSizeInBytes(bufSize)
                     .setTransferMode(AudioTrack.MODE_STREAM)
@@ -82,7 +101,7 @@ public class AudioPlay {
                 }
                 // 先攒够缓冲再开始播，避免开头就断
                 if (!started) {
-                    if (queuedBytes < JITTER_BYTES) {
+                    if (queuedBytes < jitterBytes) {
                         queue.offer(data);
                         Thread.sleep(8);
                         continue;

@@ -35,6 +35,8 @@ public class RemoteSession extends android.app.Activity {
     private TextView tip;
     private Signal signal;
     private String room;
+    /** 申请录音权限（对方麦克风） */
+    private static final int REQ_MIC = 2001;
 
     private int frameW = 0, frameH = 0;   // 对方屏幕真实尺寸
     private boolean lastIsAppFrame = false;
@@ -46,7 +48,14 @@ public class RemoteSession extends android.app.Activity {
 
     private static final float SWIPE_THRESHOLD = 24f;
     private long lastFrameAt = 0;
+    /** 播对方手机里播放的声音（视频/音乐） */
     private AudioPlay player;
+    /** 播对方说话的声音，独立一路，两路互不干扰 */
+    private AudioPlay voiceIn;
+    /** 我这边的麦克风：让对方听到我说话 */
+    private MicCapture mic;
+    private boolean micOn = false;
+    private Button micBtn;
     private boolean soundOn = true;
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
 
@@ -65,15 +74,33 @@ public class RemoteSession extends android.app.Activity {
         build();
         connect();
 
-        // 声音开关随时可关（省流量，或者不想被吵）
+        // 两路播放器：一路放对方手机里的声音，一路放对方说话
         player = new AudioPlay();
         player.start();
+        voiceIn = new AudioPlay(MicCapture.RATE, MicCapture.CHANNELS);
+        voiceIn.start();
     }
 
-    /** 收到一段对方传来的声音。 */
+    /** 收到一段对方传来的系统声音（视频、音乐、提示音）。 */
     public void onAudio(byte[] pcm) {
         if (!soundOn || player == null) return;
         player.feed(pcm);
+    }
+
+    /**
+     * 收到一段声音，按种类分开处理。
+     *
+     * K=1 是对方手机里播放的声音，K=2 是对方说话的声音。
+     * 两路必须分到不同的播放器：混在一个队列里，一边放视频一边说话就会互相顶掉。
+     */
+    public void onAudio(int kind, byte[] pcm, int rate, int channels) {
+        if (kind == Frames.KIND_SYSTEM_AUDIO) {
+            if (!soundOn || player == null) return;
+            player.feed(pcm);
+        } else if (kind == Frames.KIND_HOST_MIC) {
+            if (!soundOn || voiceIn == null) return;
+            voiceIn.feed(pcm);
+        }
     }
 
     private void build() {
@@ -132,12 +159,103 @@ public class RemoteSession extends android.app.Activity {
         bl.bottomMargin = 40;
         root.addView(backBtn, bl);
 
+        // 说话开关：按下去就开麦，让对方听见我说话（语音通话）
+        micBtn = new Button(this);
+        micBtn.setText("🎤 说话：关");
+        micBtn.setAlpha(0.75f);
+        micBtn.setOnClickListener(v -> toggleMic());
+        FrameLayout.LayoutParams ml = new FrameLayout.LayoutParams(-2, -2);
+        ml.gravity = android.view.Gravity.BOTTOM | android.view.Gravity.START;
+        ml.bottomMargin = 40;
+        ml.leftMargin = 30;
+        root.addView(micBtn, ml);
+
         setContentView(root);
     }
 
+    /**
+     * 打开/关闭我这边的麦克风。
+     *
+     * 默认是关的：开麦之前必须先得到录音权限，而且用户可能不想被听见，
+     * 所以做成「按一下才开」，不是一进房间就偷偷录。
+     */
+    private void toggleMic() {
+        if (!micOn) {
+            if (!hasRecordPermission()) {
+                requestRecordPermission();
+                return;
+            }
+            startMic();
+        } else {
+            stopMic();
+        }
+    }
+
+    private boolean hasRecordPermission() {
+        return checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void requestRecordPermission() {
+        try {
+            requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, REQ_MIC);
+        } catch (Throwable t) {
+            Toast(this, "这台手机不给录音权限，无法用语音");
+        }
+    }
+
+    @Override public void onRequestPermissionsResult(int req, String[] perms, int[] res) {
+        super.onRequestPermissionsResult(req, perms, res);
+        if (req == REQ_MIC) {
+            boolean ok = res != null && res.length > 0
+                    && res[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
+            if (ok) {
+                startMic();
+            } else {
+                Toast(this, "没给录音权限，对方听不到你说话");
+                updateMicButton();
+            }
+        }
+    }
+
+    private void startMic() {
+        try {
+            if (mic != null) mic.stop();
+            // 先把开关置真再启动采集：采集线程一开跑就会回调，
+            // 顺序反了的话头几包声音会被当成"没开麦"丢掉。
+            micOn = true;
+            mic = new MicCapture(this, pcm -> {
+                try {
+                    if (signal != null && micOn) {
+                        signal.sendBytes(Frames.audio(Frames.KIND_GUEST_MIC,
+                                MicCapture.RATE, MicCapture.CHANNELS, pcm));
+                    }
+                } catch (Throwable ignored) {}
+            });
+            mic.start();
+            updateMicButton();
+            Toast(this, "已开麦，对方能听见你说话");
+        } catch (Throwable t) {
+            micOn = false;
+            updateMicButton();
+            Toast(this, "开麦失败：" + t.getClass().getSimpleName());
+        }
+    }
+
+    private void stopMic() {
+        micOn = false;
+        try { if (mic != null) { mic.stop(); mic = null; } } catch (Throwable ignored) {}
+        updateMicButton();
+    }
+
+    private void updateMicButton() {
+        runOnUiThread(() -> {
+            if (micBtn != null) micBtn.setText(micOn ? "🎤 说话：开" : "🎤 说话：关");
+        });
+    }
+
     private void connect() {
-        signal = new Signal(room, "guest", RelayConfig.base(this), new Signal.Listener() {
-            @Override public void onOpen() {
+        signal = new Signal(room, "guest", RelayConfig.base(this), new Signal.Listener() {            @Override public void onOpen() {
                 signal.sendTag("hello", new JSONObject());
                 runOnUiThread(() -> { if (tip != null) tip.setText("已连上房间，等待对方开始分享…"); });
             }
@@ -169,6 +287,16 @@ public class RemoteSession extends android.app.Activity {
             }
             @Override public void onClosed(String why) {
                 runOnUiThread(() -> { if (tip != null) tip.setText(why); });
+            }
+        });
+        // 画面和声音统一在这里接：画面照旧显示，声音按种类分到两路播放器
+        signal.setSink(new Signal.Sink() {
+            @Override public void onVideo(JSONObject meta, byte[] jpg) {
+                showFrame(jpg);
+            }
+
+            @Override public void onAudio(int kind, byte[] pcm, int rate, int channels) {
+                RemoteSession.this.onAudio(kind, pcm, rate, channels);
             }
         });
         signal.start();
@@ -354,7 +482,11 @@ public class RemoteSession extends android.app.Activity {
         if (showing != null && !showing.isRecycled()) showing.recycle();
         showing = null;
         try { decoder.shutdownNow(); } catch (Throwable ignored) {}
+        // 麦克风一定要停：否则退出后还在录，用户是完全不知道的
+        micOn = false;
+        try { if (mic != null) { mic.stop(); mic = null; } } catch (Throwable ignored) {}
         if (player != null) { player.stop(); player = null; }
+        if (voiceIn != null) { voiceIn.stop(); voiceIn = null; }
         super.onDestroy();
     }
 }

@@ -16,11 +16,27 @@ public class Signal {
         void onClosed(String why);
     }
 
+    /**
+     * 二进制包的接收方。画面和三种声音都在这里分开。
+     *
+     * 以前是写死交给 RemoteSession，但被帮助方那边根本没有 RemoteSession，
+     * 对方说话的声音就永远没人接。现在谁建的 Signal 谁注册接收方。
+     */
+    public interface Sink {
+        /** 一帧画面。meta 里带 M=[真实宽,真实高]/A */
+        void onVideo(JSONObject meta, byte[] jpg);
+
+        /** 一段声音。kind 见 {@link Frames}：1 系统声音 / 2 被帮助方麦克风 / 3 协助方麦克风 */
+        void onAudio(int kind, byte[] pcm, int rate, int channels);
+    }
+
     private final String room;
     private final String myRole;
     private final String relayBase;
     private final Listener listener;
     private final okhttp3.OkHttpClient client;
+    /** 二进制数据（画面/声音）的接收方，可以是 null（走老路径） */
+    private volatile Sink sink;
 
     private volatile okhttp3.WebSocket ws;
     private volatile boolean running;
@@ -39,6 +55,9 @@ public class Signal {
                 .retryOnConnectionFailure(true)
                 .build();
     }
+
+    /** 注册二进制数据的接收方。 */
+    public void setSink(Sink s) { this.sink = s; }
 
     private String url() {
         String base = relayBase.trim();
@@ -72,7 +91,7 @@ public class Signal {
                 if (lastRecvAt == 0 && connectedAt > 0
                         && System.currentTimeMillis() - connectedAt > 10000) {
                     // 10 秒了还没收到任何数据，主动发消息测试
-                    try { w.send("{"tag":"ping"}"); } catch (Exception ignored) {}
+                    try { w.send("{\"tag\":\"ping\"}"); } catch (Exception ignored) {}
                 }
             } catch (Throwable ignored) {}
         });
@@ -217,16 +236,23 @@ public class Signal {
             if (jsonLen < 0 || jsonLen > buf.length - 5) jsonLen = 0;
         }
 
-        RemoteSession rs = RemoteSession.get();
         int offset = 5 + jsonLen;
-        int kind = 0;   // 0 = 画面，1 = 声音
+        int kind = Frames.KIND_FRAME;
+        int rate = AudioShare.RATE;
+        int channels = AudioShare.CHANNELS;
+        JSONObject meta = null;
 
         if (jsonLen > 0) {
             try {
                 String json = new String(buf, 5, jsonLen, java.nio.charset.StandardCharsets.UTF_8);
-                JSONObject meta = new JSONObject(json);
-                kind = meta.optInt("K", 0);
-                if (kind == 0 && rs != null) rs.setMeta(meta);
+                meta = new JSONObject(json);
+                kind = meta.optInt("K", Frames.KIND_FRAME);
+                rate = meta.optInt("S", AudioShare.RATE);
+                channels = meta.optInt("C", AudioShare.CHANNELS);
+                if (kind == Frames.KIND_FRAME) {
+                    RemoteSession rs = RemoteSession.get();
+                    if (rs != null) rs.setMeta(meta);
+                }
             } catch (Exception ignored) {}
         }
 
@@ -234,11 +260,27 @@ public class Signal {
         byte[] payload = new byte[buf.length - offset];
         System.arraycopy(buf, offset, payload, 0, payload.length);
 
-        if (kind == 1) {
-            // 声音：交给播放器，绝不走画面解码
-            if (rs != null) rs.onAudio(payload);
-        } else {
-            if (rs != null) rs.showFrame(payload);
+        // 只走一条路：注册了接收方就全交给它，没注册才退回老路径。
+        // 以前这里两条路都走，画面会被解码两次（白烧一份 CPU，还浪费内存）。
+        Sink sink = this.sink;
+        if (sink != null) {
+            try {
+                if (kind == Frames.KIND_FRAME) {
+                    sink.onVideo(meta, payload);
+                } else {
+                    sink.onAudio(kind, payload, rate, channels);
+                }
+            } catch (Throwable ignored) {}
+            return;
+        }
+
+        // 老路径（没有注册接收方时兜底）
+        RemoteSession rs = RemoteSession.get();
+        if (rs == null) return;
+        if (kind == Frames.KIND_FRAME) {
+            rs.showFrame(payload);
+        } else if (kind != Frames.KIND_GUEST_MIC) {
+            rs.onAudio(kind, payload, rate, channels);
         }
     }
 

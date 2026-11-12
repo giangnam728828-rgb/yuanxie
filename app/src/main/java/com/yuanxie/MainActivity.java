@@ -27,9 +27,14 @@ import org.json.JSONObject;
 public class MainActivity extends android.app.Activity {
 
     private static final int REQ_PROJECTION = 1001;
+    /** 申请录音权限（开麦克风让对方听见说话） */
+    private static final int REQ_MIC = 1002;
     public static final String EXTRA_RESUME_SHARE = "resume_share";
     public static final String EXTRA_ROOM = "resume_room";
     private boolean soundOn = true;
+    /** 开始分享时想不想同时开麦 */
+    private boolean micWant = false;
+    private Button micBtn;
 
     private Signal signal;
     private String role;
@@ -49,6 +54,14 @@ public class MainActivity extends android.app.Activity {
     /** 分享服务连不上中继时回调，让用户立刻知道，而不是以为在正常分享 */
     public void onRelayProblem(String why) {
         runOnUiThread(() -> setStatus("⚠ " + why));
+    }
+
+    /** 麦克风开/关状态变化（服务那边通知过来） */
+    public void onMicChanged(boolean on) {
+        runOnUiThread(() -> {
+            if (micBtn != null) micBtn.setText(micLabel(on));
+            if (on) setStatus("麦克风已开：对方能听见你说话");
+        });
     }
 
     @Override protected void onCreate(Bundle b) {
@@ -309,6 +322,13 @@ public class MainActivity extends android.app.Activity {
                 snd.setEnabled(false);
                 snd.setText("🔇 这台手机系统版本太低，不支持分享声音");
             }
+
+            // 麦克风：开了之后对方能听见你说话（语音通话）
+            micBtn = button(micLabel(micWant));
+            micBtn.setOnClickListener(v -> toggleMic());
+            root.addView(micBtn, wide());
+            root.addView(text("开麦之后，对方能听见你说话；关掉就完全听不到。"
+                    + "开了麦克风时，手机通知栏会一直显示，随时能确认状态。", 12, 0xFF6E7681));
         }
 
         statusView = text("正在连接…", 14, 0xFF8B949E);
@@ -317,6 +337,95 @@ public class MainActivity extends android.app.Activity {
         Button back = button("断开并返回");
         back.setOnClickListener(v -> { disconnect(); buildHome(); });
         root.addView(back, wide());
+    }
+
+    private static String micLabel(boolean on) {
+        return on ? "🎤 麦克风：开（对方听得到你说话）" : "🎤 麦克风：关（点一下开）";
+    }
+
+    /**
+     * 麦克风开关。
+     *
+     * 规则：没给录音权限就先要权限，给了才真的开麦。
+     * 开麦是把手机麦克风采集的声音发给对方——这是隐私敏感动作，
+     * 所以从来不自动开，必须用户亲手点。
+     */
+    private void toggleMic() {
+        if (micWant) {
+            // 关麦
+            micWant = false;
+            if (micBtn != null) micBtn.setText(micLabel(false));
+            ShareService svc = liveService;
+            if (svc != null) {
+                try { svc.stopMic(); } catch (Throwable ignored) {}
+            } else {
+                ShareService.MIC_ON = false;
+                micCommand(false);
+            }
+            setStatus("麦克风已关，对方听不到你这边");
+            return;
+        }
+
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, REQ_MIC);
+            return;
+        }
+        micWant = true;
+        if (micBtn != null) micBtn.setText(micLabel(true));
+        if (sharing) {
+            ShareService svc = liveService;
+            if (svc != null) {
+                svc.startMic();
+                setStatus("麦克风已开：对方能听见你说话");
+            } else if (ShareService.isRunning()) {
+                // 服务在跑但实例没拿到：用指令送达，别让用户以为开了其实没开
+                micCommand(true);
+                setStatus("麦克风已开：对方能听见你说话");
+            } else {
+                // 服务还没跑起来，等点了「开始分享屏幕」再一起带上
+                setStatus("点了「开始分享屏幕」后麦克风就会打开");
+            }
+        } else {
+            setStatus("点了「开始分享屏幕」后麦克风就会打开");
+        }
+    }
+
+    /** 当前正在跑的服务实例（服务启动时登记，停了就清掉） */
+    static volatile ShareService liveService;
+
+    /**
+     * 拿不到服务实例时，用 startService 把开关指令送进去。
+     * 这样即使界面被系统重建、服务还在后台跑，麦克风也能正常切换。
+     */
+    private void micCommand(boolean on) {
+        try {
+            Intent i = new Intent(this, ShareService.class);
+            i.setAction(ShareService.ACTION_MIC);
+            i.putExtra(ShareService.EXTRA_MIC, on);
+            if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(i);
+            else startService(i);
+        } catch (Throwable ignored) {}
+    }
+
+    @Override public void onRequestPermissionsResult(int req, String[] perms, int[] res) {
+        super.onRequestPermissionsResult(req, perms, res);
+        if (req == REQ_MIC) {
+            boolean ok = res != null && res.length > 0
+                    && res[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
+            if (ok) {
+                micWant = true;
+                if (micBtn != null) micBtn.setText(micLabel(true));
+                ShareService svc = liveService;
+                if (svc != null) svc.startMic();
+                else if (ShareService.isRunning()) micCommand(true);
+                setStatus("麦克风已开：对方能听见你说话");
+            } else {
+                micWant = false;
+                if (micBtn != null) micBtn.setText(micLabel(false));
+                setStatus("没给录音权限，对方听不到你说话（画面不受影响）");
+            }
+        }
     }
 
     private void openAccessibility() {
@@ -351,6 +460,8 @@ public class MainActivity extends android.app.Activity {
             i.putExtra(ShareService.EXTRA_RESULT_DATA, data);
             i.putExtra(ShareService.EXTRA_ROOM, room);
             i.putExtra(ShareService.EXTRA_AUDIO, soundOn);
+            // 麦克风默认不传 true：只有用户亲手点开过麦克风，这次分享才带麦
+            i.putExtra(ShareService.EXTRA_MIC, micWant);
             boolean started = false;
             if (sharing) {
                 try { stopService(new Intent(this, ShareService.class)); } catch (Throwable ignored) {}

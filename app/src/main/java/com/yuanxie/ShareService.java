@@ -42,6 +42,9 @@ public class ShareService extends Service {
     public static final String EXTRA_ROOM = "room";
     public static final String ACTION_PEER = "com.yuanxie.PEER";
     public static final String EXTRA_AUDIO = "audio";
+    public static final String EXTRA_MIC = "mic";
+    public static final String ACTION_MIC = "com.yuanxie.MIC";
+    public static final String ACTION_VOICE = "com.yuanxie.VOICE";
 
     private MediaProjection projection;
     private VirtualDisplay vd;
@@ -86,6 +89,13 @@ public class ShareService extends Service {
     private boolean audioOn = true;
     private AudioShare audio;
 
+    /** 麦克风：让对方听到我说话（语音通话的一半） */
+    private MicCapture mic;
+    /** 麦克风开关，默认关，要用户按一下才开 */
+    private volatile boolean micOn = false;
+    /** 播对方说话的声音（协助方的麦克风） */
+    private AudioPlay voiceIn;
+
     /** 当前画质档位，0 最清楚 */
     private volatile int qualityLevel = 0;
     /** 需要按新画质重建虚拟屏幕（由抓帧循环执行，避免并发抢资源） */
@@ -109,9 +119,23 @@ public class ShareService extends Service {
             return START_NOT_STICKY;
         }
 
+        // 只切麦克风的轻量指令：不重建录屏，处理完直接返回。
+        // 这条分支必须在 startForegroundSelf 之前判断以外的位置——它也要保证前台，
+        // 所以仍然先走前台，再从 intent 里取动作。
+        if (ACTION_MIC.equals(intent.getAction())) {
+            startForegroundSelf();
+            if (alive.get()) {
+                if (intent.getBooleanExtra(EXTRA_MIC, false)) startMic(); else stopMic();
+            }
+            return START_STICKY;
+        }
+
         startForegroundSelf();
 
         if (alive.get()) return START_STICKY;
+
+        // 让界面能直接拿到这个服务实例，用来开/关麦克风
+        MainActivity.liveService = this;
 
         int rc = intent.getIntExtra(EXTRA_RESULT_CODE, 0);
         Intent rd = intent.getParcelableExtra(EXTRA_RESULT_DATA);
@@ -201,6 +225,18 @@ public class ShareService extends Service {
                 } catch (Throwable ignored) {}
             }
         });
+        // 二进制包的接收方：被帮助方这边只关心「对方说话的声音」，
+        // 自己发出去的系统声音和自己麦克风不需要回放（回放就是回声）。
+        out.setSink(new Signal.Sink() {
+            @Override public void onVideo(org.json.JSONObject meta, byte[] jpg) {
+                // 被帮助方不接收画面
+            }
+            @Override public void onAudio(int kind, byte[] pcm, int rate, int channels) {
+                if (kind != Frames.KIND_GUEST_MIC) return;
+                AudioPlay p = voiceIn;
+                if (p != null) p.feed(pcm);
+            }
+        });
         out.start();
 
         alive.set(true);
@@ -222,8 +258,64 @@ public class ShareService extends Service {
             audio.start();
         }
 
+        // 对方说话的声音：默认就准备着，对方一开麦这边就能听到。
+        // 播放器本身不采集任何东西，开着也不涉及隐私。
+        voiceIn = new AudioPlay(MicCapture.RATE, MicCapture.CHANNELS);
+        voiceIn.start();
+
+        // 麦克风默认关。只有用户自己按了「说话：开」才会真的开始采集。
+        if (intent.getBooleanExtra(EXTRA_MIC, false)) startMic();
+
         return START_STICKY;
     }
+
+    /** 打开麦克风，把这里的声音传给对方。 */
+    public void startMic() {
+        try {
+            if (mic != null) mic.stop();
+            // 先置真再启动：采集线程一开跑就回调，顺序反了头几包会被丢掉
+            micOn = true;
+            mic = new MicCapture(this, pcm -> {
+                try {
+                    if (alive.get() && micOn && out != null) {
+                        out.sendBytes(Frames.audio(Frames.KIND_HOST_MIC,
+                                MicCapture.RATE, MicCapture.CHANNELS, pcm));
+                    }
+                } catch (Throwable ignored) {}
+            });
+            mic.start();
+            notifyMicState();
+        } catch (Throwable t) {
+            micOn = false;
+            notifyMicState();
+        }
+    }
+
+    /** 关掉麦克风。 */
+    public void stopMic() {
+        micOn = false;
+        MicCapture m = mic;
+        mic = null;
+        if (m != null) {
+            try { m.stop(); } catch (Throwable ignored) {}
+        }
+        notifyMicState();
+    }
+
+    public boolean isMicActive() { return micOn; }
+
+    /** 把开麦/关麦状态告诉界面，让用户随时知道自己在不在被听见。 */
+    private void notifyMicState() {
+        MIC_ON = micOn;
+        try {
+            sendBroadcast(new Intent(ACTION_MIC).putExtra("mic", micOn));
+        } catch (Throwable ignored) {}
+        MainActivity ui = MainActivity.current;
+        if (ui != null) ui.onMicChanged(micOn);
+        updateNotification();
+    }
+
+    private boolean isAlive() { return alive.get(); }
 
     /**
      * 录制授权被系统收回时的处理：
@@ -235,6 +327,8 @@ public class ShareService extends Service {
         alive.set(false);
         RUNNING = false;
         if (audio != null) { audio.stop(); audio = null; }
+        stopMic();
+        if (voiceIn != null) { voiceIn.stop(); voiceIn = null; }
         if (out != null) {
             try {
                 org.json.JSONObject o = new org.json.JSONObject();
@@ -311,11 +405,46 @@ public class ShareService extends Service {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         nm.createNotificationChannel(ch);
         Notification n = new Notification.Builder(this, "yuanxie")
-                .setContentTitle("远协正在分享屏幕")
-                .setContentText("对方可以看见并操作你的屏幕")
+                .setContentTitle(micOn ? "远协正在分享屏幕（麦克风开）" : "远协正在分享屏幕")
+                .setContentText(micOn
+                        ? "对方能看见屏幕，并且能听见你说话"
+                        : "对方可以看见并操作你的屏幕")
                 .setSmallIcon(android.R.drawable.ic_menu_view)
                 .build();
-        startForeground(9, n);
+        // 带上类型再 startForeground：安卓 14+ 必须显式声明这次用到哪些前台类型，
+        // 只声明 mediaProjection 的话，麦克风会在后台被静默掐断（听起来就是没声音）。
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(9, n, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                        | android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+            } else {
+                startForeground(9, n);
+            }
+        } catch (Throwable t) {
+            // 有的系统不认组合类型，退回只声明录屏，保证分享本身能跑
+            startForeground(9, n);
+        }
+    }
+
+    /**
+     * 开麦/关麦之后刷新通知。
+     * 为什么必须刷新：安卓要求「正在采集麦克风」必须在前台通知里看得见，
+     * 用户划下通知栏就能确认自己在不在被听见，这是隐私底线。
+     */
+    private void updateNotification() {
+        try {
+            if (android.os.Build.VERSION.SDK_INT < 26) return;
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            Notification n = new Notification.Builder(this, "yuanxie")
+                    .setContentTitle(micOn ? "远协正在分享屏幕（麦克风开）" : "远协正在分享屏幕")
+                    .setContentText(micOn
+                            ? "对方能看见屏幕，并且能听见你说话"
+                            : "对方可以看见并操作你的屏幕")
+                    .setSmallIcon(android.R.drawable.ic_menu_view)
+                    .build();
+            nm.notify(9, n);
+        } catch (Throwable ignored) {}
     }
 
     /** 声音包比画面小得多，优先发，避免被画面大包堵住导致声音断续。 */
@@ -457,32 +586,19 @@ public class ShareService extends Service {
      * JSON 头里 K=0 表示画面。
      */
     private byte[] withMeta(byte[] jpg) {
-        return frame("{\"M\":[" + realW + "," + realH + "],\"A\":0,\"K\":0}", jpg);
+        return Frames.video(realW, realH, jpg);
     }
 
     /**
-     * 打包一段声音。
-     * K=1 表示声音，S=采样率，C=声道数。这部分是纯 PCM 数据。
+     * 打包一段系统声音。
+     * K=1 表示系统声音，S=采样率，C=声道数。这部分是纯 PCM 数据。
      */
     private byte[] withAudio(byte[] pcm) {
-        return frame("{\"K\":1,\"S\":" + AUDIO_RATE + ",\"C\":" + AUDIO_CHANNELS + "}", pcm);
+        return Frames.audio(Frames.KIND_SYSTEM_AUDIO, AUDIO_RATE, AUDIO_CHANNELS, pcm);
     }
 
     private byte[] frame(String json, byte[] payload) {
-        try {
-            byte[] jb = json.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-            byte[] outBuf = new byte[5 + jb.length + payload.length];
-            outBuf[0] = 0;
-            outBuf[1] = (byte) (jb.length >>> 24);
-            outBuf[2] = (byte) (jb.length >>> 16);
-            outBuf[3] = (byte) (jb.length >>> 8);
-            outBuf[4] = (byte) jb.length;
-            System.arraycopy(jb, 0, outBuf, 5, jb.length);
-            System.arraycopy(payload, 0, outBuf, 5 + jb.length, payload.length);
-            return outBuf;
-        } catch (Throwable t) {
-            return payload;
-        }
+        return Frames.frame(json, payload);
     }
 
     private Bitmap captureBitmap() {
@@ -596,7 +712,11 @@ public class ShareService extends Service {
     @Override public void onDestroy() {
         alive.set(false);
         RUNNING = false;
+        if (MainActivity.liveService == this) MainActivity.liveService = null;
         if (audio != null) { audio.stop(); audio = null; }
+        // 麦克风必须停：服务退了还在录，用户不知道的时候最危险
+        stopMic();
+        if (voiceIn != null) { voiceIn.stop(); voiceIn = null; }
         if (reuseRaw != null && !reuseRaw.isRecycled()) reuseRaw.recycle();
         reuseRaw = null;
         reuseBos = null;
@@ -620,8 +740,13 @@ public class ShareService extends Service {
 
     /** 供界面查询：分享是否还在跑 */
     public static volatile boolean RUNNING = false;
+    /** 麦克风是否开着：静态一份，界面和服务随时都能查，不用绑服务 */
+    public static volatile boolean MIC_ON = false;
 
     public static boolean isRunning() { return RUNNING; }
+
+    /** 当前麦克风是否开着（静态一份，界面随时可查） */
+    public static boolean isMicOn() { return MIC_ON; }
 
     @Override public android.os.IBinder onBind(Intent i) { return null; }
 }

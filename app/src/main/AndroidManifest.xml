@@ -6,8 +6,15 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <!-- 语音通话要在屏幕分享的同时用麦克风，必须单独声明这个前台服务类型，
+         否则安卓 14+ 会直接把麦克风掐掉（拿到的是全零数据，听起来就是没声音）。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- 麦克风：让对方听到我说话。运行时还要再点一次「说话：开」才会真的录音。 -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- 打电话时自动把麦克风让出来，不和通话抢（否则通话双方都听不清） -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- 抓取系统播放的声音（安卓 10+）。注意：不是录音权限，不采集麦克风。 -->
     <uses-permission android:name="android.permission.CAPTURE_AUDIO_OUTPUT"
         tools:ignore="ProtectedPermissions" />
@@ -57,7 +64,7 @@
         <service
             android:name=".ShareService"
             android:exported="false"
-            android:foregroundServiceType="mediaProjection" />
+            android:foregroundServiceType="mediaProjection|microphone" />
 
     </application>
 </manifest>
