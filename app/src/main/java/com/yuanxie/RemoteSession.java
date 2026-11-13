@@ -375,11 +375,29 @@ public class RemoteSession extends android.app.Activity {
                 try {
                     BitmapFactory.Options o = new BitmapFactory.Options();
                     o.inPreferredConfig = Bitmap.Config.RGB_565;   // 省一半内存
-                    bmp = BitmapFactory.decodeByteArray(data, 0, data.length, o);
+                    o.inMutable = true;
+                    // 复用上一帧的位图：一帧 1080x810 的 RGB_565 约 1.7MB，
+                    // 每秒十几帧就是几十 MB 的分配量，GC 一跑画面就顿一下。
+                    // 复用之后基本不再分配大块内存。
+                    Bitmap reuse = reusable;
+                    reusable = null;
+                    if (reuse != null && !reuse.isRecycled() && reuse.isMutable()) {
+                        o.inBitmap = reuse;
+                    }
+                    try {
+                        bmp = BitmapFactory.decodeByteArray(data, 0, data.length, o);
+                    } catch (Throwable t) {
+                        // 尺寸或配置对不上时 inBitmap 会抛异常，退回普通解码
+                        o.inBitmap = null;
+                        bmp = BitmapFactory.decodeByteArray(data, 0, data.length, o);
+                    }
                     if (bmp != null) { render(bmp); handed = true; }
                 } catch (Throwable ignored) {
                 } finally {
-                    if (!handed && bmp != null && !bmp.isRecycled()) bmp.recycle();
+                    if (!handed && bmp != null && !bmp.isRecycled()) {
+                        if (reusable == null) reusable = bmp;
+                        else bmp.recycle();
+                    }
                     decoding.set(false);
                 }
             });
@@ -405,6 +423,9 @@ public class RemoteSession extends android.app.Activity {
     }
 
     private Bitmap showing;
+    /** 留给解码线程复用的上一帧位图 */
+    private volatile Bitmap reusable;
+
     private final java.util.concurrent.ExecutorService decoder =
             java.util.concurrent.Executors.newSingleThreadExecutor();
     private final java.util.concurrent.atomic.AtomicBoolean decoding =
@@ -456,7 +477,11 @@ public class RemoteSession extends android.app.Activity {
             Bitmap old = showing;
             showing = bmp;
             screen.setImageBitmap(bmp);
-            if (old != null && old != bmp && !old.isRecycled()) old.recycle();
+            // 旧帧不再被显示，留着给解码线程当 inBitmap 复用，而不是直接回收
+            if (old != null && old != bmp && !old.isRecycled()) {
+                if (reusable == null) reusable = old;
+                else old.recycle();
+            }
             if (tip != null && tip.getText().length() > 0) setTip("");
         });
     }

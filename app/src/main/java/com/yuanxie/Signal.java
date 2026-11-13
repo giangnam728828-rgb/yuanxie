@@ -498,12 +498,48 @@ public class Signal {
     /** 判断当前是否真的连上了中继。必须确认握手完成过，光有 ws 不算。 */
     public boolean connected() { return ws != null && connectedAt > 0; }
 
-    /** OkHttp 内部还没发出去的队列长度，用来做背压判断。 */
+    /**
+     * OkHttp 内部还没发出去的队列长度。
+     *
+     * 原来这里数的是 http 客户端的「请求数」，跟 WebSocket 待发消息毫无关系
+     * （WebSocket 只有一条长连接，永远算 1），所以这个背压判断等于失效。
+     */
     public int backlog() {
         try {
             return client.dispatcher().queuedCalls().size()
                  + client.dispatcher().runningCalls().size();
         } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    private java.lang.reflect.Method queueSizeMethod;
+    private boolean queueSizeBroken = false;
+
+    /**
+     * WebSocket 里还没真正写出去的字节数 —— 这是**真正的拥塞信号**。
+     *
+     * OkHttp 的发送队列上限高达 16MB，如果上行跟不上，帧会在内存里越堆越多，
+     * 对方看到的画面就越来越滞后（「越用越卡」就是这么来的）。
+     * 只有读到这个数字，发送端才知道「我发得太快了」。
+     *
+     * 反射失败时返回 0（当作不堵），保证功能不受影响。
+     */
+    public long queuedBytes() {
+        if (queueSizeBroken) return 0;
+        try {
+            okhttp3.WebSocket w = ws;
+            if (w == null) return 0;
+            if (queueSizeMethod == null) {
+                java.lang.reflect.Method m = w.getClass().getMethod("queueSize");
+                m.setAccessible(true);
+                queueSizeMethod = m;
+            }
+            Object v = queueSizeMethod.invoke(w);
+            return v instanceof Long ? (Long) v : 0L;
+        } catch (Throwable t) {
+            queueSizeBroken = true;
+            queueSizeMethod = null;
             return 0;
         }
     }

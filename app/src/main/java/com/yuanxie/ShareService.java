@@ -105,7 +105,13 @@ public class ShareService extends Service {
      * 超出的部分不会消失，而是堆进发送队列 —— 表现就是延迟越来越大、画面越来越卡。
      * 现在从保守值起步，靠实测反馈慢慢往上探。
      */
-    private int bytesPerSecond = 1800 * 1024;
+    private int bytesPerSecond = 1200 * 1024;
+
+    /**
+     * 发送队列里堆到这么多字节，就认定链路已经跟不上。
+     * 大约相当于一两帧，超了就说明「我发得比网快」。
+     */
+    private static final long QUEUE_CONGESTED_BYTES = 320 * 1024;
     /**
      * 码率上限。不是「一定要用这么多」，而是「最多允许涨到这么多」：
      * 从 900KB/s 起步，链路好就慢慢往上探，一旦发现发不动立刻退回来。
@@ -134,6 +140,11 @@ public class ShareService extends Service {
     private volatile boolean micOn = false;
     /** 播对方说话的声音（协助方的麦克风） */
     private AudioPlay voiceIn;
+
+    /** 诊断：每 2 秒往 logcat 打一行真实运行数据，卡顿时凭这个定位 */
+    private long diagAt = 0;
+    private long diagFrames = 0;
+    private long diagBytes = 0;
 
     /** 前台服务这次没起来时的原因，用来给用户一个明确提示而不是闪退 */
     private String foregroundError = null;
@@ -586,9 +597,13 @@ public class ShareService extends Service {
                     needRebuild = false;
                     rebuildDisplay();
                 }
-                // 背压：如果中继排队太多，这一轮直接跳过，别越堆越多
-                if (out != null && out.backlog() > 4) {
-                    slowDown();
+                // 背压：看 WebSocket 里到底还有多少字节没发出去。
+                // 这是唯一真实的拥塞信号 —— 队列堆着就说明发得比网快，
+                // 此时必须停下来等它排空，否则延迟只会越积越大。
+                long queued = out == null ? 0 : out.queuedBytes();
+                if (queued > QUEUE_CONGESTED_BYTES) {
+                    // 不抓帧、不编码，直接等队列排空：宁可少几帧，也不要画面慢半拍
+                    onCongestion(queued);
                 } else {
                     Bitmap bmp = captureBitmap();
                     if (bmp != null && shouldSend(bmp)) {
@@ -611,6 +626,7 @@ public class ShareService extends Service {
                                 // send() 返回 false 表示发送队列满了——这是真实的拥塞信号，
                                 // 以前把返回值丢掉，等于对着拥塞装看不见
                                 if (out.sendBytes(framed)) {
+                                    diag(framed.length);
                                     framesSent++;
                                     if (framesSent % 30 == 0) updateNotification();
                                     lastSentAt = System.currentTimeMillis();
@@ -730,6 +746,45 @@ public class ShareService extends Service {
     private void slowDown() {
         goodStreak = 0;
         degrade();
+    }
+
+    /**
+     * 发送队列堆积：真实带宽不够了。
+     *
+     * 注意这里动的是 bytesPerSecond（真实配额），而不是画质偏置 ——
+     * 队列堆积说明「总量」超了，单纯降画质不解决问题。
+     * 以前没有这个信号，只能靠自己的预算自说自话，
+     * 结果上行跟不上时帧全堆在内存里，画面越来越滞后。
+     */
+    private void onCongestion(long queued) {
+        goodStreak = 0;
+        bytesPerSecond = Math.max(MIN_BYTES_PER_SECOND, bytesPerSecond * 7 / 8);
+        // 队列实在太深，顺手把画质也压一点，尽快把积压排掉
+        if (queued > QUEUE_CONGESTED_BYTES * 3 && jpegBias > -20) jpegBias -= 4;
+    }
+
+    /** 每 2 秒往 logcat 打一行真实数据，卡顿时直接看这个 */
+    private void diag(long sentBytes) {
+        diagFrames++;
+        diagBytes += sentBytes;
+        long now = System.currentTimeMillis();
+        if (diagAt == 0) { diagAt = now; diagFrames = 0; diagBytes = 0; return; }
+        if (now - diagAt < 2000) return;
+        long dt = now - diagAt;
+        if (diagFrames > 0) {
+            android.util.Log.i("yuanxie", String.format(
+                    java.util.Locale.US,
+                    "画面 帧率=%.1f/s 间隔=%dms 画质偏置=%d 预算=%dKB/s 队列=%dKB 平均帧=%dKB",
+                    diagFrames * 1000.0 / dt, currentInterval, jpegBias,
+                    bytesPerSecond / 1024,
+                    out == null ? -1 : out.queuedBytes() / 1024,
+                    diagBytes / diagFrames / 1024));
+        } else {
+            android.util.Log.i("yuanxie", "画面 2 秒内一帧都没发出去（画面静止或被背压挡住）");
+        }
+        diagAt = now;
+        diagFrames = 0;
+        diagBytes = 0;
     }
 
     /** 每秒发送字节数配额，超了就等下一轮。 */
