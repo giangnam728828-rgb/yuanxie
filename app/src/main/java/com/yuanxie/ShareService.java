@@ -64,7 +64,16 @@ public class ShareService extends Service {
     /** 上一帧的画面指纹，用来判断有没有变化 */
     private long lastPrint = 0;
     /** 强制补帧间隔：就算画面看着没变，也定期补一帧，避免对方永久停在旧画面 */
-    private static final long FORCE_FRAME_MS = 700;
+    /**
+     * 强制补帧间隔 —— 也就是「画面静止时，最多隔多久一定刷新一次」。
+     *
+     * 原来是 700ms，实测下来协助方看到的就是一秒多才动一下，手感非常卡。
+     * 而且真正的问题在于：屏幕上有小改动时，下面的变化检测很可能放行不了，
+     * 只能等这个定时器兜底，于是每一处小改动都要等最多 700ms。
+     * 收到 250ms（最差 4 帧/秒），响应立刻跟手很多；
+     * 静止画面像素完全不变，不会因为缩短它而多花流量。
+     */
+    private static final long FORCE_FRAME_MS = 250;
 
     /**
      * 画质分档：从清楚到省流量。
@@ -938,10 +947,12 @@ public class ShareService extends Service {
         lastPrint = p;
         if (prev == 0) return true;
 
-        // 指纹差异过小 => 几乎没变，跳过
+        // 判据从「至少 4 个采样点变化」放宽到「有 1 个点变化就发」。
+        // 像素是精确值、不是有损压缩的结果，所以静止画面差异恒为 0，
+        // 放宽判据不会让静止画面白跑流量，只会让真实的细微改动立刻发出去。
         int diffBits = Long.bitCount(p ^ prev);
         lastDiffBits = diffBits;
-        return diffBits > 3;
+        return diffBits > 1;
     }
 
     /** 从位图抽样算出 64 位指纹，代表整屏的粗略内容。 */
@@ -950,11 +961,15 @@ public class ShareService extends Service {
             int bw = bmp.getWidth(), bh = bmp.getHeight();
             if (bw <= 0 || bh <= 0) return 0;
             long h = 1125899906842597L;
-            // 固定网格抽样 8x8 = 64 个点，均匀覆盖整屏
-            for (int gy = 0; gy < 8; gy++) {
-                int y = (bh - 1) * gy / 7;
-                for (int gx = 0; gx < 8; gx++) {
-                    int x = (bw - 1) * gx / 7;
+            // 固定网格抽样 16x16 = 256 个点，均匀覆盖整屏。
+            // 原来是 8x8（64 点）—— 太稀了：屏幕上一个小按钮亮起、
+            // 光标闪一下、弹个小提示，很可能一个采样点都没打中，
+            // 于是这一帧被判成「没变化」直接丢掉，对方只能等定时补帧才看得到。
+            // 这就是「点了半天没反应」的手感来源。
+            for (int gy = 0; gy < 16; gy++) {
+                int y = (bh - 1) * gy / 15;
+                for (int gx = 0; gx < 16; gx++) {
+                    int x = (bw - 1) * gx / 15;
                     h = h * 31 + bmp.getPixel(x, y);
                 }
             }
