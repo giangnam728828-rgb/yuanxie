@@ -38,13 +38,17 @@ public class Signal {
     /** 二进制数据（画面/声音）的接收方，可以是 null（走老路径） */
     private volatile Sink sink;
 
+    /** 只用来查网络状态（走没走 VPN），持 Application Context 不泄漏 */
+    private final android.content.Context ctx;
     private volatile okhttp3.WebSocket ws;
     private volatile boolean running;
     /** 连上中继之前攒下的消息先存在这里，连上后补发 */
     private final java.util.Queue<String> pending = new java.util.concurrent.ConcurrentLinkedQueue<>();
     private static final int PENDING_MAX = 20;
 
-    public Signal(String room, String role, String relayBase, Listener listener) {
+    public Signal(android.content.Context ctx, String room, String role,
+                  String relayBase, Listener listener) {
+        this.ctx = ctx == null ? null : ctx.getApplicationContext();
         this.room = room == null ? "" : room.trim().toLowerCase();
         this.myRole = role;
         this.relayBase = relayBase == null ? "" : relayBase;
@@ -119,9 +123,10 @@ public class Signal {
                 // 以前这里用 connectedAt，而它握手成功前一直是 0，导致
                 // now - 0 恒大于 45 秒 —— 新连接刚建好就被自己杀掉。
                 if (connectedAt == 0) {
-                    if (now - attemptAt < 20000) continue;   // 给握手 20 秒
-                    if (listener != null) listener.onClosed("连接中继超时"
-                            + (lastWhy.isEmpty() ? "" : "：" + lastWhy) + "，正在重试…");
+                    // 给 30 秒：okhttp 的 connectTimeout 是 20 秒且带真实原因，
+                    // 让它的错误先报出来；这里只是兜底，防止 onFailure 始终不回调。
+                    if (now - attemptAt < 30000) continue;
+                    reportFailure("连接中继超时" + (lastWhy.isEmpty() ? "" : "：" + lastWhy));
                     try { w.cancel(); } catch (Exception ignored) {}
                     ws = null;
                     reconnectLater();
@@ -201,7 +206,7 @@ public class Signal {
                     // 必须清空 ws：否则看门狗还会盯着这条已死的连接，
                     // 过一会儿用一句笼统的「连不上中继」把真实原因覆盖掉
                     ws = null;
-                    if (listener != null) listener.onClosed(why);
+                    reportFailure(why);
                     reconnectLater();
                 }
             }
@@ -225,6 +230,86 @@ public class Signal {
         if (cls.contains("Timeout") || msg.contains("timed out")) return "连接超时，网络太慢或被拦";
         if (cls.contains("Connect") || cls.contains("Socket")) return "无法建立连接，检查网络";
         return cls + "：" + msg;
+    }
+
+    /** 去掉协议和路径，取出中继的域名。 */
+    private String host() {
+        try {
+            String b = relayBase.trim();
+            int i = b.indexOf("://");
+            if (i > 0) b = b.substring(i + 3);
+            int j = b.indexOf('/');
+            if (j > 0) b = b.substring(0, j);
+            int k = b.indexOf(':');
+            if (k > 0) b = b.substring(0, k);
+            return b;
+        } catch (Throwable t) {
+            return relayBase;
+        }
+    }
+
+    /**
+     * 连不上时补一句关键信息：网络走没走 VPN、域名解析到了什么 IP。
+     *
+     * 为什么需要：国内直连 workers.dev 是被拦的，如果 VPN 开了「分应用代理」
+     * 却没把本应用勾上，本应用的流量就绕过了 VPN 直连出去，必然连不上；
+     * 而浏览器往往是走 VPN 的，于是用户会觉得「我 VPN 明明是好的」。
+     * 把这两项直接打出来，用户一眼就能看出问题在哪，不用猜。
+     */
+    private String netHint() {
+        StringBuilder sb = new StringBuilder();
+        if (ctx != null) {
+            try {
+                android.net.ConnectivityManager cm = (android.net.ConnectivityManager)
+                        ctx.getSystemService(android.content.Context.CONNECTIVITY_SERVICE);
+                android.net.NetworkCapabilities nc = cm == null ? null
+                        : cm.getNetworkCapabilities(cm.getActiveNetwork());
+                boolean vpn = nc != null
+                        && nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN);
+                sb.append(vpn ? "已走 VPN" : "没有走 VPN");
+            } catch (Throwable ignored) {}
+        }
+        try {
+            java.net.InetAddress[] as = java.net.InetAddress.getAllByName(host());
+            if (as != null && as.length > 0) {
+                if (sb.length() > 0) sb.append(" · ");
+                sb.append("解析到 ");
+                for (int i = 0; i < as.length && i < 2; i++) {
+                    if (i > 0) sb.append("/");
+                    sb.append(as[i].getHostAddress());
+                }
+            }
+        } catch (Throwable t) {
+            if (sb.length() > 0) sb.append(" · ");
+            sb.append("域名解析失败");
+        }
+        if (sb.length() > 0) {
+            sb.append(" · 开了 VPN 的话，请确认它把「远协」也包含在代理范围内");
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 报告一次失败：先把原因显示出去，再在后台补上网络细节。
+     * 放后台是为了不阻塞重连——DNS 查询在某些网络下可能卡好几秒。
+     */
+    private void reportFailure(String why) {
+        if (listener != null) listener.onClosed(why);
+        if (!running) return;
+        long now = System.currentTimeMillis();
+        if (now - lastHintAt < 20000) return;
+        lastHintAt = now;
+        final long attempt = attemptAt;
+        Thread t = new Thread(() -> {
+            String hint = netHint();
+            // 期间若已经连上（或又开始新一次尝试），就别用旧信息覆盖当前状态
+            if (!running || connectedAt != 0 || attempt != attemptAt) return;
+            if (hint != null && !hint.isEmpty() && listener != null) {
+                listener.onClosed(why + "\n（" + hint + "）");
+            }
+        }, "yx-netdiag");
+        t.setDaemon(true);
+        t.start();
     }
 
     /** 把连接失败的原因翻译成人能看懂的一句话。 */
@@ -324,6 +409,8 @@ public class Signal {
     private volatile long attemptAt = 0;
     /** 上一次失败的原始原因，重试提示里带上，免得只剩一句笼统的话 */
     private volatile String lastWhy = "";
+    /** 上次补网络细节的时间，避免每次重连都做一遍 DNS */
+    private volatile long lastHintAt = 0;
     private final java.util.concurrent.atomic.AtomicBoolean reconnecting =
             new java.util.concurrent.atomic.AtomicBoolean(false);
 

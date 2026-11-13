@@ -901,7 +901,7 @@ public class MainActivity extends android.app.Activity {
     // ---------- 连接 ----------
     private void connectSignal() {
         if (signal != null) signal.stop();
-        signal = new Signal(room, role, RelayConfig.base(this), new Signal.Listener() {
+        signal = new Signal(this, room, role, RelayConfig.base(this), new Signal.Listener() {
             @Override public void onOpen() {
                 signal.sendTag("hello", new JSONObject());
                 if ("host".equals(role)) setStatus("已连上服务器，等待对方输入房间号…");

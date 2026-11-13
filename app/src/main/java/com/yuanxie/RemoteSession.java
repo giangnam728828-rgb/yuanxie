@@ -305,7 +305,7 @@ public class RemoteSession extends android.app.Activity {
     }
 
     private void connect() {
-        signal = new Signal(room, "guest", RelayConfig.base(this), new Signal.Listener() {            @Override public void onOpen() {
+        signal = new Signal(this, room, "guest", RelayConfig.base(this), new Signal.Listener() {            @Override public void onOpen() {
                 signal.sendTag("hello", new JSONObject());
                 runOnUiThread(() -> { if (tip != null) tip.setText("已连上房间，等待对方开始分享…"); });
             }

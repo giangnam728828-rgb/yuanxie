@@ -212,7 +212,7 @@ public class ShareService extends Service {
             }
         } catch (Throwable ignored) {}
 
-        out = new Signal(room, "host", RelayConfig.base(this), new Signal.Listener() {
+        out = new Signal(this, room, "host", RelayConfig.base(this), new Signal.Listener() {
             @Override public void onOpen() {}
             @Override public void onMessage(JSONObject obj) {
                 String tag = obj.optString("tag", obj.optString("t"));
