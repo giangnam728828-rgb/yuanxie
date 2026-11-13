@@ -81,7 +81,15 @@ public class ShareService extends Service {
 
     /** 自适应帧率区间：网络好时快，差了自动降。 */
     private static final long MIN_INTERVAL_MS = 60;     // 最快约 16 帧/秒
-    private static final long MAX_INTERVAL_MS = 1000;   // 最慢约 1 帧/秒
+    /**
+     * 最慢帧间隔。
+     *
+     * 原来这里是 1000ms（1 秒 1 帧）—— 这是个灾难性的下限：
+     * 一旦因为网络抖动涨上去，画面就变成幻灯片，而且恢复极慢。
+     * 150ms（约 7 帧/秒）是人还能接受的底线，再卡也不该比这更慢；
+     * 真扛不住应该去降画质，而不是把画面冻住。
+     */
+    private static final long MAX_INTERVAL_MS = 150;
 
     /** 单帧字节上限，超过就降画质重压。中继对单条 WebSocket 消息有大小限制。 */
     /**
@@ -97,15 +105,22 @@ public class ShareService extends Service {
      * 超出的部分不会消失，而是堆进发送队列 —— 表现就是延迟越来越大、画面越来越卡。
      * 现在从保守值起步，靠实测反馈慢慢往上探。
      */
-    private int bytesPerSecond = 900 * 1024;
+    private int bytesPerSecond = 1800 * 1024;
     /**
      * 码率上限。不是「一定要用这么多」，而是「最多允许涨到这么多」：
      * 从 900KB/s 起步，链路好就慢慢往上探，一旦发现发不动立刻退回来。
      */
-    private static final int MAX_BYTES_PER_SECOND = 1600 * 1024;
-    private static final int MIN_BYTES_PER_SECOND = 260 * 1024;
+    private static final int MAX_BYTES_PER_SECOND = 4500 * 1024;
+    private static final int MIN_BYTES_PER_SECOND = 400 * 1024;
     /** 连续几帧因为额度不够被丢，就认为链路撑不住，主动降码率 */
     private int budgetMiss = 0;
+
+    /**
+     * JPEG 质量微调偏置（0 ~ -20）。
+     * 这是调节画质/带宽最便宜的旋钮：只影响压缩质量，不用重建 VirtualDisplay，
+     * 也不会像改分辨率那样让画面闪一下。拥塞时优先动它。
+     */
+    private volatile int jpegBias = 0;
 
     /** 声音开关与参数 */
     private static final int AUDIO_RATE = AudioShare.RATE;
@@ -586,7 +601,7 @@ public class ShareService extends Service {
 
                         byte[] jpg = encode(bmp, q);
                         // 太大就降画质重压（最多退两级，避免反复压同一帧）
-                        for (int i = 0; i < 2 && jpg != null && jpg.length > MAX_FRAME_BYTES && q > 25; i++) {
+                        for (int i = 0; i < 1 && jpg != null && jpg.length > MAX_FRAME_BYTES && q > 25; i++) {
                             q = Math.max(25, q - 15);
                             jpg = encode(bmp, q);
                         }
@@ -641,34 +656,62 @@ public class ShareService extends Service {
     }
 
     private int qualityLong() { return QUALITY_LONG[Math.min(qualityLevel, QUALITY_LONG.length - 1)]; }
-    private int qualityJpeg() { return QUALITY_JPEG[Math.min(qualityLevel, QUALITY_JPEG.length - 1)]; }
+    private int qualityJpeg() {
+        int q = QUALITY_JPEG[Math.min(qualityLevel, QUALITY_JPEG.length - 1)] + jpegBias;
+        return Math.max(28, Math.min(92, q));
+    }
 
-    /** 网络扛不住：先降帧率，还不行再降画质。 */
+    /**
+     * 网络扛不住时降档。
+     *
+     * 顺序很关键：**先降画质，最后才降帧率**。
+     * 画质掉一点人眼很快就适应，帧率掉一半立刻就觉得卡。
+     *
+     * 以前这里是反的（先 +90ms 帧间隔），而且降的步子（90）远大于升的步子（14），
+     * 形成「棘轮效应」：几次抖动就把帧间隔顶到 1 秒，之后要几十秒才能爬回来。
+     * 这就是用户说的「越用越卡」。现在降和升都是 6 / 12 的小步，完全对称。
+     */
     private void degrade() {
-        if (currentInterval < MAX_INTERVAL_MS) {
-            currentInterval = Math.min(MAX_INTERVAL_MS, currentInterval + 90);
+        // ① 最便宜的一档：只压 JPEG 质量，不动分辨率、不动帧率
+        if (jpegBias > -20) {
+            jpegBias -= 6;
             return;
         }
+        // ② 画质已经很低，才小幅放慢帧率（步长很小，且只到 150ms 为止）
+        if (currentInterval < MAX_INTERVAL_MS) {
+            currentInterval = Math.min(MAX_INTERVAL_MS, currentInterval + 12);
+            return;
+        }
+        // ③ 实在撑不住，才降分辨率 —— 这个动作最重，所以放在最后
         if (qualityLevel < QUALITY_LONG.length - 1) {
             qualityLevel++;
-            bytesPerSecond = Math.max(MIN_BYTES_PER_SECOND, bytesPerSecond / 2);
             needRebuild = true;   // 交给抓帧循环重建，避免和当前抓帧抢 reader
         }
     }
 
-    /** 网络变好：先恢复画质，再恢复帧率，最后才敢涨码率。 */
+    /**
+     * 网络变好时往回升。顺序和 degrade 正好相反：先把帧率拉满，
+     * 再恢复画质。和 degrade 对称，避免只能降不能升。
+     */
     private void upgrade() {
-        if (qualityLevel > 0 && currentInterval <= MIN_INTERVAL_MS + 60) {
-            qualityLevel--;
-            bytesPerSecond = Math.min(MAX_BYTES_PER_SECOND, bytesPerSecond * 13 / 10);
-            needRebuild = true;
-        } else if (currentInterval > MIN_INTERVAL_MS) {
-            currentInterval = Math.max(MIN_INTERVAL_MS, currentInterval - 20);
-        } else {
-            // 画质已经最清、帧率也拉满了，还能更快就再多给一点码率。
-            // 少了这一段，码率会永远停在初始值，快网络下白白浪费带宽。
-            bytesPerSecond = Math.min(MAX_BYTES_PER_SECOND, bytesPerSecond * 11 / 10);
+        // ① 先把帧率拉回最快
+        if (currentInterval > MIN_INTERVAL_MS) {
+            currentInterval = Math.max(MIN_INTERVAL_MS, currentInterval - 12);
+            return;
         }
+        // ② 再把之前压掉的 JPEG 质量补回来
+        if (jpegBias < 0) {
+            jpegBias = Math.min(0, jpegBias + 6);
+            return;
+        }
+        // ③ 画质也满了，如果分辨率被降过，慢慢提回去
+        if (qualityLevel > 0) {
+            qualityLevel--;
+            needRebuild = true;
+            return;
+        }
+        // ④ 都非常好，再多给一点码率上限
+        bytesPerSecond = Math.min(MAX_BYTES_PER_SECOND, bytesPerSecond * 11 / 10);
     }
 
     private int goodStreak = 0;
@@ -676,9 +719,9 @@ public class ShareService extends Service {
     private int lastDiffBits = 0;
 
     private void speedUp() {
-        currentInterval = Math.max(MIN_INTERVAL_MS, currentInterval - 14);
-        // 连续顺畅一段时间再提画质，避免网络一抖就来回跳档
-        if (++goodStreak >= 40) {
+        currentInterval = Math.max(MIN_INTERVAL_MS, currentInterval - 10);
+        // 连续顺畅 25 帧就往上探一档（原来要 40 帧，恢复太慢）
+        if (++goodStreak >= 25) {
             goodStreak = 0;
             upgrade();
         }
@@ -702,7 +745,7 @@ public class ShareService extends Service {
             // 不降的话帧会堆进发送队列，延迟越积越大，看起来就是「越用越卡」。
             if (++budgetMiss >= 3) {
                 budgetMiss = 0;
-                bytesPerSecond = Math.max(MIN_BYTES_PER_SECOND, bytesPerSecond * 3 / 4);
+                bytesPerSecond = Math.max(MIN_BYTES_PER_SECOND, bytesPerSecond * 7 / 8);
             }
             return false;
         }

@@ -308,7 +308,7 @@ public class RemoteSession extends android.app.Activity {
         signal = new Signal(this, room, "guest", RelayConfig.base(this), new Signal.Listener() {            @Override public void onOpen() {
                 signal.sendTag("hello", new JSONObject());
                 runOnUiThread(() -> { if (tip != null)
-                        tip.setText("已连上房间「" + room + "」，等待对方开始分享…"); });
+                        setTip("已连上房间「" + room + "」，等待对方开始分享…"); });
             }
             @Override public void onMessage(JSONObject obj) {
                 String t = obj.optString("tag", obj.optString("t"));
@@ -318,30 +318,30 @@ public class RemoteSession extends android.app.Activity {
                     // 所以这里把房间号明明白白显示出来 —— 两边房间号对不上时，
                     // 用户一眼就能发现，不用猜为什么一直等不到画面。
                     runOnUiThread(() -> {
-                        if (tip != null) tip.setText("已连上房间「" + room + "」\n房间里还没有对方，确认两台手机的房间号是否一致");
+                        if (tip != null) setTip("已连上房间「" + room + "」\n房间里还没有对方，确认两台手机的房间号是否一致");
                     });
                 } else if ("hello".equals(t)) {
                     runOnUiThread(() -> {
                         if (tip != null && tip.getText().length() > 0)
-                            tip.setText("对方已在线，等待画面…\n房间「" + room + "」");
+                            setTip("对方已在线，等待画面…\n房间「" + room + "」");
                     });
                 } else if ("shareStop".equals(t)) {
                     runOnUiThread(() -> {
-                        if (tip != null) tip.setText("对方暂停了屏幕分享，等他重新开始…");
+                        if (tip != null) setTip("对方暂停了屏幕分享，等他重新开始…");
                     });
                 } else if ("peer".equals(t)) {
                     boolean online = obj.optBoolean("online", false);
                     String why = obj.optString("reason", "");
                     runOnUiThread(() -> {
                         if (tip == null) return;
-                        if (online) tip.setText("对方已在线，等待画面…");
-                        else if ("replaced".equals(why)) tip.setText("这个房间被另一台设备占用了");
-                        else tip.setText("对方已离线（房间「" + room + "」还连着）");
+                        if (online) setTip("对方已在线，等待画面…");
+                        else if ("replaced".equals(why)) setTip("这个房间被另一台设备占用了");
+                        else setTip("对方已离线（房间「" + room + "」还连着）");
                     });
                 }
             }
             @Override public void onClosed(String why) {
-                runOnUiThread(() -> { if (tip != null) tip.setText(why); });
+                runOnUiThread(() -> { if (tip != null) setTip(why); });
             }
         });
         // 画面和声音统一在这里接：画面照旧显示，声音按种类分到两路播放器
@@ -421,13 +421,30 @@ public class RemoteSession extends android.app.Activity {
             long idle = System.currentTimeMillis() - Math.max(lastFrameAt, created);
             // 只在「曾经收到过画面」之后才提示，避免刚进来等对方开始分享时乱报
             if (lastFrameAt > 0 && idle > 20000 && tip != null) {
-                tip.setText("已经 20 秒没收到画面了。\n可能是对方锁屏、切走了，或者网络不好。");
+                setTip("已经 20 秒没收到画面了。\n可能是对方锁屏、切走了，或者网络不好。");
             }
             ui.postDelayed(this, 3000);
         }
     };
 
     private long created = 0;
+
+    /**
+     * 设置中间的提示文字。
+     *
+     * 文字清空时必须把控件本身隐藏 —— 以前只调 setText("")，
+     * 控件的圆角背景和内外边距还留在屏幕正中央，看起来就是「中间一块矩形」。
+     */
+    private void setTip(String s) {
+        if (tip == null) return;
+        if (s == null || s.isEmpty()) {
+            tip.setText("");
+            tip.setVisibility(android.view.View.GONE);
+        } else {
+            tip.setText(s);
+            tip.setVisibility(android.view.View.VISIBLE);
+        }
+    }
 
     private void render(Bitmap bmp) {
         lastFrameAt = System.currentTimeMillis();   // 收到过画面才置位
@@ -440,7 +457,7 @@ public class RemoteSession extends android.app.Activity {
             showing = bmp;
             screen.setImageBitmap(bmp);
             if (old != null && old != bmp && !old.isRecycled()) old.recycle();
-            if (tip != null && tip.getText().length() > 0) tip.setText("");
+            if (tip != null && tip.getText().length() > 0) setTip("");
         });
     }
 
