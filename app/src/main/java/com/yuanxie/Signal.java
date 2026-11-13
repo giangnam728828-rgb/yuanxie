@@ -366,13 +366,19 @@ public class Signal {
     }
 
     /** 发送一帧画面；还没连上就丢弃（画面不需要排队，旧帧没意义）。 */
-    public void sendBytes(byte[] data) {
+    /**
+     * 发一帧二进制数据。
+     * @return false 表示发送队列已经满了（send 返回 false），调用方应当降速。
+     *         以前这里把返回值丢了，等于把唯一的拥塞信号扔掉。
+     */
+    public boolean sendBytes(byte[] data) {
         okhttp3.WebSocket w = ws;
-        if (w == null || data == null || data.length == 0) return;
+        if (w == null || data == null || data.length == 0) return false;
         try {
-            // send 返回 false 表示发不出去（缓冲满），直接丢这一帧，不要排队
-            w.send(okio.ByteString.of(data));
-        } catch (Exception ignored) {}
+            return w.send(okio.ByteString.of(data));
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /** 判断当前是否真的连上了中继。必须确认握手完成过，光有 ws 不算。 */

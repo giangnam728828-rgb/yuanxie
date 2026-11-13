@@ -72,16 +72,40 @@ public class ShareService extends Service {
      */
     private static final int[] QUALITY_LONG   = { 1080, 810, 720, 540, 432 };
     private static final int[] QUALITY_JPEG   = {   70,  60,  55,  45,  35 };
+    /**
+     * 画面在动的时候用的质量下限。
+     * 快速滚动/放动画时人眼顾不上细节，把质量压下来换帧率，观感反而更顺。
+     * 静止画面（看字、看文档）仍然用满质量，所以不会糊。
+     */
+    private static final int MOTION_JPEG_MIN  = 42;
 
     /** 自适应帧率区间：网络好时快，差了自动降。 */
-    private static final long MIN_INTERVAL_MS = 70;     // 最快约 14 帧/秒
+    private static final long MIN_INTERVAL_MS = 60;     // 最快约 16 帧/秒
     private static final long MAX_INTERVAL_MS = 1000;   // 最慢约 1 帧/秒
 
     /** 单帧字节上限，超过就降画质重压。中继对单条 WebSocket 消息有大小限制。 */
-    private static final int MAX_FRAME_BYTES = 400 * 1024;
+    /**
+     * 单帧上限。原来 400KB 太大：手机上行往往只有几百 KB/s，
+     * 一帧 400KB 要发一两秒，画面必然卡。压到 200KB 保证单帧不会长时间占住链路。
+     */
+    private static final int MAX_FRAME_BYTES = 200 * 1024;
 
     /** 带宽上限：起始按 1.2MB/s 放开，扛不住会自动往下降档 */
-    private int bytesPerSecond = 1200 * 1024;
+    /**
+     * 每秒字节配额（真正的「画质/帧率总闸」）。
+     * 原来初始 1200KB/s、上限 2400KB/s，远超手机实际上行，
+     * 超出的部分不会消失，而是堆进发送队列 —— 表现就是延迟越来越大、画面越来越卡。
+     * 现在从保守值起步，靠实测反馈慢慢往上探。
+     */
+    private int bytesPerSecond = 900 * 1024;
+    /**
+     * 码率上限。不是「一定要用这么多」，而是「最多允许涨到这么多」：
+     * 从 900KB/s 起步，链路好就慢慢往上探，一旦发现发不动立刻退回来。
+     */
+    private static final int MAX_BYTES_PER_SECOND = 1600 * 1024;
+    private static final int MIN_BYTES_PER_SECOND = 260 * 1024;
+    /** 连续几帧因为额度不够被丢，就认为链路撑不住，主动降码率 */
+    private int budgetMiss = 0;
 
     /** 声音开关与参数 */
     private static final int AUDIO_RATE = AudioShare.RATE;
@@ -472,6 +496,12 @@ public class ShareService extends Service {
                     Bitmap bmp = captureBitmap();
                     if (bmp != null && shouldSend(bmp)) {
                         int q = qualityJpeg();
+                        // 画面在快速移动时降一点质量：这时人眼来不及看细节，
+                        // 把省下的字节换成帧率，观感明显更顺；静止看字时仍然是满质量。
+                        int d = lastDiffBits;
+                        if (d > 20)      q = Math.max(MOTION_JPEG_MIN, q - 20);
+                        else if (d > 8)  q = Math.max(MOTION_JPEG_MIN + 6, q - 8);
+
                         byte[] jpg = encode(bmp, q);
                         // 太大就降画质重压（最多退两级，避免反复压同一帧）
                         for (int i = 0; i < 2 && jpg != null && jpg.length > MAX_FRAME_BYTES && q > 25; i++) {
@@ -481,9 +511,15 @@ public class ShareService extends Service {
                         if (jpg != null) {
                             byte[] framed = withMeta(jpg);
                             if (framed.length <= MAX_FRAME_BYTES && withinBudget(framed.length)) {
-                                lastSentAt = System.currentTimeMillis();
-                                out.sendBytes(framed);
-                                speedUp();
+                                // send() 返回 false 表示发送队列满了——这是真实的拥塞信号，
+                                // 以前把返回值丢掉，等于对着拥塞装看不见
+                                if (out.sendBytes(framed)) {
+                                    lastSentAt = System.currentTimeMillis();
+                                    budgetMiss = 0;
+                                    speedUp();
+                                } else {
+                                    slowDown();
+                                }
                             } else {
                                 slowDown();
                             }
@@ -531,23 +567,29 @@ public class ShareService extends Service {
         }
         if (qualityLevel < QUALITY_LONG.length - 1) {
             qualityLevel++;
-            bytesPerSecond = Math.max(150 * 1024, bytesPerSecond / 2);
+            bytesPerSecond = Math.max(MIN_BYTES_PER_SECOND, bytesPerSecond / 2);
             needRebuild = true;   // 交给抓帧循环重建，避免和当前抓帧抢 reader
         }
     }
 
-    /** 网络变好：先恢复画质，再恢复帧率。 */
+    /** 网络变好：先恢复画质，再恢复帧率，最后才敢涨码率。 */
     private void upgrade() {
         if (qualityLevel > 0 && currentInterval <= MIN_INTERVAL_MS + 60) {
             qualityLevel--;
-            bytesPerSecond = Math.min(2400 * 1024, bytesPerSecond * 2);
+            bytesPerSecond = Math.min(MAX_BYTES_PER_SECOND, bytesPerSecond * 13 / 10);
             needRebuild = true;
         } else if (currentInterval > MIN_INTERVAL_MS) {
             currentInterval = Math.max(MIN_INTERVAL_MS, currentInterval - 20);
+        } else {
+            // 画质已经最清、帧率也拉满了，还能更快就再多给一点码率。
+            // 少了这一段，码率会永远停在初始值，快网络下白白浪费带宽。
+            bytesPerSecond = Math.min(MAX_BYTES_PER_SECOND, bytesPerSecond * 11 / 10);
         }
     }
 
     private int goodStreak = 0;
+    /** 上一帧的抽样差异位数（0~64），越大说明画面动得越厉害 */
+    private int lastDiffBits = 0;
 
     private void speedUp() {
         currentInterval = Math.max(MIN_INTERVAL_MS, currentInterval - 14);
@@ -570,7 +612,16 @@ public class ShareService extends Service {
             windowStart = now;
             windowBytes = 0;
         }
-        if (windowBytes + bytes > bytesPerSecond) return false;
+        if (windowBytes + bytes > bytesPerSecond) {
+            // 想发的量超过当前设定的码率。偶尔一两次正常（画面在动的时候会短时冲高），
+            // 连续发生就说明链路真的撑不住：主动把码率降下来。
+            // 不降的话帧会堆进发送队列，延迟越积越大，看起来就是「越用越卡」。
+            if (++budgetMiss >= 3) {
+                budgetMiss = 0;
+                bytesPerSecond = Math.max(MIN_BYTES_PER_SECOND, bytesPerSecond * 3 / 4);
+            }
+            return false;
+        }
         windowBytes += bytes;
         return true;
     }
@@ -677,7 +728,11 @@ public class ShareService extends Service {
         long now = System.currentTimeMillis();
 
         // 每隔一段时间强制补一帧，确保对方画面不会永久停在旧帧
-        if (now - lastSentAt > FORCE_FRAME_MS) { lastPrint = print(bmp); return true; }
+        if (now - lastSentAt > FORCE_FRAME_MS) {
+            lastPrint = print(bmp);
+            lastDiffBits = 0;          // 补帧不算「画面在动」
+            return true;
+        }
 
         long p = print(bmp);
         long prev = lastPrint;
@@ -686,6 +741,7 @@ public class ShareService extends Service {
 
         // 指纹差异过小 => 几乎没变，跳过
         int diffBits = Long.bitCount(p ^ prev);
+        lastDiffBits = diffBits;
         return diffBits > 3;
     }
 
