@@ -157,12 +157,15 @@ public class ShareService extends Service {
     public volatile long statRebuild = 0;    // 重建虚拟屏次数
     public volatile long statCostMs = 0;     // 上一帧总耗时
     public volatile long statQueuedKb = 0;   // 待发队列
+    public volatile long statDrop = 0;       // 因超单帧上限被丢弃
+    public volatile long statSkip = 0;       // 画面没变化被跳过
 
     /** 一行可读的运行状态，直接画在界面上 */
     public String statLine() {
         return "抓帧 成功" + statCapOk + " 空" + statCapNull + " 异常" + statCapFail
                 + " · 重建" + statRebuild
                 + " · 发帧" + framesSent
+                + " · 弃" + statDrop + " 跳" + statSkip
                 + " · 间隔" + currentInterval + "ms"
                 + " · 耗时" + statCostMs + "ms"
                 + " · 队列" + statQueuedKb + "KB"
@@ -649,7 +652,9 @@ public class ShareService extends Service {
                     onCongestion(queued);
                 } else {
                     Bitmap bmp = captureBitmap();
-                    if (bmp != null && shouldSend(bmp)) {
+                    boolean sendable = bmp != null && shouldSend(bmp);
+                    if (bmp != null && !sendable) statSkip++;
+                    if (sendable) {
                         int q = qualityJpeg();
                         // 画面在快速移动时降一点质量：这时人眼来不及看细节，
                         // 把省下的字节换成帧率，观感明显更顺；静止看字时仍然是满质量。
@@ -665,7 +670,19 @@ public class ShareService extends Service {
                         }
                         if (jpg != null) {
                             byte[] framed = withMeta(jpg);
-                            if (framed.length <= MAX_FRAME_BYTES && withinBudget(framed.length)) {
+                            // 这里以前还有一道 withinBudget() 闸门，已经删除。
+                            //
+                            // 原因（真机实测数据）：抓帧成功 35 次，却只发出 10 帧，
+                            // 另外 25 帧全被这道闸门丢掉了；同时预算已经跌到最低 400KB/s、
+                            // 画质降到 -24（降档的极限档）。
+                            // 它形成的是死亡螺旋：
+                            //   超预算丢帧 -> 触发降档 -> 预算跌到最低 -> 更不可能通过
+                            //   -> 永远丢帧
+                            // 而恢复需要「连续 25 次成功发送」，在一直丢帧的情况下永远不成立。
+                            //
+                            // 更要命的是：这道闸门用的是「我自己设的预算」，不是真实链路状况。
+                            // 现在已经有 queuedBytes() 这个真实信号了，就该只信它。
+                            if (framed.length <= MAX_FRAME_BYTES) {
                                 // send() 返回 false 表示发送队列满了——这是真实的拥塞信号，
                                 // 以前把返回值丢掉，等于对着拥塞装看不见
                                 if (out.sendBytes(framed)) {
@@ -679,6 +696,7 @@ public class ShareService extends Service {
                                     slowDown();
                                 }
                             } else {
+                                statDrop++;
                                 slowDown();
                             }
                         }
@@ -732,12 +750,12 @@ public class ShareService extends Service {
      * 这就是用户说的「越用越卡」。现在降和升都是 6 / 12 的小步，完全对称。
      */
     private void degrade() {
-        // ① 最便宜的一档：只压 JPEG 质量，不动分辨率、不动帧率
+        // ① 最便宜的一档：只压 JPEG 质量
         if (jpegBias > -20) {
-            jpegBias -= 6;
+            jpegBias = Math.max(-20, jpegBias - 6);
             return;
         }
-        // ② 画质已经很低，才小幅放慢帧率（步长很小，且只到 150ms 为止）
+        // ② 再小幅放慢帧率（步长很小，且只到 150ms 为止）
         if (currentInterval < MAX_INTERVAL_MS) {
             currentInterval = Math.min(MAX_INTERVAL_MS, currentInterval + 12);
             return;
@@ -745,7 +763,7 @@ public class ShareService extends Service {
         // ③ 实在撑不住，才降分辨率 —— 这个动作最重，所以放在最后
         if (qualityLevel < QUALITY_LONG.length - 1) {
             qualityLevel++;
-            needRebuild = true;   // 交给抓帧循环重建，避免和当前抓帧抢 reader
+            needRebuild = true;
         }
     }
 
@@ -754,23 +772,21 @@ public class ShareService extends Service {
      * 再恢复画质。和 degrade 对称，避免只能降不能升。
      */
     private void upgrade() {
-        // ① 先把帧率拉回最快
+        // 和 degrade 严格镜像对称，每一步都能原路退回，
+        // 不会出现「降得下去、升不回来」。
         if (currentInterval > MIN_INTERVAL_MS) {
             currentInterval = Math.max(MIN_INTERVAL_MS, currentInterval - 12);
             return;
         }
-        // ② 再把之前压掉的 JPEG 质量补回来
         if (jpegBias < 0) {
             jpegBias = Math.min(0, jpegBias + 6);
             return;
         }
-        // ③ 画质也满了，如果分辨率被降过，慢慢提回去
         if (qualityLevel > 0) {
             qualityLevel--;
             needRebuild = true;
             return;
         }
-        // ④ 都非常好，再多给一点码率上限
         bytesPerSecond = Math.min(MAX_BYTES_PER_SECOND, bytesPerSecond * 11 / 10);
     }
 
@@ -801,10 +817,9 @@ public class ShareService extends Service {
      * 结果上行跟不上时帧全堆在内存里，画面越来越滞后。
      */
     private void onCongestion(long queued) {
+        // 真实队列堆积 = 真的发不出去，这时候降档才有意义。
         goodStreak = 0;
-        bytesPerSecond = Math.max(MIN_BYTES_PER_SECOND, bytesPerSecond * 7 / 8);
-        // 队列实在太深，顺手把画质也压一点，尽快把积压排掉
-        if (queued > QUEUE_CONGESTED_BYTES * 3 && jpegBias > -20) jpegBias -= 4;
+        jpegBias = Math.max(-20, jpegBias - 6);
     }
 
     /** 每 2 秒往 logcat 打一行真实数据，卡顿时直接看这个 */
@@ -837,24 +852,20 @@ public class ShareService extends Service {
     }
 
     /** 每秒发送字节数配额，超了就等下一轮。 */
-    private boolean withinBudget(int bytes) {
+    /**
+     * 每秒配额只用来观测，**不再用来丢帧**。
+     *
+     * 保留它是为了在诊断行里看到「这一秒发了多少」，方便判断实际吞吐。
+     * 真正决定降不降档的是 queuedBytes()（WebSocket 待发队列），
+     * 那才是链路的真实状况。
+     */
+    private void accountBytes(int bytes) {
         long now = System.currentTimeMillis();
         if (now - windowStart > 1000) {
             windowStart = now;
             windowBytes = 0;
         }
-        if (windowBytes + bytes > bytesPerSecond) {
-            // 想发的量超过当前设定的码率。偶尔一两次正常（画面在动的时候会短时冲高），
-            // 连续发生就说明链路真的撑不住：主动把码率降下来。
-            // 不降的话帧会堆进发送队列，延迟越积越大，看起来就是「越用越卡」。
-            if (++budgetMiss >= 3) {
-                budgetMiss = 0;
-                bytesPerSecond = Math.max(MIN_BYTES_PER_SECOND, bytesPerSecond * 7 / 8);
-            }
-            return false;
-        }
         windowBytes += bytes;
-        return true;
     }
 
 
