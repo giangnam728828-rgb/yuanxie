@@ -120,6 +120,11 @@ public class ShareService extends Service {
     /** 播对方说话的声音（协助方的麦克风） */
     private AudioPlay voiceIn;
 
+    /** 前台服务这次没起来时的原因，用来给用户一个明确提示而不是闪退 */
+    private String foregroundError = null;
+
+    /** 累计发出去的画面帧数，用来判断画面到底有没有在传 */
+    private volatile long framesSent = 0;
     /** 当前画质档位，0 最清楚 */
     private volatile int qualityLevel = 0;
     /** 需要按新画质重建虚拟屏幕（由抓帧循环执行，避免并发抢资源） */
@@ -154,9 +159,19 @@ public class ShareService extends Service {
             return START_STICKY;
         }
 
-        startForegroundSelf();
+        boolean fgOk = startForegroundSelf();
 
         if (alive.get()) return START_STICKY;
+
+        // 前台服务没起来就必须停在这里。再往下走 getMediaProjection() 一定会抛
+        // SecurityException 把应用直接搞崩（就是那个「一授权就闪退」）。
+        // 主动停下并说清原因，比闪退强得多。
+        if (!fgOk) {
+            reportProblem("系统不允许启动屏幕分享服务，分享没有开始，请重试"
+                    + (foregroundError == null ? "" : "（" + foregroundError + "）"));
+            stopSelf();
+            return START_NOT_STICKY;
+        }
 
         // 让界面能直接拿到这个服务实例，用来开/关麦克风
         MainActivity.liveService = this;
@@ -167,8 +182,19 @@ public class ShareService extends Service {
         if (rd == null || room == null) { stopSelf(); return START_NOT_STICKY; }
 
         MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
-        projection = mpm.getMediaProjection(rc, rd);
-        if (projection == null) { stopSelf(); return START_NOT_STICKY; }
+        try {
+            projection = mpm.getMediaProjection(rc, rd);
+        } catch (Throwable t) {
+            reportProblem("系统拒绝了屏幕分享授权，请重新点一次「分享屏幕」"
+                    + (t.getMessage() == null ? "" : "（" + t.getMessage() + "）"));
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (projection == null) {
+            reportProblem("屏幕分享授权已失效，请重新点一次「分享屏幕」");
+            stopSelf();
+            return START_NOT_STICKY;
+        }
 
         WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         DisplayMetrics dm = new DisplayMetrics();
@@ -189,7 +215,11 @@ public class ShareService extends Service {
                 onProjectionStopped();
             }
         };
-        projection.registerCallback(projectionCallback, null);
+        try {
+            projection.registerCallback(projectionCallback, null);
+        } catch (Throwable ignored) {
+            // 注册失败只是收不到系统收回授权的回调，画面本身还能用
+        }
 
         createDisplay();
 
@@ -297,6 +327,9 @@ public class ShareService extends Service {
     public void startMic() {
         try {
             if (mic != null) mic.stop();
+            // 录音权限这会儿应该已经到手了，把前台服务的麦克风类型补上，
+            // 否则系统会在后台把麦克风静默掐断（听起来就是「对方听不到」）。
+            if (hasMic()) startForegroundSelf();
             // 先置真再启动：采集线程一开跑就回调，顺序反了头几包会被丢掉
             micOn = true;
             mic = new MicCapture(this, pcm -> {
@@ -418,8 +451,40 @@ public class ShareService extends Service {
         } catch (Throwable ignored) {}
     }
 
-    private void startForegroundSelf() {
-        try { startForegroundSelfInner(); } catch (Throwable ignored) {}
+    /**
+     * 起前台服务。返回是否成功 —— 这个返回值很关键：
+     * 前台服务没起来时如果还往下走，getMediaProjection() 会抛 SecurityException，
+     * 用户看到的就是「一授权就闪退」。
+     */
+    private boolean startForegroundSelf() {
+        try {
+            startForegroundSelfInner();
+            foregroundError = null;
+            return true;
+        } catch (Throwable t) {
+            foregroundError = t.getClass().getSimpleName()
+                    + (t.getMessage() == null ? "" : "：" + t.getMessage());
+            return false;
+        }
+    }
+
+    /** 录音权限是否已经授予 */
+    private boolean hasMic() {
+        try {
+            return checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 分享出问题时同时通知界面和广播，两种路都试一遍 */
+    private void reportProblem(String why) {
+        MainActivity ui = MainActivity.current;
+        if (ui != null) ui.onRelayProblem(why);
+        try {
+            sendBroadcast(new Intent(ACTION_PEER).putExtra("relayProblem", why));
+        } catch (Throwable ignored) {}
     }
 
     private void startForegroundSelfInner() {
@@ -435,18 +500,33 @@ public class ShareService extends Service {
                         : "对方可以看见并操作你的屏幕")
                 .setSmallIcon(R.drawable.ic_notify)
                 .build();
-        // 带上类型再 startForeground：安卓 14+ 必须显式声明这次用到哪些前台类型，
-        // 只声明 mediaProjection 的话，麦克风会在后台被静默掐断（听起来就是没声音）。
+        // 带上类型再 startForeground：安卓 14+ 必须显式声明这次用到哪些前台类型。
+        //
+        // 这里的坑（就是「一授权就闪退」的原因）：
+        // 麦克风这个前台类型要求「录音权限已经授予」，而录音权限是运行时权限，
+        // 用户没给过。没给还带上麦克风类型，startForeground 必定抛 SecurityException；
+        // 兜底那次如果仍然按清单声明（清单里同时写了 mediaProjection|microphone）
+        // 也一样会失败，于是前台服务根本没起来，紧接着的 getMediaProjection()
+        // 又抛 SecurityException —— 表现就是一点分享屏幕就闪退。
+        // 所以：类型要按「实际拿到的权限」来给，缺哪个就不带哪个。
+        int types = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
+        if (hasMic()) {
+            types |= android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+        }
         try {
             if (Build.VERSION.SDK_INT >= 29) {
-                startForeground(9, n, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                        | android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+                startForeground(9, n, types);
             } else {
                 startForeground(9, n);
             }
         } catch (Throwable t) {
-            // 有的系统不认组合类型，退回只声明录屏，保证分享本身能跑
-            startForeground(9, n);
+            // 组合类型不被系统接受就退回「只声明录屏」：能分享画面是第一位的
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(9, n,
+                        android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+            } else {
+                throw t;
+            }
         }
     }
 
@@ -464,7 +544,9 @@ public class ShareService extends Service {
                     .setContentTitle(micOn ? "远协正在分享屏幕（麦克风开）" : "远协正在分享屏幕")
                     .setContentText(micOn
                             ? "对方能看见屏幕，并且能听见你说话"
-                            : "对方可以看见并操作你的屏幕")
+                            : (framesSent > 0
+                                    ? "对方可以看见并操作你的屏幕 · 已发送 " + framesSent + " 帧"
+                                    : "正在准备画面…（还没发出任何画面）"))
                     .setSmallIcon(R.drawable.ic_notify)
                     .build();
             nm.notify(9, n);
@@ -514,6 +596,8 @@ public class ShareService extends Service {
                                 // send() 返回 false 表示发送队列满了——这是真实的拥塞信号，
                                 // 以前把返回值丢掉，等于对着拥塞装看不见
                                 if (out.sendBytes(framed)) {
+                                    framesSent++;
+                                    if (framesSent % 30 == 0) updateNotification();
                                     lastSentAt = System.currentTimeMillis();
                                     budgetMiss = 0;
                                     speedUp();
@@ -790,6 +874,9 @@ public class ShareService extends Service {
         if (out != null) out.stop();
         super.onDestroy();
     }
+
+    /** 供界面查询：一共发出去了多少帧画面 */
+    public long framesSent() { return framesSent; }
 
     /** 供界面查询：中继是否真的连上了 */
     public boolean relayConnected() { return out != null && out.connected(); }

@@ -211,10 +211,34 @@ public class Signal {
                 }
             }
 
+            /**
+             * 对方主动关闭时要在这里把关闭握手走完。
+             *
+             * okhttp 收到对方的关闭帧只会回调 onClosing，不会自己完成握手：
+             * 不在 onClosing 里调 close()，连接就永远卡在半死状态 ——
+             * onClosed 不来、ws 也不清空，界面一直显示旧的「已连接」；
+             * 等 15 秒心跳超时被动重连时，新连接又反过来把正在传画面的那条顶掉，
+             * 如此反复，画面就是被这么打断的。
+             */
+            @Override public void onClosing(okhttp3.WebSocket w, int code, String reason) {
+                if (running && ws == w) {
+                    closingCode = code;
+                    closingReason = reason == null ? "" : reason;
+                }
+                try { w.close(1000, null); } catch (Throwable ignored) {}
+            }
+
             @Override public void onClosed(okhttp3.WebSocket w, int code, String reason) {
                 if (!running || ws != w) return;
                 ws = null;
-                if (listener != null) listener.onClosed("中继关闭了连接（" + code + "），正在重连…");
+                // 优先用 onClosing 记下的真实原因（例如 4001 replaced），
+                // 因为完成握手后 okhttp 回调过来的是 1000
+                int c = closingCode >= 0 ? closingCode : code;
+                String rs = closingCode >= 0 ? closingReason : reason;
+                closingCode = -1;
+                closingReason = "";
+                reportFailure("中继关闭了连接（" + c + (rs == null || rs.isEmpty() ? "" : " " + rs)
+                        + "），正在重连…");
                 reconnectLater();
             }
         });
@@ -409,6 +433,9 @@ public class Signal {
     private volatile long attemptAt = 0;
     /** 上一次失败的原始原因，重试提示里带上，免得只剩一句笼统的话 */
     private volatile String lastWhy = "";
+    /** 对方主动关闭时收到的码；-1 表示这次是被动断开 */
+    private volatile int closingCode = -1;
+    private volatile String closingReason = "";
     /** 上次补网络细节的时间，避免每次重连都做一遍 DNS */
     private volatile long lastHintAt = 0;
     private final java.util.concurrent.atomic.AtomicBoolean reconnecting =

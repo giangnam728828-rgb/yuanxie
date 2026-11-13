@@ -30,6 +30,10 @@ public class MainActivity extends android.app.Activity {
     private static final int REQ_PROJECTION = 1001;
     /** 申请录音权限（开麦克风让对方听见说话） */
     private static final int REQ_MIC = 1002;
+    /** 申请通知权限：分享中那条「正在分享屏幕」必须看得见 */
+    private static final int REQ_NOTIFY = 1003;
+    /** 崩溃日志只装一次 */
+    private static boolean crashLoggerInstalled = false;
     public static final String EXTRA_RESUME_SHARE = "resume_share";
     public static final String EXTRA_ROOM = "resume_room";
     private boolean soundOn = true;
@@ -63,6 +67,25 @@ public class MainActivity extends android.app.Activity {
         runOnUiThread(() -> setStatus("⚠ " + why));
     }
 
+    /**
+     * 装上崩溃日志。
+     *
+     * 为什么需要：品牌机上闪退经常在崩溃缓冲区里找不到记录，
+     * 排查时只能靠猜。有了这一行，崩溃堆栈会稳定地写进 logcat，
+     * 一看就知道是谁抛的什么异常。
+     */
+    private static void installCrashLogger() {
+        if (crashLoggerInstalled) return;
+        crashLoggerInstalled = true;
+        final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+            try {
+                android.util.Log.e("yuanxie", "崩溃线程 " + t.getName(), e);
+            } catch (Throwable ignored) {}
+            if (prev != null) prev.uncaughtException(t, e);
+        });
+    }
+
     /** 麦克风开/关状态变化（服务那边通知过来） */
     public void onMicChanged(boolean on) {
         runOnUiThread(() -> {
@@ -73,6 +96,7 @@ public class MainActivity extends android.app.Activity {
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
+        installCrashLogger();
         buildHome();
         handleResumeShare(getIntent());
 
@@ -332,6 +356,15 @@ public class MainActivity extends android.app.Activity {
         room = Signal.randomRoom();
         renderRoom(true);
         connectSignal();
+        // 通知权限：分享中那条「正在分享屏幕」的提示必须看得见，
+        // 不然用户不知道自己的屏幕正在被共享 —— 这是隐私底线。
+        if (android.os.Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            try {
+                requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, REQ_NOTIFY);
+            } catch (Throwable ignored) {}
+        }
     }
 
     private void renderRoom(boolean host) {
@@ -682,6 +715,10 @@ public class MainActivity extends android.app.Activity {
 
     @Override public void onRequestPermissionsResult(int req, String[] perms, int[] res) {
         super.onRequestPermissionsResult(req, perms, res);
+        if (req == REQ_NOTIFY) {
+            // 给不给都能用，只是通知栏看不看得见的区别，不用打扰用户
+            return;
+        }
         if (req == REQ_MIC) {
             boolean ok = res != null && res.length > 0
                     && res[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
@@ -735,9 +772,13 @@ public class MainActivity extends android.app.Activity {
             // 麦克风默认不传 true：只有用户亲手点开过麦克风，这次分享才带麦
             i.putExtra(ShareService.EXTRA_MIC, micWant);
             boolean started = false;
-            if (sharing) {
+            // 旧服务可能因为各种原因还在跑（换了房间、上次没停干净）。
+            // 它不解掉，新的录制授权会被它的 onStartCommand 直接忽略掉。
+            if (sharing || ShareService.isRunning()) {
                 try { stopService(new Intent(this, ShareService.class)); } catch (Throwable ignored) {}
             }
+            // 交棒：接下来由 ShareService 独占 host 这条连接
+            releaseSignal();
             // 品牌机（小米/华为/OPPO/vivo 等）在 Android 12+ 会限制后台启动前台服务。
             // 先按标准方式启动，被拒就退一步用普通 startService，再不行才提示用户。
             try {
@@ -756,14 +797,20 @@ public class MainActivity extends android.app.Activity {
                 }
             }
             sharing = started;
+            // 重画一次，让「分享屏幕」开关如实反映 sharing 的状态。
+            // 之前授权成功后开关停在用户手点的那一下，取消授权也照样显示成开，
+            // 看起来就像「明明开了却说没开」。
+            renderRoom(true);
             if (started) {
                 setStatus("已开始分享，等待对方连接…"
                         + (ControlService.isReady() ? "" : "（未开无障碍，只能看不能点）"));
             } else {
+                connectSignal();   // 没起来就把连接收回来，别让房间变成没人在线
                 setStatus("系统不允许启动屏幕分享。请把「远协」加入后台运行白名单后重试：\n"
                         + "设置 → 应用管理 → 远协 → 省电策略 → 无限制");
             }
         } else if (req == REQ_PROJECTION) {
+            renderRoom(true);      // 取消授权，开关要跟着弹回去
             setStatus("你取消了屏幕分享");
         }
     }
@@ -940,15 +987,31 @@ public class MainActivity extends android.app.Activity {
     }
 
     private void disconnect() {
+        // 注意顺序：以前先把 sharing 置成 false 再判断 if (sharing)，
+        // 条件永远不成立，结果点了「断开并返回」分享服务还在后台跑、还连着中继：
+        // 对面会一直显示「已在线」，而且这条残留连接还会和之后的连接互相顶掉，
+        // 画面就再也传不过去了。
+        boolean wasSharing = sharing;
         sharing = false;
+        releaseSignal();
+        if (wasSharing || ShareService.isRunning()) {
+            try { stopService(new Intent(this, ShareService.class)); } catch (Throwable ignored) {}
+        }
+    }
+
+    /**
+     * 主动让出中继连接。
+     *
+     * 中继规定同角色只能有一条连接：新连接会把同角色的旧连接顶掉。
+     * 界面和分享服务都是以 host 身份连的，所以必须保证同一时刻只有一条活着 ——
+     * 交给分享服务之前，界面这边要先让出去，否则两条 host 连接会互相顶来顶去，
+     * 对面能看到「已在线」，但画面永远传不过去。
+     */
+    private void releaseSignal() {
         if (signal != null) {
             try { signal.sendTag("bye", new JSONObject()); } catch (Throwable ignored) {}
-            signal.stop();
-        }
-        signal = null;
-        if (sharing) {
-            stopService(new Intent(this, ShareService.class));
-            sharing = false;
+            try { signal.stop(); } catch (Throwable ignored) {}
+            signal = null;
         }
     }
 
@@ -964,6 +1027,12 @@ public class MainActivity extends android.app.Activity {
             setStatus(ControlService.isReady()
                     ? "无障碍已开启，对方现在可以操作你的屏幕"
                     : "无障碍没开，对方只能看不能点");
+            return;
+        }
+        // 分享没在跑而界面还留在房间里，就把连接收回来。
+        // 少了这一步，界面会一直显示「已连上服务器」但其实一条连接都没有。
+        if (inRoom && inRoomHost && !sharing && signal == null && statusView != null) {
+            connectSignal();
         }
     }
 
