@@ -80,7 +80,7 @@ public class ShareService extends Service {
     private static final int MOTION_JPEG_MIN  = 42;
 
     /** 自适应帧率区间：网络好时快，差了自动降。 */
-    private static final long MIN_INTERVAL_MS = 60;     // 最快约 16 帧/秒
+    private static final long MIN_INTERVAL_MS = 50;     // 最快约 20 帧/秒
     /**
      * 最慢帧间隔。
      *
@@ -145,6 +145,8 @@ public class ShareService extends Service {
     private long diagAt = 0;
     private long diagFrames = 0;
     private long diagBytes = 0;
+    private long diagCostSum = 0;
+    private long diagCostMax = 0;
 
     /** 前台服务这次没起来时的原因，用来给用户一个明确提示而不是闪退 */
     private String foregroundError = null;
@@ -457,7 +459,17 @@ public class ShareService extends Service {
             wm.getDefaultDisplay().getRealMetrics(dm);
             int longSide = Math.max(dm.widthPixels, dm.heightPixels);
             if (longSide <= 0) return;
-            int nw = Math.max(2, (int) (dm.widthPixels * (double) qualityLong() / longSide) & ~1);
+            // 采集宽度对齐到 16 的倍数。
+            //
+            // 为什么：ImageReader 给的 RGBA 行跨度（rowStride）通常是 64 字节对齐的，
+            // 所以宽度不是 16 的倍数时就有行填充（rowPadding != 0）。
+            // 一旦有填充，每帧都要 Bitmap.createBitmap(原图, 0, 0, w, h) 裁一次 ——
+            // 那是**每帧一次全图分配 + 全图拷贝**（约 2MB），十几帧/秒就是几十 MB 的内存抖动，
+            // GC 一跑画面就顿。
+            // 宽度对齐后 w*4 正好是 64 的倍数，rowPadding 变成 0，这条拷贝路径就消失了。
+            // 代价只是画面边缘最多多/少几个像素，肉眼看不出来。
+            int nw = Math.max(2, (int) (dm.widthPixels * (double) qualityLong() / longSide)) & ~15;
+            if (nw < 16) nw = 16;
             int nh = Math.max(2, (int) (dm.heightPixels * (double) qualityLong() / longSide) & ~1);
 
             // 注意：不能因为「算出来的尺寸一样」就跳过。
@@ -626,7 +638,7 @@ public class ShareService extends Service {
                                 // send() 返回 false 表示发送队列满了——这是真实的拥塞信号，
                                 // 以前把返回值丢掉，等于对着拥塞装看不见
                                 if (out.sendBytes(framed)) {
-                                    diag(framed.length);
+                                    diag(framed.length, System.currentTimeMillis() - t0);
                                     framesSent++;
                                     if (framesSent % 30 == 0) updateNotification();
                                     lastSentAt = System.currentTimeMillis();
@@ -764,9 +776,11 @@ public class ShareService extends Service {
     }
 
     /** 每 2 秒往 logcat 打一行真实数据，卡顿时直接看这个 */
-    private void diag(long sentBytes) {
+    private void diag(long sentBytes, long costMs) {
         diagFrames++;
         diagBytes += sentBytes;
+        diagCostSum += costMs;
+        if (costMs > diagCostMax) diagCostMax = costMs;
         long now = System.currentTimeMillis();
         if (diagAt == 0) { diagAt = now; diagFrames = 0; diagBytes = 0; return; }
         if (now - diagAt < 2000) return;
@@ -774,8 +788,9 @@ public class ShareService extends Service {
         if (diagFrames > 0) {
             android.util.Log.i("yuanxie", String.format(
                     java.util.Locale.US,
-                    "画面 帧率=%.1f/s 间隔=%dms 画质偏置=%d 预算=%dKB/s 队列=%dKB 平均帧=%dKB",
-                    diagFrames * 1000.0 / dt, currentInterval, jpegBias,
+                    "画面 帧率=%.1f/s 间隔=%dms 耗时=均%d最大%dms 画质偏置=%d 预算=%dKB/s 队列=%dKB 帧均=%dKB",
+                    diagFrames * 1000.0 / dt, currentInterval,
+                    diagCostSum / diagFrames, diagCostMax, jpegBias,
                     bytesPerSecond / 1024,
                     out == null ? -1 : out.queuedBytes() / 1024,
                     diagBytes / diagFrames / 1024));
@@ -785,6 +800,8 @@ public class ShareService extends Service {
         diagAt = now;
         diagFrames = 0;
         diagBytes = 0;
+        diagCostSum = 0;
+        diagCostMax = 0;
     }
 
     /** 每秒发送字节数配额，超了就等下一轮。 */
