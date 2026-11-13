@@ -307,18 +307,23 @@ public class RemoteSession extends android.app.Activity {
     private void connect() {
         signal = new Signal(this, room, "guest", RelayConfig.base(this), new Signal.Listener() {            @Override public void onOpen() {
                 signal.sendTag("hello", new JSONObject());
-                runOnUiThread(() -> { if (tip != null) tip.setText("已连上房间，等待对方开始分享…"); });
+                runOnUiThread(() -> { if (tip != null)
+                        tip.setText("已连上房间「" + room + "」，等待对方开始分享…"); });
             }
             @Override public void onMessage(JSONObject obj) {
                 String t = obj.optString("tag", obj.optString("t"));
                 if ("ready".equals(t)) {
-                    int peers = obj.optInt("peers", 1);
+                    // 中继的 ready 里 peers 是写死的 1，指望不上。
+                    // 真正判断「对方在不在」靠后面那条 peer 消息。
+                    // 所以这里把房间号明明白白显示出来 —— 两边房间号对不上时，
+                    // 用户一眼就能发现，不用猜为什么一直等不到画面。
                     runOnUiThread(() -> {
-                        if (tip != null) tip.setText(peers > 1 ? "已连上，对方也在房间里…" : "已连上房间，等待对方开始分享…");
+                        if (tip != null) tip.setText("已连上房间「" + room + "」\n房间里还没有对方，确认两台手机的房间号是否一致");
                     });
                 } else if ("hello".equals(t)) {
                     runOnUiThread(() -> {
-                        if (tip != null && tip.getText().length() > 0) tip.setText("对方已在线，等待画面…");
+                        if (tip != null && tip.getText().length() > 0)
+                            tip.setText("对方已在线，等待画面…\n房间「" + room + "」");
                     });
                 } else if ("shareStop".equals(t)) {
                     runOnUiThread(() -> {
@@ -331,7 +336,7 @@ public class RemoteSession extends android.app.Activity {
                         if (tip == null) return;
                         if (online) tip.setText("对方已在线，等待画面…");
                         else if ("replaced".equals(why)) tip.setText("这个房间被另一台设备占用了");
-                        else tip.setText("对方已离线");
+                        else tip.setText("对方已离线（房间「" + room + "」还连着）");
                     });
                 }
             }
