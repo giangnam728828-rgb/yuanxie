@@ -51,6 +51,8 @@ public class MainActivity extends android.app.Activity {
     private String role;
     private String room;
     private boolean sharing;
+    /** 开始分享的时刻。startForegroundService 是异步的，判定服务在不在要给一点宽限 */
+    private long sharingSince = 0;
 
     private LinearLayout root;
     private TextView statusView;
@@ -335,7 +337,10 @@ public class MainActivity extends android.app.Activity {
             String t = s;
             boolean bad = t.startsWith("⚠") || t.contains("失败") || t.contains("不允许")
                     || t.contains("断开") || t.contains("连不上");
+            // 「已连上服务器…」这种最常见的正常状态以前匹配不上，
+            // 于是明明一切正常，胶囊却一直显示「连接中…」
             boolean good = t.contains("已开") || t.contains("已进入") || t.contains("已开始")
+                    || t.contains("已连上") || t.contains("在线") || t.contains("已就绪")
                     || t.contains("正常");
             runOnUiThread(() -> {
                 if (statusPill == null) return;
@@ -467,11 +472,19 @@ public class MainActivity extends android.app.Activity {
             cfg.addView(divider());
 
             // ② 分享屏幕
+            // 这个开关就是「正在分享 / 没在分享」的意思，所以必须分方向处理：
+            // 打开时才去申请录屏授权；关掉时直接停止分享。
+            // 以前两个方向都调 requestProjection()，用户想关掉时反而弹出授权界面，
+            // 而且关掉其实并没有真的停 —— 体验很怪。
             LinearLayout shareRow = Ui.switchRow(this, R.drawable.ic_share_screen,
-                    "分享屏幕", sharing ? "正在分享中，点一下可重新开启" : "点了才会开始，随时可停",
+                    "分享屏幕", sharing ? "正在分享中，关掉就会立刻停止" : "点一下开始分享，随时可停",
                     sharing, (btn, checked) -> {
-                        if (!checked) btn.setChecked(sharing);
-                        requestProjection();
+                        if (checked) {
+                            requestProjection();
+                        } else {
+                            // 在开关回调里直接重画界面有风险，交给消息队列稍后执行
+                            btn.post(MainActivity.this::stopSharing);
+                        }
                     });
             cfg.addView(shareRow);
 
@@ -797,6 +810,7 @@ public class MainActivity extends android.app.Activity {
                 }
             }
             sharing = started;
+            sharingSince = started ? System.currentTimeMillis() : 0;
             // 重画一次，让「分享屏幕」开关如实反映 sharing 的状态。
             // 之前授权成功后开关停在用户手点的那一下，取消授权也照样显示成开，
             // 看起来就像「明明开了却说没开」。
@@ -986,6 +1000,20 @@ public class MainActivity extends android.app.Activity {
         signal.start();
     }
 
+    /** 停止分享屏幕。开关关掉时走这里，和「断开」是两回事。 */
+    private void stopSharing() {
+        if (!sharing && !ShareService.isRunning()) {
+            renderRoom(true);   // 状态本来就是停的，只要把界面刷对
+            setStatus("已停止分享屏幕");
+            return;
+        }
+        sharing = false;
+        sharingSince = 0;
+        try { stopService(new Intent(this, ShareService.class)); } catch (Throwable ignored) {}
+        renderRoom(true);
+        setStatus("已停止分享屏幕");
+    }
+
     private void disconnect() {
         // 注意顺序：以前先把 sharing 置成 false 再判断 if (sharing)，
         // 条件永远不成立，结果点了「断开并返回」分享服务还在后台跑、还连着中继：
@@ -1017,10 +1045,16 @@ public class MainActivity extends android.app.Activity {
 
     @Override protected void onResume() {
         super.onResume();
-        // 从设置页开完无障碍回来，刷新提示
-        if (statusView != null && sharing && !ShareService.isRunning()) {
+        // 从设置页开完无障碍回来，刷新提示。
+        // 给 3 秒宽限：startForegroundService 是异步的，从录屏授权界面回来时
+        // 服务可能还没跑到 onStartCommand，此刻判定「已停止」会误报，
+        // 还会把 sharing 置成 false，导致开关显示开着、文字却说已经停了。
+        if (statusView != null && sharing && !ShareService.isRunning()
+                && System.currentTimeMillis() - sharingSince > 3000) {
             sharing = false;
-            setStatus("屏幕分享已经停了，请重新点「开始分享屏幕」");
+            sharingSince = 0;
+            renderRoom(true);   // 让开关跟着回到「关」
+            setStatus("屏幕分享已经停了，请重新点「分享屏幕」");
             return;
         }
         if (statusView != null && sharing) {
