@@ -150,6 +150,26 @@ public class ShareService extends Service {
     /** 播对方说话的声音（协助方的麦克风） */
     private AudioPlay voiceIn;
 
+    // ---- 运行时统计：直接显示在界面上，方便定位卡在哪一环 ----
+    public volatile long statCapOk = 0;      // 成功抓到图
+    public volatile long statCapNull = 0;    // 队列里没有新图
+    public volatile long statCapFail = 0;    // 抓图抛异常
+    public volatile long statRebuild = 0;    // 重建虚拟屏次数
+    public volatile long statCostMs = 0;     // 上一帧总耗时
+    public volatile long statQueuedKb = 0;   // 待发队列
+
+    /** 一行可读的运行状态，直接画在界面上 */
+    public String statLine() {
+        return "抓帧 成功" + statCapOk + " 空" + statCapNull + " 异常" + statCapFail
+                + " · 重建" + statRebuild
+                + " · 发帧" + framesSent
+                + " · 间隔" + currentInterval + "ms"
+                + " · 耗时" + statCostMs + "ms"
+                + " · 队列" + statQueuedKb + "KB"
+                + " · 预算" + (bytesPerSecond / 1024) + "KB/s"
+                + " · 画质" + jpegBias;
+    }
+
     /** 诊断：每 2 秒往 logcat 打一行真实运行数据，卡顿时凭这个定位 */
     private long diagAt = 0;
     private long diagFrames = 0;
@@ -487,6 +507,7 @@ public class ShareService extends Service {
             long now = System.currentTimeMillis();
             if (now - lastRebuildAt < 400) return;
             lastRebuildAt = now;
+            statRebuild++;
 
             if (vd != null) { try { vd.release(); } catch (Throwable ignored) {} vd = null; }
             if (reader != null) { try { reader.close(); } catch (Throwable ignored) {} reader = null; }
@@ -622,6 +643,7 @@ public class ShareService extends Service {
                 // 这是唯一真实的拥塞信号 —— 队列堆着就说明发得比网快，
                 // 此时必须停下来等它排空，否则延迟只会越积越大。
                 long queued = out == null ? 0 : out.queuedBytes();
+                statQueuedKb = queued / 1024;
                 if (queued > QUEUE_CONGESTED_BYTES) {
                     // 不抓帧、不编码，直接等队列排空：宁可少几帧，也不要画面慢半拍
                     onCongestion(queued);
@@ -664,6 +686,7 @@ public class ShareService extends Service {
                 }
             } catch (Throwable ignored) {}
             long cost = System.currentTimeMillis() - t0;
+            statCostMs = cost;
             long sleep = Math.max(0, currentInterval - cost);
             if (sleep > 0) {
                 try { Thread.sleep(sleep); } catch (InterruptedException e) { return; }
@@ -868,7 +891,7 @@ public class ShareService extends Service {
             // acquireLatestImage 本身就会丢弃队列里的旧帧、直接给最新的一帧。
             // 这里只是确保拿到的一定是最新的，拿不到就等下一轮。
             img = r.acquireLatestImage();
-            if (img == null) return null;
+            if (img == null) { statCapNull++; return null; }
 
             Image.Plane plane = img.getPlanes()[0];
             java.nio.ByteBuffer buf = plane.getBuffer();
@@ -900,6 +923,7 @@ public class ShareService extends Service {
             buf.rewind();
             raw.copyPixelsFromBuffer(buf);
             failCount = 0;
+            statCapOk++;
 
             // 有行填充时需要裁掉多余像素
             if (rowPadding != 0) {
@@ -911,6 +935,7 @@ public class ShareService extends Service {
             return raw;
         } catch (Throwable t) {
             failCount++;
+            statCapFail++;
             // 连续抓不到图（典型就是旋转后尺寸失配），强制重建一次
             if (failCount >= 5) {
                 failCount = 0;

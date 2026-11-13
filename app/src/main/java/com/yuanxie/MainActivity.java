@@ -29,6 +29,28 @@ public class MainActivity extends android.app.Activity {
 
     private static final int REQ_PROJECTION = 1001;
     /** 申请录音权限（开麦克风让对方听见说话） */
+    private TextView diagView;
+    private final android.os.Handler diagHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable diagTick = new Runnable() {
+        @Override public void run() {
+            try {
+                if (diagView != null) {
+                    ShareService svc = liveService;
+                    diagView.setText(svc == null
+                            ? "运行状态：分享服务未运行"
+                            : svc.statLine());
+                }
+            } catch (Throwable ignored) {}
+            diagHandler.postDelayed(this, 1000);
+        }
+    };
+
+    private void startDiagTick() {
+        diagHandler.removeCallbacks(diagTick);
+        diagHandler.postDelayed(diagTick, 1000);
+    }
+
     private static final int REQ_MIC = 1002;
     /** 申请通知权限：分享中那条「正在分享屏幕」必须看得见 */
     private static final int REQ_NOTIFY = 1003;
@@ -531,6 +553,15 @@ public class MainActivity extends android.app.Activity {
                     11.5f, Ui.TEXT_3);
             note.setLineSpacing(dp(4), 1f);
             root.addView(note);
+
+            // 运行状态：把抓帧/发送的真实计数直接显示出来。
+            // 这台机的系统日志读不到，只能靠界面把数字摊开，
+            // 否则判断卡在哪一环就全靠猜。
+            diagView = Ui.label(this, "运行状态读取中…", 10.5f, Ui.TEXT_3);
+            diagView.setLineSpacing(dp(3), 1f);
+            diagView.setTypeface(android.graphics.Typeface.MONOSPACE);
+            root.addView(diagView);
+            startDiagTick();
         }
 
         root.addView(Ui.gap(this, 18));
@@ -1071,6 +1102,7 @@ public class MainActivity extends android.app.Activity {
     }
 
     @Override protected void onDestroy() {
+        try { diagHandler.removeCallbacks(diagTick); } catch (Throwable ignored) {}
         if (current == this) current = null;
         try { if (peerReceiver != null) unregisterReceiver(peerReceiver); } catch (Throwable ignored) {}
         super.onDestroy();
