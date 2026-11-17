@@ -12,7 +12,10 @@ import android.content.Context;
 public class RelayConfig {
 
     /** 备用地址，资源里读不到时用这个 */
-    private static final String FALLBACK = "wss://yuanxie-relay.2127795416.workers.dev";
+    private static final String FALLBACK = "wss://relay.yxrelay.dpdns.org";
+
+    /** 最后的兜底：优选域名异常时回退到 Cloudflare 原生域名，保证永远连得上 */
+    public static final String ORIGIN_FALLBACK = "wss://yuanxie-relay.2127795416.workers.dev";
 
     public static String base(Context c) {
         String v = null;
