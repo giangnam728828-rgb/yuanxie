@@ -103,9 +103,11 @@ public class ShareService extends Service {
     /** 单帧字节上限，超过就降画质重压。中继对单条 WebSocket 消息有大小限制。 */
     /**
      * 单帧上限。原来 400KB 太大：手机上行往往只有几百 KB/s，
-     * 一帧 400KB 要发一两秒，画面必然卡。压到 200KB 保证单帧不会长时间占住链路。
+     * 一帧 400KB 要发一两秒，画面必然卡。再压到 128KB ——
+     * 大陆上行走跨境链路时单帧越小，传完越快，画面越跟手；
+     * 配合「默认从 720p 起步」，首帧不会一上来就把发送队列堵死。
      */
-    private static final int MAX_FRAME_BYTES = 200 * 1024;
+    private static final int MAX_FRAME_BYTES = 128 * 1024;
 
     /** 带宽上限：起始按 1.2MB/s 放开，扛不住会自动往下降档 */
     /**
@@ -185,8 +187,16 @@ public class ShareService extends Service {
 
     /** 累计发出去的画面帧数，用来判断画面到底有没有在传 */
     private volatile long framesSent = 0;
-    /** 当前画质档位，0 最清楚 */
-    private volatile int qualityLevel = 0;
+    /**
+     * 起步画质档位。0 最清楚（1080p）。
+     *
+     * 为什么默认从 2（720p）起步：大陆手机上行 + 跨境中继链路带宽有限，
+     * 一上来就 1080p/质量70，单帧动辄 150~200KB，头几帧就把发送队列堵死，
+     * 用户看到的就是「刚连上时狂卡、要等好一会才顺」。从 720p 起步，
+     * 单帧小得多、传得快，观感立刻跟手；链路好时 upgrade() 会再慢慢升回 1080p。
+     */
+    private static final int START_QUALITY_LEVEL = 2;
+    private volatile int qualityLevel = START_QUALITY_LEVEL;
     /** 需要按新画质重建虚拟屏幕（由抓帧循环执行，避免并发抢资源） */
     private volatile boolean needRebuild = false;
 
