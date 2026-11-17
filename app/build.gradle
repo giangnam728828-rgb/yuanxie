@@ -19,6 +19,14 @@ if (envStore != null && !envStore.isEmpty() && file(envStore).exists()) {
     if (local.exists()) fixedStore = local
 }
 
+// 版本号：优先取环境变量 YUANXIE_VERSION_CODE（GitHub Actions 传 run_number），
+// 取不到就用 16。保证每次构建版本号都比上次大，能直接覆盖安装。
+def readVersionCode() {
+    def v = System.getenv("YUANXIE_VERSION_CODE")
+    if (v != null && v.isNumber()) return v.toInteger()
+    return 16
+}
+
 android {
     namespace 'com.yuanxie'
     compileSdk 34
@@ -27,8 +35,10 @@ android {
         applicationId "com.yuanxie"
         minSdk 26
         targetSdk 34
-        versionCode 15
-        versionName "2.4"
+        // 版本号必须比已装版本更大，安卓才允许覆盖安装（否则报"版本相同"）。
+        // GitHub Actions 里用 run_number 自动递增（见 build.yml），本地默认 16。
+        versionCode readVersionCode()
+        versionName "2.5"
     }
 
     signingConfigs {

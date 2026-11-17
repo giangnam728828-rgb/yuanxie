@@ -43,6 +43,8 @@ jobs:
           YUANXIE_STORE_PASS: ${{ secrets.YUANXIE_STORE_PASS }}
           YUANXIE_KEY_ALIAS: ${{ secrets.YUANXIE_KEY_ALIAS }}
           YUANXIE_KEY_PASS: ${{ secrets.YUANXIE_KEY_PASS }}
+          # 版本号用 run_number 自动递增，保证每次都能覆盖安装
+          YUANXIE_VERSION_CODE: ${{ github.run_number }}
         run: gradle wrapper --gradle-version 8.7 && ./gradlew assembleDebug --no-daemon
 
       # 把签名指纹打出来，方便核对每次是不是同一个签名
