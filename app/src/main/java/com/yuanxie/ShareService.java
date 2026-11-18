@@ -40,6 +40,10 @@ public class ShareService extends Service {
     public static final String EXTRA_RESULT_CODE = "rc";
     public static final String EXTRA_RESULT_DATA = "rd";
     public static final String EXTRA_ROOM = "room";
+    /** 直连监听端口（>0 表示同时开一条点对点通道，对方可以不走中继直接连进来） */
+    public static final String EXTRA_DIRECT_PORT = "dport";
+    /** 直连配对码，防止同一网络里的陌生人连进来 */
+    public static final String EXTRA_DIRECT_CODE = "dcode";
     public static final String ACTION_PEER = "com.yuanxie.PEER";
     public static final String EXTRA_AUDIO = "audio";
     public static final String EXTRA_MIC = "mic";
@@ -52,6 +56,8 @@ public class ShareService extends Service {
     private ExecutorService worker;
     private Signal out;
     private String room;
+    private int directPort;
+    private String directCode = "";
     private int w, h, dpi;
     private int realW, realH;
     private android.hardware.display.DisplayManager displayMgr;
@@ -249,6 +255,9 @@ public class ShareService extends Service {
         int rc = intent.getIntExtra(EXTRA_RESULT_CODE, 0);
         Intent rd = intent.getParcelableExtra(EXTRA_RESULT_DATA);
         room = intent.getStringExtra(EXTRA_ROOM);
+        directPort = intent.getIntExtra(EXTRA_DIRECT_PORT, 0);
+        directCode = intent.getStringExtra(EXTRA_DIRECT_CODE);
+        if (directCode == null) directCode = "";
         if (rd == null || room == null) { stopSelf(); return START_NOT_STICKY; }
 
         MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
@@ -312,56 +321,21 @@ public class ShareService extends Service {
             }
         } catch (Throwable ignored) {}
 
-        out = new Signal(this, room, "host", RelayConfig.base(this), new Signal.Listener() {
-            @Override public void onOpen() {}
-            @Override public void onMessage(JSONObject obj) {
-                String tag = obj.optString("tag", obj.optString("t"));
-                if ("peer".equals(tag)) {
-                    // 协助方上下线。品牌机可能限制后台广播，所以直接回调界面，
-                    // 广播只作为兜底（界面不在前台时靠它）。
-                    boolean online = obj.optBoolean("online", false);
-                    MainActivity ui = MainActivity.current;
-                    if (ui != null) ui.onPeerChanged(online);
-                    try {
-                        sendBroadcast(new Intent(ACTION_PEER).putExtra("online", online));
-                    } catch (Throwable ignored) {}
-                } else if ("cmd".equals(tag)) {
-                    ControlService.run(ShareService.this, obj);
-                    TouchOverlay.dot(ShareService.this, obj.optDouble("x", 0), obj.optDouble("y", 0));
-                } else if ("tapScreen".equals(tag) || "swipeScreen".equals(tag)) {
-                    ControlService.runScreenSpace(ShareService.this, obj, tag.startsWith("swipe"));
-                    TouchOverlay.dot(ShareService.this, obj.optDouble("x", 0), obj.optDouble("y", 0));
-                } else if ("back".equals(tag)) {
-                    ControlService.pressBack();
-                } else if ("home".equals(tag)) {
-                    Intent h = new Intent(Intent.ACTION_MAIN);
-                    h.addCategory(Intent.CATEGORY_HOME);
-                    h.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    startActivity(h);
-                }
-            }
-            @Override public void onClosed(String why) {
-                // 连接出问题必须让用户知道，否则会以为在正常分享
-                MainActivity ui = MainActivity.current;
-                if (ui != null) ui.onRelayProblem(why);
-                try {
-                    sendBroadcast(new Intent(ACTION_PEER).putExtra("relayProblem", why));
-                } catch (Throwable ignored) {}
-            }
-        });
-        // 二进制包的接收方：被帮助方这边只关心「对方说话的声音」，
-        // 自己发出去的系统声音和自己麦克风不需要回放（回放就是回声）。
-        out.setSink(new Signal.Sink() {
-            @Override public void onVideo(org.json.JSONObject meta, byte[] jpg) {
-                // 被帮助方不接收画面
-            }
-            @Override public void onAudio(int kind, byte[] pcm, int rate, int channels) {
-                if (kind != Frames.KIND_GUEST_MIC) return;
-                AudioPlay p = voiceIn;
-                if (p != null) p.feed(pcm);
-            }
-        });
+        // 两条通道同时开着：
+        //   out = 中继（协助方输房间号进来，跨境延迟高但哪里都能连）
+        //   alt = 直连（协助方输地址 + 配对码，延迟只剩运营商那一段）
+        // 谁先连上用谁，都连上时优先直连。
+        out = new Signal(this, room, "host", RelayConfig.base(this), hostListener(false));
+        out.setSink(hostSink());
         out.start();
+
+        if (directPort > 0) {
+            // relayBase 传空：Signal 走直连时根本不看它
+            alt = new Signal(this, room, "host", "", hostListener(true));
+            alt.setSink(hostSink());
+            alt.useDirectListen(directPort, directCode);
+            alt.start();
+        }
 
         alive.set(true);
         RUNNING = true;
@@ -404,8 +378,9 @@ public class ShareService extends Service {
             micOn = true;
             mic = new MicCapture(this, pcm -> {
                 try {
-                    if (alive.get() && micOn && out != null) {
-                        out.sendBytes(Frames.audio(Frames.KIND_HOST_MIC,
+                    Signal link = active();
+                    if (alive.get() && micOn && link != null) {
+                        link.sendBytes(Frames.audio(Frames.KIND_HOST_MIC,
                                 MicCapture.RATE, MicCapture.CHANNELS, pcm));
                     }
                 } catch (Throwable ignored) {}
@@ -456,13 +431,15 @@ public class ShareService extends Service {
         if (audio != null) { audio.stop(); audio = null; }
         stopMic();
         if (voiceIn != null) { voiceIn.stop(); voiceIn = null; }
-        if (out != null) {
-            try {
-                org.json.JSONObject o = new org.json.JSONObject();
-                o.put("reason", "projection_stopped");
-                out.sendTag("shareStop", o);
-            } catch (Throwable ignored) {}
-        }
+        // 两条通道都通知一声，避免对方停在旧画面上等
+        try {
+            org.json.JSONObject o = new org.json.JSONObject();
+            o.put("reason", "projection_stopped");
+            Signal a = out;
+            Signal b = alt;
+            if (a != null) a.sendTag("shareStop", o);
+            if (b != null) b.sendTag("shareStop", o);
+        } catch (Throwable ignored) {}
         // 把界面叫到前台，让用户重新点一次「开始分享」
         try {
             Intent i = new Intent(this, MainActivity.class);
@@ -637,9 +614,107 @@ public class ShareService extends Service {
     /** 声音包比画面小得多，优先发，避免被画面大包堵住导致声音断续。 */
     private void sendAudio(byte[] pcm) {
         try {
-            if (!alive.get() || out == null) return;
-            out.sendBytes(withAudio(pcm));
+            Signal link = active();
+            if (!alive.get() || link == null) return;
+            link.sendBytes(withAudio(pcm));
         } catch (Throwable ignored) {}
+    }
+
+    /** 直连通道（协助方直接连进来时用）；没开直连时为 null */
+    private volatile Signal alt;
+
+    /** 当前真正可用的通道：优先直连（延迟只剩运营商那一段），其次中继。 */
+    private Signal active() {
+        Signal b = alt;
+        if (b != null && b.connected()) return b;
+        Signal a = out;
+        if (a != null && a.connected()) return a;
+        return null;
+    }
+
+    /**
+     * 被帮助方的消息处理。中继和直连共用同一套逻辑 ——
+     * 对方点一下、按返回键、说话，走哪条路进来的都该长一样。
+     */
+    private Signal.Listener hostListener(final boolean directSide) {
+        return new Signal.Listener() {
+            @Override public void onOpen() {
+                // 中继一连上只是「连到了中转站」，不代表对方在线；
+                // 直连连上就是对方真的连过来了，这时候得告诉界面。
+                if (directSide) {
+                    MainActivity ui = MainActivity.current;
+                    if (ui != null) ui.onPeerChanged(true);
+                    try {
+                        sendBroadcast(new Intent(ACTION_PEER).putExtra("online", true));
+                    } catch (Throwable ignored) {}
+                    // 直连没有中继替我们广播「我在线」，自己发一条，
+                    // 否则对方界面会一直停在「等待对方开始分享」
+                    try {
+                        org.json.JSONObject o = new org.json.JSONObject();
+                        o.put("online", true);
+                        Signal b = alt;
+                        if (b != null) b.sendTag("peer", o);
+                    } catch (Throwable ignored) {}
+                }
+            }
+
+            @Override public void onMessage(JSONObject obj) { hostMessage(obj); }
+
+            @Override public void onClosed(String why) {
+                // 一条断了但另一条还活着，就别报错打扰用户
+                if (active() != null) return;
+                MainActivity ui = MainActivity.current;
+                if (ui != null) ui.onRelayProblem(why);
+                try {
+                    sendBroadcast(new Intent(ACTION_PEER).putExtra("relayProblem", why));
+                } catch (Throwable ignored) {}
+            }
+        };
+    }
+
+    private void hostMessage(JSONObject obj) {
+        String tag = obj.optString("tag", obj.optString("t"));
+        if ("peer".equals(tag)) {
+            // 协助方上下线。品牌机可能限制后台广播，所以直接回调界面，
+            // 广播只作为兜底（界面不在前台时靠它）。
+            boolean online = obj.optBoolean("online", false);
+            MainActivity ui = MainActivity.current;
+            if (ui != null) ui.onPeerChanged(online);
+            try {
+                sendBroadcast(new Intent(ACTION_PEER).putExtra("online", online));
+            } catch (Throwable ignored) {}
+        } else if ("cmd".equals(tag)) {
+            ControlService.run(ShareService.this, obj);
+            TouchOverlay.dot(ShareService.this, obj.optDouble("x", 0), obj.optDouble("y", 0));
+        } else if ("tapScreen".equals(tag) || "swipeScreen".equals(tag)) {
+            ControlService.runScreenSpace(ShareService.this, obj, tag.startsWith("swipe"));
+            TouchOverlay.dot(ShareService.this, obj.optDouble("x", 0), obj.optDouble("y", 0));
+        } else if ("back".equals(tag)) {
+            ControlService.pressBack();
+        } else if ("home".equals(tag)) {
+            Intent h = new Intent(Intent.ACTION_MAIN);
+            h.addCategory(Intent.CATEGORY_HOME);
+            h.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(h);
+        }
+    }
+
+    /**
+     * 二进制包的接收方：被帮助方这边只关心「对方说话的声音」，
+     * 自己发出去的系统声音和自己麦克风不需要回放（回放就是回声）。
+     */
+    private Signal.Sink hostSink() {
+        return new Signal.Sink() {
+            @Override public void onVideo(org.json.JSONObject meta, byte[] jpg) {
+                // 被帮助方不接收画面
+            }
+
+            @Override public void onAudio(int kind, byte[] pcm, int rate, int channels) {
+                if (kind != Frames.KIND_GUEST_MIC) return;
+                AudioPlay p = voiceIn;
+                if (p != null) p.feed(pcm);
+            }
+        };
     }
 
     private void loop() {
@@ -655,7 +730,7 @@ public class ShareService extends Service {
                 // 背压：看 WebSocket 里到底还有多少字节没发出去。
                 // 这是唯一真实的拥塞信号 —— 队列堆着就说明发得比网快，
                 // 此时必须停下来等它排空，否则延迟只会越积越大。
-                long queued = out == null ? 0 : out.queuedBytes();
+                long queued = active() == null ? 0 : active().queuedBytes();
                 statQueuedKb = queued / 1024;
                 if (queued > QUEUE_CONGESTED_BYTES) {
                     // 不抓帧、不编码，直接等队列排空：宁可少几帧，也不要画面慢半拍
@@ -695,7 +770,10 @@ public class ShareService extends Service {
                             if (framed.length <= MAX_FRAME_BYTES) {
                                 // send() 返回 false 表示发送队列满了——这是真实的拥塞信号，
                                 // 以前把返回值丢掉，等于对着拥塞装看不见
-                                if (out.sendBytes(framed)) {
+                                Signal link = active();
+                                if (link == null) {
+                                    slowDown();
+                                } else if (link.sendBytes(framed)) {
                                     diag(framed.length, System.currentTimeMillis() - t0);
                                     framesSent++;
                                     if (framesSent % 30 == 0) updateNotification();
@@ -849,7 +927,7 @@ public class ShareService extends Service {
                     diagFrames * 1000.0 / dt, currentInterval,
                     diagCostSum / diagFrames, diagCostMax, jpegBias,
                     bytesPerSecond / 1024,
-                    out == null ? -1 : out.queuedBytes() / 1024,
+                    active() == null ? -1 : active().queuedBytes() / 1024,
                     diagBytes / diagFrames / 1024));
         } else {
             android.util.Log.i("yuanxie", "画面 2 秒内一帧都没发出去（画面静止或被背压挡住）");
@@ -1048,14 +1126,15 @@ public class ShareService extends Service {
         if (reader != null) reader.close();
         if (projection != null) projection.stop();
         if (out != null) out.stop();
+        if (alt != null) alt.stop();
         super.onDestroy();
     }
 
     /** 供界面查询：一共发出去了多少帧画面 */
     public long framesSent() { return framesSent; }
 
-    /** 供界面查询：中继是否真的连上了 */
-    public boolean relayConnected() { return out != null && out.connected(); }
+    /** 供界面查询：是否已经有一条通道连上了对方（中继或直连） */
+    public boolean relayConnected() { return active() != null; }
 
     /** 供界面查询：分享是否还在跑 */
     public static volatile boolean RUNNING = false;

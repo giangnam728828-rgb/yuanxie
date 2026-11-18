@@ -36,6 +36,11 @@ public class RemoteSession extends android.app.Activity {
     private TextView tip;
     private Signal signal;
     private String room;
+    /** 直连模式：地址 → 端口，配对码；direct=false 时走中继 */
+    private boolean direct;
+    private String dAddr = "";
+    private int dPort = DirectLink.DEFAULT_PORT;
+    private String dCode = "";
     /** 申请录音权限（对方麦克风） */
     private static final int REQ_MIC = 2001;
 
@@ -66,13 +71,19 @@ public class RemoteSession extends android.app.Activity {
         super.onCreate(b);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         current = this;
+        // 直连优先：带了地址就不看房间号（两条路是并列的二选一）
+        dAddr = getIntent().getStringExtra("direct_addr");
+        dPort = getIntent().getIntExtra("direct_port", DirectLink.DEFAULT_PORT);
+        dCode = getIntent().getStringExtra("direct_code");
+        if (dCode == null) dCode = "";
+        direct = dAddr != null && !dAddr.trim().isEmpty();
         room = getIntent().getStringExtra("room");
-        if (room == null || room.trim().isEmpty()) {
+        if (!direct && (room == null || room.trim().isEmpty())) {
             android.widget.Toast.makeText(this, "房间号是空的，请返回重新输入", android.widget.Toast.LENGTH_LONG).show();
             finish();
             return;
         }
-        room = room.trim().toLowerCase();
+        room = direct ? dAddr.trim() : room.trim().toLowerCase();
         created = System.currentTimeMillis();
         build();
         connect();
@@ -308,7 +319,8 @@ public class RemoteSession extends android.app.Activity {
         signal = new Signal(this, room, "guest", RelayConfig.base(this), new Signal.Listener() {            @Override public void onOpen() {
                 signal.sendTag("hello", new JSONObject());
                 runOnUiThread(() -> { if (tip != null)
-                        setTip("已连上房间「" + room + "」，等待对方开始分享…"); });
+                        setTip(direct ? "已直连上对方，等待对方开始分享…"
+                                : "已连上房间「" + room + "」，等待对方开始分享…"); });
             }
             @Override public void onMessage(JSONObject obj) {
                 String t = obj.optString("tag", obj.optString("t"));
@@ -354,6 +366,7 @@ public class RemoteSession extends android.app.Activity {
                 RemoteSession.this.onAudio(kind, pcm, rate, channels);
             }
         });
+        if (direct) signal.useDirectConnect(dAddr, dPort, dCode);
         signal.start();
     }
 

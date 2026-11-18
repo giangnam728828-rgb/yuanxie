@@ -70,6 +70,12 @@ public class Signal {
     }
 
     public void start() {
+        // 直连模式：完全不经过中继，两台手机点对点
+        if (direct) {
+            running = true;
+            startDirect();
+            return;
+        }
         if (relayBase.isEmpty() || !relayBase.startsWith("ws")) {
             if (listener != null) listener.onClosed("还没配置中继地址");
             return;
@@ -78,6 +84,78 @@ public class Signal {
         connect();
         startWatchdog();
         pingPeer();
+    }
+
+    // ---------- 直连模式 ----------
+
+    /** 直连相关状态。direct=false 时全部忽略，行为与原来完全一致。 */
+    private volatile boolean direct;
+    private volatile boolean directHost;
+    private volatile String directAddr = "";
+    private volatile int directPort = DirectLink.DEFAULT_PORT;
+    private volatile String directCode = "";
+    private volatile DirectLink link;
+
+    /** 本机作为被连接方，监听端口等对方连进来（被帮助方用）。 */
+    public void useDirectListen(int port, String code) {
+        direct = true;
+        directHost = true;
+        directPort = port <= 0 ? DirectLink.DEFAULT_PORT : port;
+        directCode = code == null ? "" : code;
+    }
+
+    /** 主动连对方地址（协助方用）。 */
+    public void useDirectConnect(String addr, int port, String code) {
+        direct = true;
+        directHost = false;
+        directAddr = addr == null ? "" : addr.trim();
+        directPort = port <= 0 ? DirectLink.DEFAULT_PORT : port;
+        directCode = code == null ? "" : code;
+    }
+
+    public boolean isDirect() { return direct; }
+
+    /**
+     * 直连的收发走 DirectLink，但对上层完全透明：
+     * 收到的文本/二进制照样交给同一个回调，发送照样返回「是否堵住」。
+     */
+    private void startDirect() {
+        attemptAt = System.currentTimeMillis();
+        DirectLink l = new DirectLink(directHost, directAddr, directPort, directCode,
+                new DirectLink.Callback() {
+                    @Override public void onOpen() {
+                        retry = 0;
+                        connectedAt = System.currentTimeMillis();
+                        lastRecvAt = connectedAt;
+                        String s;
+                        while ((s = pending.poll()) != null) {
+                            try { link.sendText(s); } catch (Throwable ignored) {}
+                        }
+                        if (listener != null) listener.onOpen();
+                    }
+
+                    @Override public void onText(String s) {
+                        lastRecvAt = System.currentTimeMillis();
+                        try {
+                            JSONObject o = new JSONObject(s);
+                            detectEnd(o);
+                            if (listener != null) listener.onMessage(o);
+                        } catch (Throwable ignored) {}
+                    }
+
+                    @Override public void onBinary(byte[] b) {
+                        lastRecvAt = System.currentTimeMillis();
+                        try { handleBinary(b); } catch (Throwable ignored) {}
+                    }
+
+                    @Override public void onClosed(String why) {
+                        connectedAt = 0;
+                        if (!running) return;
+                        if (listener != null) listener.onClosed(why);
+                    }
+                });
+        link = l;
+        l.start();
     }
 
     /**
@@ -458,6 +536,11 @@ public class Signal {
 
     public void send(JSONObject o) {
         String s = o.toString();
+        DirectLink d = link;
+        if (d != null) {
+            if (!d.sendText(s) && pending.size() < PENDING_MAX) pending.add(s);
+            return;
+        }
         okhttp3.WebSocket w = ws;
         if (w == null) {
             if (pending.size() < PENDING_MAX) pending.add(s);
@@ -486,6 +569,8 @@ public class Signal {
      *         以前这里把返回值丢了，等于把唯一的拥塞信号扔掉。
      */
     public boolean sendBytes(byte[] data) {
+        DirectLink d = link;
+        if (d != null) return d.sendBytes(data);
         okhttp3.WebSocket w = ws;
         if (w == null || data == null || data.length == 0) return false;
         try {
@@ -496,7 +581,11 @@ public class Signal {
     }
 
     /** 判断当前是否真的连上了中继。必须确认握手完成过，光有 ws 不算。 */
-    public boolean connected() { return ws != null && connectedAt > 0; }
+    public boolean connected() {
+        DirectLink d = link;
+        if (d != null) return d.connected();
+        return ws != null && connectedAt > 0;
+    }
 
     /**
      * OkHttp 内部还没发出去的队列长度。
@@ -526,6 +615,8 @@ public class Signal {
      * 反射失败时返回 0（当作不堵），保证功能不受影响。
      */
     public long queuedBytes() {
+        DirectLink d = link;
+        if (d != null) return d.queuedBytes();
         if (queueSizeBroken) return 0;
         try {
             okhttp3.WebSocket w = ws;
@@ -548,6 +639,9 @@ public class Signal {
         running = false;
         reconnecting.set(false);
         pending.clear();
+        DirectLink d = link;
+        link = null;
+        try { if (d != null) d.close("已断开"); } catch (Throwable ignored) {}
         okhttp3.WebSocket w = ws;
         ws = null;
         try { if (w != null) w.close(1000, "bye"); } catch (Exception ignored) {}

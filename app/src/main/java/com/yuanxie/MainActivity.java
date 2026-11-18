@@ -72,6 +72,8 @@ public class MainActivity extends android.app.Activity {
     private Signal signal;
     private String role;
     private String room;
+    /** 直连配对码（每次开分享随机一个 4 位数，防止同网络里的陌生人连进来） */
+    private String directCode = "";
     private boolean sharing;
     /** 开始分享的时刻。startForegroundService 是异步的，判定服务在不在要给一点宽限 */
     private long sharingSince = 0;
@@ -381,6 +383,8 @@ public class MainActivity extends android.app.Activity {
         }
         role = "host";
         room = Signal.randomRoom();
+        directCode = String.format(java.util.Locale.US, "%04d",
+                new java.util.Random().nextInt(10000));
         renderRoom(true);
         connectSignal();
         // 通知权限：分享中那条「正在分享屏幕」的提示必须看得见，
@@ -476,6 +480,49 @@ public class MainActivity extends android.app.Activity {
             code.setOnClickListener(v -> copyRoom());
 
             root.addView(codeCard);
+            root.addView(Ui.gap(this, 14));
+
+            // ---- 直连卡片：同一 WiFi / 组网时用，画面不走中继，延迟低一个档 ----
+            LinearLayout dc = Ui.card(this);
+            dc.addView(Ui.label(this, "直连（更快，可选）", 14.5f, Ui.TEXT, true));
+            TextView dsub = Ui.label(this,
+                    "两台手机连同一个 WiFi，或都装了 ZeroTier 这类组网工具时，"
+                            + "让对方输下面这个地址，画面就不绕中继了。",
+                    12, Ui.TEXT_2);
+            dsub.setLineSpacing(dp(3), 1f);
+            dc.addView(dsub, Ui.wide(this, 6));
+
+            java.util.List<String> addrs = DirectLink.localAddresses(DirectLink.DEFAULT_PORT);
+            if (addrs.isEmpty()) {
+                dc.addView(Ui.label(this, "现在没检测到可用地址：先连上 WiFi 或组网 App", 12, Ui.AMBER),
+                        Ui.wide(this, 10));
+            } else {
+                int shown = Math.min(3, addrs.size());
+                for (int i = 0; i < shown; i++) {
+                    final String a = addrs.get(i);
+                    TextView row = Ui.label(this, a, 15, Ui.PRIMARY, true);
+                    row.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+                    row.setTextIsSelectable(true);
+                    row.setPadding(0, dp(9), 0, dp(9));
+                    row.setOnClickListener(v -> copyText(a));
+                    dc.addView(row);
+                }
+                dc.addView(Ui.label(this, "点一下地址就能复制，发给对方", 11.5f, Ui.TEXT_3),
+                        Ui.wide(this, 2));
+            }
+
+            LinearLayout codeRow = new LinearLayout(this);
+            codeRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            codeRow.addView(Ui.label(this, "配对码  ", 13, Ui.TEXT_2));
+            TextView coder = Ui.label(this, directCode, 20, Ui.TEXT, true);
+            coder.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            coder.setLetterSpacing(0.18f);
+            coder.setTextIsSelectable(true);
+            coder.setOnClickListener(v -> copyText(directCode));
+            codeRow.addView(coder);
+            dc.addView(codeRow, Ui.wide(this, 8));
+
+            root.addView(dc);
             root.addView(Ui.gap(this, 14));
 
             // ---- 三步设置卡片 ----
@@ -603,6 +650,19 @@ public class MainActivity extends android.app.Activity {
         p.bottomMargin = dp(2);
         v.setLayoutParams(p);
         return v;
+    }
+
+    /** 复制任意文本（直连地址 / 配对码） */
+    private void copyText(String text) {
+        try {
+            android.content.ClipboardManager cm =
+                    (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm == null) throw new IllegalStateException();
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("yuanxie", text));
+            Toast.makeText(this, "已复制：" + text, Toast.LENGTH_SHORT).show();
+        } catch (Throwable t) {
+            Toast.makeText(this, "复制失败，请手动记下：" + text, Toast.LENGTH_LONG).show();
+        }
     }
 
     /** 复制房间号，失败也要让用户能看见号码 */
@@ -812,6 +872,8 @@ public class MainActivity extends android.app.Activity {
             i.putExtra(ShareService.EXTRA_RESULT_CODE, res);
             i.putExtra(ShareService.EXTRA_RESULT_DATA, data);
             i.putExtra(ShareService.EXTRA_ROOM, room);
+            i.putExtra(ShareService.EXTRA_DIRECT_PORT, DirectLink.DEFAULT_PORT);
+            i.putExtra(ShareService.EXTRA_DIRECT_CODE, directCode);
             i.putExtra(ShareService.EXTRA_AUDIO, soundOn);
             // 麦克风默认不传 true：只有用户亲手点开过麦克风，这次分享才带麦
             i.putExtra(ShareService.EXTRA_MIC, micWant);
@@ -939,6 +1001,45 @@ public class MainActivity extends android.app.Activity {
         go.setOnClickListener(v -> joinWith(et.getText().toString()));
         box.addView(go, Ui.wide(this, 0));
 
+        box.addView(Ui.gap(this, 24));
+
+        // ---- 直连入口：对方报了地址和配对码时走这条，延迟低一个档 ----
+        LinearLayout dcard = Ui.card(this);
+        dcard.addView(Ui.label(this, "用直连（更快）", 14.5f, Ui.TEXT, true));
+        TextView dtip = Ui.label(this,
+                "对方屏幕上有「直连」地址和 4 位配对码。两人连同一个 WiFi、或都装了组网工具时用这个，画面不绕中继。",
+                11.5f, Ui.TEXT_2);
+        dtip.setLineSpacing(dp(3), 1f);
+        dcard.addView(dtip, Ui.wide(this, 6));
+
+        EditText daddr = new EditText(this);
+        daddr.setHint("对方地址，如 192.168.1.7:21555");
+        daddr.setHintTextColor(Ui.TEXT_3);
+        daddr.setTextSize(15);
+        daddr.setTextColor(Ui.TEXT);
+        daddr.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        daddr.setBackground(Ui.round(this, Ui.SURFACE, 12, Ui.withAlpha(Ui.PRIMARY, 0.35f), 1));
+        daddr.setPadding(dp(14), dp(12), dp(14), dp(12));
+        daddr.setSingleLine(true);
+        dcard.addView(daddr, Ui.wide(this, 10));
+
+        EditText dcode = new EditText(this);
+        dcode.setHint("4 位配对码");
+        dcode.setHintTextColor(Ui.TEXT_3);
+        dcode.setTextSize(15);
+        dcode.setTextColor(Ui.TEXT);
+        dcode.setInputType(InputType.TYPE_CLASS_NUMBER);
+        dcode.setBackground(Ui.round(this, Ui.SURFACE, 12, Ui.withAlpha(Ui.PRIMARY, 0.35f), 1));
+        dcode.setPadding(dp(14), dp(12), dp(14), dp(12));
+        dcode.setSingleLine(true);
+        dcard.addView(dcode, Ui.wide(this, 8));
+
+        TextView dgo = Ui.outlineButton(this, "直连", Ui.PRIMARY);
+        dgo.setOnClickListener(v -> joinDirect(daddr.getText().toString(), dcode.getText().toString()));
+        dcard.addView(dgo, Ui.wide(this, 10));
+
+        box.addView(dcard);
+
         box.addView(Ui.gap(this, 14));
 
         statusView = Ui.label(this, "", 12, Ui.TEXT_2);
@@ -967,6 +1068,45 @@ public class MainActivity extends android.app.Activity {
 
     /** 是否在「加入房间」输入页（决定返回键行为） */
     private boolean joinPage;
+
+    /**
+     * 直连：对方报了「地址 + 配对码」。
+     *
+     * 地址形如 192.168.1.7:21555、[2408:...]:21555；不写端口就按默认 21555。
+     */
+    private void joinDirect(String rawAddr, String rawCode) {
+        String[] hp = DirectLink.parseAddress(rawAddr);
+        if (hp == null || hp[0] == null || hp[0].isEmpty()) {
+            setStatus("地址填错了，形如 192.168.1.7:21555");
+            return;
+        }
+        String code = rawCode == null ? "" : rawCode.trim().replaceAll("[^0-9]", "");
+        if (code.length() != 4) {
+            setStatus("配对码是对方屏幕上那 4 位数字");
+            return;
+        }
+        int port;
+        try {
+            port = Integer.parseInt(hp[1]);
+        } catch (Throwable t) {
+            port = DirectLink.DEFAULT_PORT;
+        }
+        if (port <= 0 || port > 65535) {
+            setStatus("端口不对，21555 就行");
+            return;
+        }
+        joinPage = false;
+        Intent i = new Intent(this, RemoteSession.class);
+        i.putExtra("direct_addr", hp[0]);
+        i.putExtra("direct_port", port);
+        i.putExtra("direct_code", code);
+        try {
+            startActivity(i);
+        } catch (Throwable t) {
+            joinPage = true;
+            setStatus("打不开协助界面：" + t.getClass().getSimpleName());
+        }
+    }
 
     private void joinWith(String raw) {
         String r = raw == null ? "" : raw.trim().toLowerCase().replaceAll("[^a-z0-9]", "");
