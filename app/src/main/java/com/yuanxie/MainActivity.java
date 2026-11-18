@@ -575,7 +575,13 @@ public class MainActivity extends android.app.Activity {
                 }
             }
 
-            dc.addView(Ui.dashed(this), blockLp(18, 10, 18, 0));
+            // 虚线自带 14dp 高度，只能改边距，不能套 blockLp（会把高度重置成 0，虚线就没了）
+            android.view.View dashes = Ui.dashed(this);
+            LinearLayout.LayoutParams dlp = (LinearLayout.LayoutParams) dashes.getLayoutParams();
+            dlp.leftMargin = dp(18);
+            dlp.rightMargin = dp(18);
+            dlp.topMargin = dp(10);
+            dc.addView(dashes, dlp);
 
             LinearLayout codeRow = new LinearLayout(this);
             codeRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
