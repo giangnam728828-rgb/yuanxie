@@ -23,8 +23,10 @@ if (envStore != null && !envStore.isEmpty() && file(envStore).exists()) {
 // 取不到就用 16。保证每次构建版本号都比上次大，能直接覆盖安装。
 def readVersionCode() {
     def v = System.getenv("YUANXIE_VERSION_CODE")
-    if (v != null && v.isNumber()) return v.toInteger()
-    return 16
+    // 47 是「2.5.2 + 直连」这一版的基准号：必须比已经装在机器上的 build-46 大，
+    // 否则安卓会以「版本相同」为由拒绝覆盖安装。
+    if (v != null && v.isNumber()) return Math.max(47, v.toInteger())
+    return 47
 }
 
 android {
@@ -38,7 +40,7 @@ android {
         // 版本号必须比已装版本更大，安卓才允许覆盖安装（否则报"版本相同"）。
         // GitHub Actions 里用 run_number 自动递增（见 build.yml），本地默认 16。
         versionCode readVersionCode()
-        versionName "2.6"
+        versionName "2.6.1"
     }
 
     signingConfigs {

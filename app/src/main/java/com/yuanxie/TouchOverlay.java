@@ -80,9 +80,9 @@ public class TouchOverlay {
             super(c);
             ring.setStyle(Paint.Style.STROKE);
             ring.setStrokeWidth(6f);
-            ring.setColor(0xFF1F6FEB);
+            ring.setColor(0xFF06C755);
             fill.setStyle(Paint.Style.FILL);
-            fill.setColor(0x551F6FEB);
+            fill.setColor(0x3306C755);
         }
 
         @Override protected void onDraw(Canvas canvas) {

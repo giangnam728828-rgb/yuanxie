@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Android 8.1 起才支持导航栏深色图标 -->
+    <style name="Theme.YuanXie" parent="Theme.YuanXie.Base">
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+</resources>

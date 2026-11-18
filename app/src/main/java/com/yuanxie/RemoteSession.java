@@ -36,13 +36,17 @@ public class RemoteSession extends android.app.Activity {
     private TextView tip;
     private Signal signal;
     private String room;
-    /** 直连模式：地址 → 端口，配对码；direct=false 时走中继 */
+    /** 直连模式：地址 + 端口 + 配对码；direct=false 时走中继，行为与原来完全一致 */
     private boolean direct;
     private String dAddr = "";
     private int dPort = DirectLink.DEFAULT_PORT;
     private String dCode = "";
     /** 申请录音权限（对方麦克风） */
     private static final int REQ_MIC = 2001;
+    /** 这一页是全屏看对方画面的黑底页，文字固定用浅色，不跟主题的深色字走 */
+    private static final int ON_DARK = 0xFFFFFFFF;
+    /** 黑底上的红：比浅色页的深红亮一档，才看得清 */
+    private static final int ON_DARK_RED = 0xFFFF6B5E;
 
     private int frameW = 0, frameH = 0;   // 对方屏幕真实尺寸
     private boolean lastIsAppFrame = false;
@@ -129,11 +133,11 @@ public class RemoteSession extends android.app.Activity {
         screen.setOnTouchListener(this::onTouch);
 
         // 连接中的提示：放在画面正中，带一层半透明底，读得清
-        tip = Ui.label(this, "正在连接 " + room + " …", 14, Ui.TEXT, false);
+        tip = Ui.label(this, "正在连接 " + room + " …", 14, ON_DARK, false);
         tip.setGravity(android.view.Gravity.CENTER);
         tip.setPadding(Ui.dp(this, 16), Ui.dp(this, 10),
                 Ui.dp(this, 16), Ui.dp(this, 10));
-        tip.setBackground(Ui.round(this, 0xCC16223A, 12));
+        tip.setBackground(Ui.round(this, 0xD9101010, 12));
         FrameLayout.LayoutParams tlp = new FrameLayout.LayoutParams(-2, -2);
         tlp.gravity = android.view.Gravity.CENTER;
         root.addView(tip, tlp);
@@ -143,7 +147,7 @@ public class RemoteSession extends android.app.Activity {
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(android.view.Gravity.CENTER_VERTICAL);
 
-        TextView stop = floatBtn("断开", Ui.RED);
+        TextView stop = floatBtn(0, "断开", ON_DARK_RED);
         stop.setOnClickListener(v -> confirmExit());
         topBar.addView(stop);
 
@@ -151,11 +155,11 @@ public class RemoteSession extends android.app.Activity {
         topBar.addView(new android.view.View(this), new LinearLayout.LayoutParams(
                 0, 1, 1f));
 
-        soundBtn = floatBtn("🔊 声音：开", Ui.TEXT);
+        soundBtn = floatBtn(R.drawable.ic_speaker, "声音：开", ON_DARK);
         soundBtn.setOnClickListener(v -> {
             soundOn = !soundOn;
-            soundBtn.setText(soundOn ? "🔊 声音：开" : "🔇 声音：关");
-            soundBtn.setTextColor(soundOn ? Ui.TEXT : Ui.AMBER);
+            soundBtn.setText(soundOn ? "声音：开" : "声音：关");
+            tintFloat(soundBtn, soundOn ? ON_DARK : 0xFFF5B04B);
             // 两路播放器一起开关：只关系统声音的话，
             // 用户以为静音了，结果对方说话还在响，会很难受。
             if (!soundOn) {
@@ -170,8 +174,8 @@ public class RemoteSession extends android.app.Activity {
 
         FrameLayout.LayoutParams tpl = new FrameLayout.LayoutParams(-1, -2);
         tpl.gravity = android.view.Gravity.TOP;
-        int m = Ui.dp(this, 10);
-        tpl.setMargins(m, Ui.dp(this, 8), m, 0);
+        int m = Ui.dp(this, 12);
+        tpl.setMargins(m, Ui.dp(this, 12), m, 0);
         root.addView(topBar, tpl);
 
         // ---- 底部操作条：说话 / 返回键 ----
@@ -180,14 +184,14 @@ public class RemoteSession extends android.app.Activity {
         bottomBar.setGravity(android.view.Gravity.CENTER_VERTICAL);
 
         // 说话开关：按下去就开麦，让对方听见我说话（语音通话）
-        micBtn = floatBtn("🎤 说话：关", Ui.TEXT);
+        micBtn = floatBtn(R.drawable.ic_mic, "说话：关", ON_DARK);
         micBtn.setOnClickListener(v -> toggleMic());
         LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        mlp.rightMargin = Ui.dp(this, 10);
+        mlp.rightMargin = Ui.dp(this, 8);
         bottomBar.addView(micBtn, mlp);
 
-        TextView backBtn = floatBtn("← 返回键", Ui.TEXT);
+        TextView backBtn = floatBtn(R.drawable.ic_back, "返回键", ON_DARK);
         backBtn.setOnClickListener(v -> {
             try {
                 JSONObject o = new JSONObject();
@@ -200,23 +204,43 @@ public class RemoteSession extends android.app.Activity {
         bottomBar.setGravity(android.view.Gravity.CENTER);
         FrameLayout.LayoutParams bl = new FrameLayout.LayoutParams(-1, -2);
         bl.gravity = android.view.Gravity.BOTTOM;
-        bl.setMargins(m, 0, m, Ui.dp(this, 22));
+        bl.setMargins(m, 0, m, Ui.dp(this, 24));
         root.addView(bottomBar, bl);
 
         setContentView(root);
     }
 
-    /** 浮在画面上的小按钮：半透明深底 + 圆角 + 白字，不挡内容。 */
-    private TextView floatBtn(String text, int color) {
+    /** 浮在画面上的小按钮：半透明中性底 + 图标 + 文字，不挡内容。 */
+    private TextView floatBtn(int iconRes, String text, int color) {
         TextView b = Ui.label(this, text, 13, color, true);
         b.setGravity(android.view.Gravity.CENTER);
-        b.setPadding(Ui.dp(this, 16), Ui.dp(this, 10), Ui.dp(this, 16), Ui.dp(this, 10));
+        b.setMinimumHeight(Ui.dp(this, 36));
+        b.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
         b.setBackground(Ui.pressable(
-                Ui.round(this, 0xD91A2438, 999, 0x33FFFFFF, 1),
-                Ui.withAlpha(color == Ui.RED ? Ui.RED : 0xFFFFFFFF, 0.22f)));
+                Ui.round(this, 0xB3101010, 18, 0x22FFFFFF, 1), 0x33FFFFFF));
+        if (iconRes != 0) {
+            try {
+                android.graphics.drawable.Drawable d =
+                        getResources().getDrawable(iconRes, getTheme());
+                d.setBounds(0, 0, Ui.dp(this, 16), Ui.dp(this, 16));
+                b.setCompoundDrawablesRelative(d, null, null, null);
+                b.setCompoundDrawablePadding(Ui.dp(this, 6));
+                b.setCompoundDrawableTintList(
+                        android.content.res.ColorStateList.valueOf(color));
+            } catch (Throwable ignored) {}
+        }
         b.setClickable(true);
         b.setFocusable(true);
         return b;
+    }
+
+    /** 改浮层按钮的颜色：文字和图标一起改，不然会一块白一块绿。 */
+    private void tintFloat(TextView b, int color) {
+        if (b == null) return;
+        b.setTextColor(color);
+        try {
+            b.setCompoundDrawableTintList(android.content.res.ColorStateList.valueOf(color));
+        } catch (Throwable ignored) {}
     }
 
     /** 退出前确认一次，免得手滑把正在进行的协助断掉。 */
@@ -307,10 +331,8 @@ public class RemoteSession extends android.app.Activity {
     private void updateMicButton() {
         runOnUiThread(() -> {
             if (micBtn != null) {
-                micBtn.setText(micOn ? "🎤 说话：开" : "🎤 说话：关");
-                micBtn.setTextColor(micOn ? Ui.GREEN : Ui.TEXT);
-                micBtn.setBackground(Ui.round(this, micOn ? 0xD9143A2A : 0xD91A2438, 999,
-                        micOn ? Ui.GREEN : 0x33FFFFFF, 1));
+                micBtn.setText(micOn ? "说话：开" : "说话：关");
+                tintFloat(micBtn, micOn ? 0xFF3ED97C : ON_DARK);
             }
         });
     }
