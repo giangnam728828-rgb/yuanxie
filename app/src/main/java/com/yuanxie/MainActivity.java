@@ -164,6 +164,7 @@ public class MainActivity extends android.app.Activity {
         String r = intent.getStringExtra(EXTRA_ROOM);
         if (r == null) return;
         sharing = false;
+        keepScreenOn(false);
         role = "host";
         room = r;
         renderRoom(true);
@@ -173,6 +174,14 @@ public class MainActivity extends android.app.Activity {
 
     // ---------- UI ----------
     private int dp(float v) { return Ui.dp(this, v); }
+
+    /** 分享期间保持屏幕常亮（Activity 级）。Android 14 熄屏会强制停止 MediaProjection。 */
+    private void keepScreenOn(boolean on) {
+        try {
+            if (on) getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            else getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } catch (Throwable ignored) {}
+    }
 
     /**
      * 卡片内容的布局参数：宽度撑满（否则长句会按屏幕宽度换行，撑出卡片外被裁掉），
@@ -943,6 +952,9 @@ public class MainActivity extends android.app.Activity {
             }
             sharing = started;
             sharingSince = started ? System.currentTimeMillis() : 0;
+            // 分享期间保持屏幕常亮：Android 14 熄屏会强制停止 MediaProjection，
+            // 表现就是「点了分享后什么都不动，过一会自己断开」。
+            keepScreenOn(started);
             // 重画一次，让「分享屏幕」开关如实反映 sharing 的状态。
             // 之前授权成功后开关停在用户手点的那一下，取消授权也照样显示成开，
             // 看起来就像「明明开了却说没开」。
@@ -1217,6 +1229,7 @@ public class MainActivity extends android.app.Activity {
         }
         sharing = false;
         sharingSince = 0;
+        keepScreenOn(false);
         try { stopService(new Intent(this, ShareService.class)); } catch (Throwable ignored) {}
         renderRoom(true);
         setStatus("已停止分享屏幕");
@@ -1229,6 +1242,7 @@ public class MainActivity extends android.app.Activity {
         // 画面就再也传不过去了。
         boolean wasSharing = sharing;
         sharing = false;
+        keepScreenOn(false);
         releaseSignal();
         if (wasSharing || ShareService.isRunning()) {
             try { stopService(new Intent(this, ShareService.class)); } catch (Throwable ignored) {}
@@ -1265,6 +1279,7 @@ public class MainActivity extends android.app.Activity {
                 && System.currentTimeMillis() - sharingSince > 3000) {
             sharing = false;
             sharingSince = 0;
+            keepScreenOn(false);
             renderRoom(true);   // 让开关跟着回到「关」
             setStatus("屏幕分享已经停了，请重新点「分享屏幕」");
             return;

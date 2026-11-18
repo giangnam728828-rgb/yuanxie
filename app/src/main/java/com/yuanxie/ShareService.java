@@ -69,6 +69,8 @@ public class ShareService extends Service {
     private final AtomicBoolean alive = new AtomicBoolean(false);
     /** 锁屏/熄屏后保持 CPU 运行，防止 Doze 掐断抓帧和网络导致「分享自己断开」 */
     private PowerManager.WakeLock wakeLock;
+    /** 防止屏幕自动熄屏：Android 14 熄屏会强制停止 MediaProjection */
+    private PowerManager.WakeLock screenLock;
     private long lastSentAt;
     /** 上一帧的画面指纹，用来判断有没有变化 */
     private long lastPrint = 0;
@@ -1111,14 +1113,23 @@ public class ShareService extends Service {
     }
 
     /** 锁屏/熄屏后保持 CPU 运行，防止 Doze 把抓帧和网络掐断。 */
+    @SuppressWarnings("deprecation")
     private void acquireWakeLock() {
         try {
-            if (wakeLock != null && wakeLock.isHeld()) return;
             PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
             if (pm == null) return;
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "yuanxie:share");
-            wakeLock.setReferenceCounted(false);
-            wakeLock.acquire();
+            if (wakeLock == null || !wakeLock.isHeld()) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "yuanxie:share");
+                wakeLock.setReferenceCounted(false);
+                wakeLock.acquire();
+            }
+            // 保持屏幕不自动熄灭：Android 14 起熄屏会强制停止 MediaProjection，
+            // 用户「点了分享后什么都不动」就属于屏幕超时熄屏，结果分享自己断开。
+            if (screenLock == null || !screenLock.isHeld()) {
+                screenLock = pm.newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK, "yuanxie:screen");
+                screenLock.setReferenceCounted(false);
+                screenLock.acquire();
+            }
         } catch (Throwable ignored) {}
     }
 
@@ -1127,6 +1138,10 @@ public class ShareService extends Service {
             if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         } catch (Throwable ignored) {}
         wakeLock = null;
+        try {
+            if (screenLock != null && screenLock.isHeld()) screenLock.release();
+        } catch (Throwable ignored) {}
+        screenLock = null;
     }
 
     @Override public void onDestroy() {
