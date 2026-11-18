@@ -476,7 +476,16 @@ public class ShareService extends Service {
         }
     }
 
-    /** 屏幕尺寸变了（横竖屏切换、分屏），按当前真实尺寸重建虚拟屏幕。 */
+    /** 屏幕尺寸变了（横竖屏切换、分屏），按当前真实尺寸调整虚拟屏幕。
+     *
+     * 绝不能像旧版那样「release 旧的再 createVirtualDisplay」——
+     * Android 14 起，一次用户授权只允许调用一次 createVirtualDisplay，
+     * 第二次调用直接抛 IllegalStateException；而且旧 VirtualDisplay 一旦 release，
+     * 这个 MediaProjection 会话就被系统判死，随后触发 onStop → onProjectionStopped
+     * → stopSelf，表现正是「分享着分享着自己就断了」。
+     *
+     * 正确做法：VirtualDisplay 从头到尾不释放、不再创建，尺寸用 resize() 改，
+     * 采集面用 setSurface() 换。整个过程投影会话一直有效。 */
     private synchronized void rebuildDisplay() {
         if (!alive.get()) return;
         try {
@@ -485,6 +494,7 @@ public class ShareService extends Service {
             wm.getDefaultDisplay().getRealMetrics(dm);
             int longSide = Math.max(dm.widthPixels, dm.heightPixels);
             if (longSide <= 0) return;
+            double scale = (double) qualityLong() / longSide;
             // 采集宽度对齐到 16 的倍数。
             //
             // 为什么：ImageReader 给的 RGBA 行跨度（rowStride）通常是 64 字节对齐的，
@@ -494,26 +504,40 @@ public class ShareService extends Service {
             // GC 一跑画面就顿。
             // 宽度对齐后 w*4 正好是 64 的倍数，rowPadding 变成 0，这条拷贝路径就消失了。
             // 代价只是画面边缘最多多/少几个像素，肉眼看不出来。
-            int nw = Math.max(2, (int) (dm.widthPixels * (double) qualityLong() / longSide)) & ~15;
+            int nw = Math.max(2, (int) (dm.widthPixels * scale)) & ~15;
             if (nw < 16) nw = 16;
-            int nh = Math.max(2, (int) (dm.heightPixels * (double) qualityLong() / longSide) & ~1);
+            int nh = Math.max(2, (int) (dm.heightPixels * scale)) & ~1;
+            int ndpi = Math.max(1, (int) (dm.densityDpi * scale));
 
-            // 注意：不能因为「算出来的尺寸一样」就跳过。
-            // 有些机型旋转时报告的尺寸会晚几百毫秒，拿到的还是旧值，
-            // 一旦跳过就再也对不上了。所以这里始终重建，用防抖避免连续触发。
             long now = System.currentTimeMillis();
             if (now - lastRebuildAt < 400) return;
             lastRebuildAt = now;
+
+            // onDisplayChanged 会被刷新率切换、亮度变化、进出省电等无关事件触发，
+            // 尺寸没变就一律跳过，绝不能因此去动虚拟屏。
+            if (vd != null && nw == w && nh == h && ndpi == dpi) return;
+
+            VirtualDisplay v = vd;
+            if (v == null) return;   // 初始虚拟屏还没建好，等 createDisplay 那次
+
             statRebuild++;
 
-            if (vd != null) { try { vd.release(); } catch (Throwable ignored) {} vd = null; }
-            if (reader != null) { try { reader.close(); } catch (Throwable ignored) {} reader = null; }
-
-            w = nw; h = nh;
+            // 顺序很重要：先 resize 尺寸，成功后再换采集面。
+            // 任一步失败就整体放弃、保持现状，绝不 release、绝不二次 createVirtualDisplay。
+            v.resize(nw, nh, ndpi);
+            ImageReader nr = ImageReader.newInstance(nw, nh, PixelFormat.RGBA_8888, 2);
+            v.setSurface(nr.getSurface());
+            ImageReader old = reader;
+            reader = nr;
+            w = nw; h = nh; dpi = ndpi;
             realW = dm.widthPixels;
             realH = dm.heightPixels;
-            createDisplay();
-        } catch (Throwable ignored) {}
+
+            if (old != null) { try { old.close(); } catch (Throwable ignored) {} }
+        } catch (Throwable t) {
+            // resize/setSurface 在个别 ROM 上可能不支持；失败就保持现状继续用，
+            // 绝不能 release vd 或再次 createVirtualDisplay（那会把投影会话搞死）。
+        }
     }
 
     /**
