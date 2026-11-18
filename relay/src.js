@@ -52,6 +52,19 @@ export class Room {
 
   async fetch(req) {
     const url = new URL(req.url);
+
+    // 诊断端点：返回本房间节点实际所在的数据中心（看 cf-ray 结尾，如 ...-HKG）
+    if (url.pathname === "/diag") {
+      const ray = req.headers.get("cf-ray") || "";
+      const colo = (req.cf && req.cf.colo) || ray.split("-").pop() || "?";
+      return new Response(JSON.stringify({
+        colo: colo,
+        country: (req.cf && req.cf.country) || "?",
+        city: (req.cf && req.cf.city) || "?",
+        ray: ray
+      }), { headers: { "content-type": "application/json", "cache-control": "no-store" } });
+    }
+
     const role = url.searchParams.get("role") === "host" ? "host" : "guest";
 
     // 普通 HTTP 探活
@@ -134,12 +147,21 @@ export default {
       });
     }
 
+    // 诊断：探测房间节点落在哪个数据中心
+    if (url.pathname === "/diag") {
+      const did = env.ROOM.idFromName("v2:diag");
+      return env.ROOM.get(did, { locationHint: "apac" }).fetch(req);
+    }
+
     const room = url.pathname.replace(/^\/+/, "").split("/")[0].toLowerCase();
     if (room.length < ROOM_MIN || room.length > ROOM_MAX || !/^[a-z0-9]+$/.test(room)) {
       return new Response("bad room", { status: 400 });
     }
 
-    const id = env.ROOM.idFromName(room);
-    return env.ROOM.get(id).fetch(req);
+    // 关键：locationHint 只在房间节点「首次创建」时生效，已存在的老节点不会迁移。
+    // 所以房间名统一加 "v2:" 前缀，强制所有房间在亚太区重新创建一次。
+    // 这一步让「大陆 → 海外节点 → 大陆」的往返，变成「大陆 → 亚太节点 → 大陆」。
+    const id = env.ROOM.idFromName("v2:" + room);
+    return env.ROOM.get(id, { locationHint: "apac" }).fetch(req);
   }
 };
