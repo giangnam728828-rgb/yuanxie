@@ -554,15 +554,15 @@ public class MainActivity extends android.app.Activity {
                             + "让对方输下面这个地址和配对码，画面就不绕中继了。",
                     12.5f, Ui.INK_2);
             dsub.setLineSpacing(dp(3), 1f);
-            dc.addView(dsub, blockLp(18, 18, 18, 0));
+            dc.addView(dsub, blockLp(20, 18, 20, 0));
 
             java.util.List<String> addrs = DirectLink.localAddresses(DirectLink.DEFAULT_PORT);
             if (addrs.isEmpty()) {
                 dc.addView(Ui.label(this, "现在没检测到可用地址：先连上 WiFi 或组网 App", 12.5f, Ui.AMBER),
-                        blockLp(18, 10, 18, 16));
+                        blockLp(20, 10, 20, 16));
             } else {
                 dc.addView(Ui.label(this, "把这串地址发给对方（点一下复制）", 11.5f, Ui.INK_3),
-                        blockLp(18, 14, 18, 0));
+                        blockLp(20, 14, 20, 0));
                 int shown = Math.min(3, addrs.size());
                 for (int i = 0; i < shown; i++) {
                     final String a = addrs.get(i);
@@ -571,21 +571,21 @@ public class MainActivity extends android.app.Activity {
                     row.setTextIsSelectable(true);
                     row.setPadding(0, dp(9), 0, dp(9));
                     row.setOnClickListener(v -> copyText(a, "已复制地址"));
-                    dc.addView(row, blockLp(18, 0, 18, 0));
+                    dc.addView(row, blockLp(20, 0, 20, 0));
                 }
             }
 
             // 虚线自带 14dp 高度，只能改边距，不能套 blockLp（会把高度重置成 0，虚线就没了）
             android.view.View dashes = Ui.dashed(this);
             LinearLayout.LayoutParams dlp = (LinearLayout.LayoutParams) dashes.getLayoutParams();
-            dlp.leftMargin = dp(18);
-            dlp.rightMargin = dp(18);
+            dlp.leftMargin = dp(20);
+            dlp.rightMargin = dp(20);
             dlp.topMargin = dp(10);
             dc.addView(dashes, dlp);
 
             LinearLayout codeRow = new LinearLayout(this);
             codeRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
-            codeRow.setPadding(dp(18), dp(10), dp(18), dp(14));
+            codeRow.setPadding(dp(20), dp(10), dp(20), dp(14));
             codeRow.addView(Ui.label(this, "配对码  ", 13, Ui.INK_2));
             TextView coder = Ui.label(this, directCode, 20, Ui.INK, true);
             coder.setTypeface(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD);
@@ -1033,7 +1033,7 @@ public class MainActivity extends android.app.Activity {
                         + "或都装了组网工具时用这个，画面不绕中继。",
                 12.5f, Ui.INK_2);
         dtip.setLineSpacing(dp(3), 1f);
-        dcard.addView(dtip, blockLp(18, 18, 18, 0));
+        dcard.addView(dtip, blockLp(20, 18, 20, 0));
 
         EditText daddr = new EditText(this);
         daddr.setHint("对方地址，如 192.168.1.7:21555");
@@ -1044,7 +1044,7 @@ public class MainActivity extends android.app.Activity {
         daddr.setBackground(Ui.fieldBackground(this));
         daddr.setPadding(dp(14), dp(12), dp(14), dp(12));
         daddr.setSingleLine(true);
-        dcard.addView(daddr, blockLp(18, 12, 18, 0));
+        dcard.addView(daddr, blockLp(20, 12, 20, 0));
 
         EditText dcode = new EditText(this);
         dcode.setHint("4 位配对码");
@@ -1055,11 +1055,11 @@ public class MainActivity extends android.app.Activity {
         dcode.setBackground(Ui.fieldBackground(this));
         dcode.setPadding(dp(14), dp(12), dp(14), dp(12));
         dcode.setSingleLine(true);
-        dcard.addView(dcode, blockLp(18, 8, 18, 0));
+        dcard.addView(dcode, blockLp(20, 8, 20, 0));
 
         TextView dgo = Ui.outlineButton(this, "直连", Ui.GREEN_DEEP);
         dgo.setOnClickListener(v -> joinDirect(daddr.getText().toString(), dcode.getText().toString()));
-        dcard.addView(dgo, blockLp(18, 12, 18, 18));
+        dcard.addView(dgo, blockLp(20, 12, 20, 18));
 
         box.addView(dcard);
 
