@@ -40,7 +40,7 @@ android {
         // 版本号必须比已装版本更大，安卓才允许覆盖安装（否则报"版本相同"）。
         // GitHub Actions 里用 run_number 自动递增（见 build.yml），本地默认 16。
         versionCode readVersionCode()
-        versionName "2.6.1"
+        versionName "2.6.2"
     }
 
     signingConfigs {

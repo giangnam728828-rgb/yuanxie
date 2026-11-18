@@ -6,6 +6,9 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <!-- 锁屏 / 熄屏后保持 CPU 不休眠，否则抓帧和网络会被系统 Doze 掐断，
+         表现就是「分享到一半自己断了」。 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- 语音通话要在屏幕分享的同时用麦克风，必须单独声明这个前台服务类型，
          否则安卓 14+ 会直接把麦克风掐掉（拿到的是全零数据，听起来就是没声音）。 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />

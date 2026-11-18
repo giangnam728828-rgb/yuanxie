@@ -16,6 +16,7 @@ import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.PowerManager;
 import android.util.DisplayMetrics;
 import android.view.WindowManager;
 
@@ -66,6 +67,8 @@ public class ShareService extends Service {
     private volatile int failCount = 0;
     private android.hardware.display.DisplayManager.DisplayListener displayListener;
     private final AtomicBoolean alive = new AtomicBoolean(false);
+    /** 锁屏/熄屏后保持 CPU 运行，防止 Doze 掐断抓帧和网络导致「分享自己断开」 */
+    private PowerManager.WakeLock wakeLock;
     private long lastSentAt;
     /** 上一帧的画面指纹，用来判断有没有变化 */
     private long lastPrint = 0;
@@ -95,7 +98,7 @@ public class ShareService extends Service {
     private static final int MOTION_JPEG_MIN  = 42;
 
     /** 自适应帧率区间：网络好时快，差了自动降。 */
-    private static final long MIN_INTERVAL_MS = 50;     // 最快约 20 帧/秒
+    private static final long MIN_INTERVAL_MS = 42;     // 最快约 24 帧/秒，观感更顺
     /**
      * 最慢帧间隔。
      *
@@ -339,6 +342,7 @@ public class ShareService extends Service {
 
         alive.set(true);
         RUNNING = true;
+        acquireWakeLock();
         // 抓帧+压缩是持续的重活，用带优先级的单独线程，
         // 避免系统把它当普通后台线程降频，导致画面忽快忽慢。
         worker = Executors.newSingleThreadExecutor(r -> {
@@ -428,6 +432,7 @@ public class ShareService extends Service {
     private void onProjectionStopped() {
         alive.set(false);
         RUNNING = false;
+        releaseWakeLock();
         if (audio != null) { audio.stop(); audio = null; }
         stopMic();
         if (voiceIn != null) { voiceIn.stop(); voiceIn = null; }
@@ -557,6 +562,7 @@ public class ShareService extends Service {
                         ? "对方能看见屏幕，并且能听见你说话"
                         : "对方可以看见并操作你的屏幕")
                 .setSmallIcon(R.drawable.ic_notify)
+                .setOngoing(true)
                 .build();
         // 带上类型再 startForeground：安卓 14+ 必须显式声明这次用到哪些前台类型。
         //
@@ -606,6 +612,7 @@ public class ShareService extends Service {
                                     ? "对方可以看见并操作你的屏幕 · 已发送 " + framesSent + " 帧"
                                     : "正在准备画面…（还没发出任何画面）"))
                     .setSmallIcon(R.drawable.ic_notify)
+                    .setOngoing(true)
                     .build();
             nm.notify(9, n);
         } catch (Throwable ignored) {}
@@ -1103,9 +1110,29 @@ public class ShareService extends Service {
         }
     }
 
+    /** 锁屏/熄屏后保持 CPU 运行，防止 Doze 把抓帧和网络掐断。 */
+    private void acquireWakeLock() {
+        try {
+            if (wakeLock != null && wakeLock.isHeld()) return;
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm == null) return;
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "yuanxie:share");
+            wakeLock.setReferenceCounted(false);
+            wakeLock.acquire();
+        } catch (Throwable ignored) {}
+    }
+
+    private void releaseWakeLock() {
+        try {
+            if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        } catch (Throwable ignored) {}
+        wakeLock = null;
+    }
+
     @Override public void onDestroy() {
         alive.set(false);
         RUNNING = false;
+        releaseWakeLock();
         if (MainActivity.liveService == this) MainActivity.liveService = null;
         if (audio != null) { audio.stop(); audio = null; }
         // 麦克风必须停：服务退了还在录，用户不知道的时候最危险

@@ -77,6 +77,9 @@ public class MainActivity extends android.app.Activity {
     private String room;
     /** 直连配对码（每次开分享随机一个 4 位数，防止同网络里的陌生人连进来） */
     private String directCode = "";
+    /** 无障碍那一行的开关和副标题，用来在从系统设置回来时刷新状态 */
+    private Ui.Toggle accToggle;
+    private TextView accSub;
     private boolean sharing;
     /** 开始分享的时刻。startForegroundService 是异步的，判定服务在不在要给一点宽限 */
     private long sharingSince = 0;
@@ -601,13 +604,18 @@ public class MainActivity extends android.app.Activity {
             content.addView(Ui.sectionLabel(this, "分享设置"));
 
             LinearLayout cfg = Ui.card(this);
-            cfg.addView(Ui.switchRow(this, R.drawable.ic_accessibility,
+            LinearLayout accRow = Ui.switchRow(this, R.drawable.ic_accessibility,
                     "让对方能操作屏幕",
                     ControlService.isReady() ? "无障碍已开启" : "还没开，点了去系统设置里打开",
                     ControlService.isReady(), (t, checked) -> {
-                        if (!checked) t.setChecked(true);   // 不是开关，点了只是跳过去
+                        // 这个开关不是 App 能直接开/关的，点一下只是跳去系统设置；
+                        // 点完后立即恢复成系统真实状态，避免它「一闪一弹」。
+                        t.setChecked(ControlService.isReady());
                         openAccessibility();
-                    }));
+                    });
+            cfg.addView(accRow);
+            accToggle = Ui.switchIn(accRow);
+            accSub = Ui.subIn(accToggle);
             cfg.addView(Ui.divider(this, 68));
 
             LinearLayout sndRow = Ui.switchRow(this, R.drawable.ic_speaker,
@@ -1245,7 +1253,11 @@ public class MainActivity extends android.app.Activity {
 
     @Override protected void onResume() {
         super.onResume();
-        // 从设置页开完无障碍回来，刷新提示。
+        // 从设置页开完无障碍回来，刷新开关和提示（不管是否在分享都要刷，
+        // 因为用户可能在分享没跑时去系统设置里开了无障碍）。
+        if (accToggle != null) accToggle.setChecked(ControlService.isReady());
+        if (accSub != null) accSub.setText(ControlService.isReady()
+                ? "无障碍已开启" : "还没开，点了去系统设置里打开");
         // 给 3 秒宽限：startForegroundService 是异步的，从录屏授权界面回来时
         // 服务可能还没跑到 onStartCommand，此刻判定「已停止」会误报，
         // 还会把 sharing 置成 false，导致开关显示开着、文字却说已经停了。
