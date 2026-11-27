@@ -6,8 +6,10 @@ import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.SurfaceTexture;
 import android.os.Bundle;
 import android.view.MotionEvent;
+import android.view.TextureView;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
@@ -33,6 +35,8 @@ public class RemoteSession extends android.app.Activity {
 
     private FrameLayout root;
     private ImageView screen;
+    /** H.264 直接解到这块 Surface 上显示，不经过 Bitmap */
+    private TextureView texture;
     private TextView tip;
     private Signal signal;
     private String room;
@@ -45,6 +49,17 @@ public class RemoteSession extends android.app.Activity {
     private static final int REQ_MIC = 2001;
 
     private int frameW = 0, frameH = 0;   // 对方屏幕真实尺寸
+    /** 对方编码尺寸（H.264 解码器按这个开） */
+    private int encW = 0, encH = 0;
+    /** H.264 解码器；只在对方切到 H.264 时创建 */
+    private volatile VideoDecoder h264;
+    /** 当前画面是不是 H.264 */
+    private volatile boolean usingH264 = false;
+    /** 帧确认：最近回传的序号和时间，限制回传频率 */
+    private int lastAckSeq = 0;
+    private long lastAckAt = 0;
+    /** 解码器起不来时通知对方的节流标记 */
+    private volatile long fallbackSentAt = 0;
     private boolean lastIsAppFrame = false;
 
     private float downX, downY;
@@ -127,6 +142,29 @@ public class RemoteSession extends android.app.Activity {
         screen.setAdjustViewBounds(false);
         root.addView(screen, new FrameLayout.LayoutParams(-1, -1));
         screen.setOnTouchListener(this::onTouch);
+
+        // H.264 画面直接渲染到这块 TextureView 上，两种画面同一套坐标换算
+        texture = new TextureView(this);
+        texture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+            @Override public void onSurfaceTextureAvailable(SurfaceTexture st, int w, int h) {
+                applyDecoderSurfaceSize(st);
+                ensureDecoder();
+            }
+
+            @Override public void onSurfaceTextureSizeChanged(SurfaceTexture st, int w, int h) {
+                applyDecoderSurfaceSize(st);
+            }
+
+            @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
+                releaseDecoder();
+                return true;
+            }
+
+            @Override public void onSurfaceTextureUpdated(SurfaceTexture st) {}
+        });
+        texture.setVisibility(android.view.View.GONE);
+        texture.setOnTouchListener(this::onTouch);
+        root.addView(texture, new FrameLayout.LayoutParams(-1, -1));
 
         // 连接中的提示：放在画面正中，带一层半透明底，读得清
         tip = Ui.label(this, "正在连接 " + room + " …", 14, Ui.TEXT, false);
@@ -318,6 +356,13 @@ public class RemoteSession extends android.app.Activity {
     private void connect() {
         signal = new Signal(this, room, "guest", RelayConfig.base(this), new Signal.Listener() {            @Override public void onOpen() {
                 signal.sendTag("hello", new JSONObject());
+                // 告诉对方「我这边能解 H.264」。老版本不会发这条，
+                // 于是对方就继续用 JPEG，不会把不认识的码流塞过来。
+                try {
+                    JSONObject cap = new JSONObject();
+                    cap.put("h264", true);
+                    signal.sendTag("videoCap", cap);
+                } catch (Throwable ignored) {}
                 runOnUiThread(() -> { if (tip != null)
                         setTip(direct ? "已直连上对方，等待对方开始分享…"
                                 : "已连上房间「" + room + "」，等待对方开始分享…"); });
@@ -341,6 +386,28 @@ public class RemoteSession extends android.app.Activity {
                     runOnUiThread(() -> {
                         if (tip != null) setTip("对方暂停了屏幕分享，等他重新开始…");
                     });
+                } else if ("videoHello".equals(t)) {
+                    // 对方重新连上了，问一句我能不能解 H.264
+                    try {
+                        JSONObject cap = new JSONObject();
+                        cap.put("h264", true);
+                        signal.sendTag("videoCap", cap);
+                    } catch (Throwable ignored) {}
+                } else if ("videoMode".equals(t)) {
+                    boolean toH264 = "h264".equals(obj.optString("mode", ""));
+                    int w2 = obj.optInt("w2", 0), h2 = obj.optInt("h2", 0);
+                    if (w2 > 0 && h2 > 0) { encW = w2; encH = h2; }
+                    if (toH264) {
+                        runOnUiThread(() -> {
+                            if (texture != null && texture.isAvailable()) {
+                                applyDecoderSurfaceSize(texture.getSurfaceTexture());
+                                ensureDecoder();
+                            }
+                            if (tip != null) setTip("");
+                        });
+                    } else {
+                        releaseDecoder();
+                    }
                 } else if ("peer".equals(t)) {
                     boolean online = obj.optBoolean("online", false);
                     String why = obj.optString("reason", "");
@@ -358,8 +425,14 @@ public class RemoteSession extends android.app.Activity {
         });
         // 画面和声音统一在这里接：画面照旧显示，声音按种类分到两路播放器
         signal.setSink(new Signal.Sink() {
-            @Override public void onVideo(JSONObject meta, byte[] jpg) {
-                showFrame(jpg);
+            @Override public void onVideo(JSONObject meta, byte[] payload) {
+                if (meta != null && meta.optInt("K", Frames.KIND_FRAME) == Frames.KIND_H264) {
+                    onH264(meta, payload);
+                } else {
+                    // JPEG 帧：对方可能刚从 H.264 回退，先把解码器收掉
+                    if (usingH264 || h264 != null) releaseDecoder();
+                    showFrame(payload);
+                }
             }
 
             @Override public void onAudio(int kind, byte[] pcm, int rate, int channels) {
@@ -427,8 +500,168 @@ public class RemoteSession extends android.app.Activity {
                 frameW = m.getInt(0);
                 frameH = m.getInt(1);
             }
+            int w2 = meta.optInt("w2", 0), h2 = meta.optInt("h2", 0);
+            if (w2 > 0 && h2 > 0) { encW = w2; encH = h2; }
             lastIsAppFrame = meta.optInt("A", 0) == 1;
+            if (usingH264) runOnUiThread(this::applyTextureAspect);
         } catch (Exception ignored) {}
+    }
+
+    // ---------- H.264 解码路径（D） ----------
+
+    /** 收到一帧 H.264：配置包先存着，画面帧直接喂解码器。 */
+    public void onH264(JSONObject meta, byte[] payload) {
+        if (payload == null || payload.length == 0) return;
+        boolean config = meta != null && meta.optInt("C", 0) == 1;
+        boolean key = meta != null && meta.optInt("I", 0) == 1;
+        int seq = meta == null ? 0 : meta.optInt("N", 0);
+        if (config) {
+            // SPS/PPS 只用来初始化解码器：留着等创建时塞进 MediaFormat。
+            // 不把它当普通帧喂进去 —— 有些解码器收到「只有参数集、没有图像」的包会报错。
+            boolean hadDecoder = h264 != null;
+            pendingCsd = payload;
+            ensureDecoder();
+            // 已经有解码器还在跑，说明是中途重建：让它从新的关键帧重新开始。
+            // 刚创建解码器的话不用催，对方本来就会从关键帧起送。
+            if (hadDecoder) requestKeyframe();
+            return;
+        }
+        ensureDecoder();
+        VideoDecoder d = h264;
+        if (d != null && d.isRunning()) {
+            d.feed(payload, key, seq);
+        } else {
+            notifyFallback();
+        }
+    }
+
+    /** 把 TextureView 的缓冲尺寸设成码流尺寸，避免拉伸变形。 */
+    private void applyDecoderSurfaceSize(SurfaceTexture st) {
+        if (st == null) return;
+        int w = encW > 0 ? encW : frameW;
+        int h = encH > 0 ? encH : frameH;
+        if (w <= 0 || h <= 0) return;
+        try { st.setDefaultBufferSize(w, h); } catch (Throwable ignored) {}
+    }
+
+    /** 需要时创建解码器。起不来就通知对方回退 JPEG，不在这里崩掉。 */
+    private void ensureDecoder() {
+        if (h264 != null || texture == null) return;
+        if (!texture.isAvailable()) return;
+        android.graphics.SurfaceTexture st = texture.getSurfaceTexture();
+        if (st == null) return;
+        applyDecoderSurfaceSize(st);
+        int w = encW > 0 ? encW : frameW;
+        int h = encH > 0 ? encH : frameH;
+        if (w <= 0 || h <= 0) return;
+        VideoDecoder dec = VideoDecoder.create(w, h,
+                new android.view.Surface(st), pendingCsd, new VideoDecoder.Sink() {
+                    @Override public void onShown(int seq) {
+                        onH264Shown(seq);
+                    }
+
+                    @Override public void onNeedKeyFrame() {
+                        requestKeyframe();
+                    }
+
+                    @Override public void onError(String why) {
+                        android.util.Log.w("yuanxie", "H.264 解码失败，回退 JPEG：" + why);
+                        releaseDecoder();
+                        notifyFallback();
+                    }
+                });
+        if (dec == null) {
+            notifyFallback();
+            return;
+        }
+        h264 = dec;
+        android.util.Log.i("yuanxie", "H.264 解码器已启动 " + w + "x" + h);
+    }
+
+    /** 一帧 H.264 真正显示出来了。 */
+    private void onH264Shown(int seq) {
+        lastFrameAt = System.currentTimeMillis();
+        if (!usingH264) {
+            usingH264 = true;
+            runOnUiThread(() -> {
+                if (texture != null) texture.setVisibility(android.view.View.VISIBLE);
+                if (screen != null) {
+                    screen.setVisibility(android.view.View.GONE);
+                    screen.setImageDrawable(null);
+                }
+                releaseShowingBitmap();
+                applyTextureAspect();
+            });
+        }
+        setTip("");
+        // 帧确认：最多每 200ms 回传一次，绝不每帧都发，避免把控制通道刷爆
+        long now = System.currentTimeMillis();
+        if (seq > 0 && seq != lastAckSeq && now - lastAckAt > 200) {
+            lastAckSeq = seq;
+            lastAckAt = now;
+            try {
+                JSONObject o = new JSONObject();
+                o.put("n", seq);
+                signal.sendTag("vack", o);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    /** 等比居中：TextureView 按码流宽高比铺开，和 ImageView 的 FIT_CENTER 一致。 */
+    private void applyTextureAspect() {
+        if (root == null || texture == null) return;
+        int vw = root.getWidth(), vh = root.getHeight();
+        int dw = frameW, dh = frameH;
+        if (vw <= 0 || vh <= 0 || dw <= 0 || dh <= 0) return;
+        float s = Math.min(vw / (float) dw, vh / (float) dh);
+        int w = Math.max(1, Math.round(dw * s));
+        int h = Math.max(1, Math.round(dh * s));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, h);
+        lp.gravity = android.view.Gravity.CENTER;
+        texture.setLayoutParams(lp);
+    }
+
+    /** 请对方立刻补一个关键帧（丢帧或解码器重建后必须）。 */
+    private void requestKeyframe() {
+        try {
+            if (signal != null) signal.sendTag("keyframe", new JSONObject());
+        } catch (Throwable ignored) {}
+    }
+
+    /** 通知对方「我这边 H.264 解不了」，让它回退 JPEG。5 秒最多一次。 */
+    private void notifyFallback() {
+        long now = System.currentTimeMillis();
+        if (now - fallbackSentAt < 5000) return;
+        fallbackSentAt = now;
+        try {
+            if (signal != null) signal.sendTag("videoFallback", new JSONObject());
+        } catch (Throwable ignored) {}
+    }
+
+    private byte[] pendingCsd;
+
+    /** 释放解码器并回到 JPEG 显示（JPEG 帧来了也能自动切回来）。 */
+    private void releaseDecoder() {
+        VideoDecoder d = h264;
+        h264 = null;
+        if (d != null) {
+            try { d.stop(); } catch (Throwable ignored) {}
+        }
+        if (usingH264) {
+            usingH264 = false;
+            runOnUiThread(() -> {
+                if (texture != null) texture.setVisibility(android.view.View.GONE);
+                if (screen != null) screen.setVisibility(android.view.View.VISIBLE);
+            });
+        }
+    }
+
+    private void releaseShowingBitmap() {
+        Bitmap b = showing;
+        showing = null;
+        if (b != null && !b.isRecycled()) {
+            try { b.recycle(); } catch (Throwable ignored) {}
+        }
     }
 
     private void Toast(Context c, String s) {
@@ -482,6 +715,7 @@ public class RemoteSession extends android.app.Activity {
 
     private void render(Bitmap bmp) {
         lastFrameAt = System.currentTimeMillis();   // 收到过画面才置位
+        if (usingH264 || h264 != null) releaseDecoder();
         runOnUiThread(() -> {
             if (screen == null || isFinishing() || isDestroyed()) {
                 if (!bmp.isRecycled()) bmp.recycle();
@@ -557,11 +791,13 @@ public class RemoteSession extends android.app.Activity {
 
     /** 视图坐标 → 画面内 0~1 比例 */
     private float[] norm(float x, float y) {
-        if (screen == null) return null;
+        // 画面可能显示在 ImageView（JPEG）或 TextureView（H.264），
+        // 两者都是等比居中，坐标换算用同一个公式，取当前可见的那个的尺寸。
+        android.view.View view = usingH264 ? texture : screen;
+        if (view == null) return null;
         int dw = frameW, dh = frameH;
         if (dw <= 0 || dh <= 0) return null;
-        if (dw <= 0 || dh <= 0) return null;
-        float vw = screen.getWidth(), vh = screen.getHeight();
+        float vw = view.getWidth(), vh = view.getHeight();
         if (vw <= 0 || vh <= 0) return null;
         float s = Math.min(vw / dw, vh / dh);
         float sw = dw * s, sh = dh * s;
@@ -579,7 +815,8 @@ public class RemoteSession extends android.app.Activity {
 
     @Override public void onConfigurationChanged(Configuration c) {
         super.onConfigurationChanged(c);
-        // 旋转时不重建界面，避免连接被断开
+        // 旋转时不重建界面，避免连接被断开；只把画面的等比居中重新算一遍
+        ui.postDelayed(this::applyTextureAspect, 120);
     }
 
     @Override protected void onDestroy() {
@@ -589,8 +826,8 @@ public class RemoteSession extends android.app.Activity {
             try { signal.sendTag("bye", new JSONObject()); } catch (Throwable ignored) {}
             signal.stop();
         }
-        if (showing != null && !showing.isRecycled()) showing.recycle();
-        showing = null;
+        releaseDecoder();
+        releaseShowingBitmap();
         try { decoder.shutdownNow(); } catch (Throwable ignored) {}
         // 麦克风一定要停：否则退出后还在录，用户是完全不知道的
         micOn = false;

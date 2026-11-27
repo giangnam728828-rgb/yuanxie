@@ -462,7 +462,9 @@ public class Signal {
                 kind = meta.optInt("K", Frames.KIND_FRAME);
                 rate = meta.optInt("S", AudioShare.RATE);
                 channels = meta.optInt("C", AudioShare.CHANNELS);
-                if (kind == Frames.KIND_FRAME) {
+                // K=0（JPEG）和 K=4（H.264）都带 M=[真实宽,真实高]，
+                // 触控坐标换算两边都要用，所以两种画面都要把 meta 交过去。
+                if (Frames.isVideo(kind)) {
                     RemoteSession rs = RemoteSession.get();
                     if (rs != null) rs.setMeta(meta);
                 }
@@ -475,12 +477,16 @@ public class Signal {
 
         // 只走一条路：注册了接收方就全交给它，没注册才退回老路径。
         // 以前这里两条路都走，画面会被解码两次（白烧一份 CPU，还浪费内存）。
+        //
+        // 注意这里的分派：视频只有 K=0/K=4 两种，声音只有 K=1/2/3。
+        // 以前只判断「是不是 K=0」，剩下的全当声音 —— 新加的 K=4 会被丢进音频通路，
+        // 变成一堆噪音。现在按类别分，不认识的 K 直接忽略，绝不误判成声音。
         Sink sink = this.sink;
         if (sink != null) {
             try {
-                if (kind == Frames.KIND_FRAME) {
+                if (Frames.isVideo(kind)) {
                     sink.onVideo(meta, payload);
-                } else {
+                } else if (Frames.isAudio(kind)) {
                     sink.onAudio(kind, payload, rate, channels);
                 }
             } catch (Throwable ignored) {}
@@ -490,9 +496,11 @@ public class Signal {
         // 老路径（没有注册接收方时兜底）
         RemoteSession rs = RemoteSession.get();
         if (rs == null) return;
-        if (kind == Frames.KIND_FRAME) {
+        if (kind == Frames.KIND_H264) {
+            rs.onH264(meta, payload);
+        } else if (kind == Frames.KIND_FRAME) {
             rs.showFrame(payload);
-        } else if (kind != Frames.KIND_GUEST_MIC) {
+        } else if (Frames.isAudio(kind) && kind != Frames.KIND_GUEST_MIC) {
             rs.onAudio(kind, payload, rate, channels);
         }
     }
