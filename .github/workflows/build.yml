@@ -54,7 +54,11 @@ jobs:
           echo "APK: $APK"
           keytool -printcert -jarfile "$APK" | grep -E "SHA256|Owner" || true
 
+      # 上传构建产物只是方便，不是发布 APK 的前提。
+      # 免费额度用完后 artifact 上传会失败，以前会连带把 Release 也跳掉 ——
+      # 这里改成失败也继续，APK 照样从 Release 下载。
       - name: Upload APK
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: yuanxie-apk
