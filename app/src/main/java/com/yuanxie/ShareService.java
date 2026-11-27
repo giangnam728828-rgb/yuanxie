@@ -15,9 +15,12 @@ import android.media.ImageReader;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.os.Looper;
 import android.util.DisplayMetrics;
+import android.view.Surface;
 import android.view.WindowManager;
 
 import org.json.JSONObject;
@@ -59,8 +62,13 @@ public class ShareService extends Service {
     private String room;
     private int directPort;
     private String directCode = "";
-    private int w, h, dpi;
-    private int realW, realH;
+    private volatile int w, h, dpi;
+    private volatile int realW, realH;
+    /** 当前 JPEG 采集的 Surface / H.264 编码器输入 Surface */
+    private volatile Surface jpegSurface;
+    private volatile Surface encoderSurface;
+    /** 最近一次编码器给的 SPS/PPS，重连或重建后要重发 */
+    private volatile byte[] lastCsd;
     private android.hardware.display.DisplayManager displayMgr;
     private MediaProjection.Callback projectionCallback;
     private volatile long lastRebuildAt = 0;
@@ -175,15 +183,46 @@ public class ShareService extends Service {
 
     /** 一行可读的运行状态，直接画在界面上 */
     public String statLine() {
-        return "抓帧 成功" + statCapOk + " 空" + statCapNull + " 异常" + statCapFail
-                + " · 重建" + statRebuild
-                + " · 发帧" + framesSent
-                + " · 弃" + statDrop + " 跳" + statSkip
-                + " · 间隔" + currentInterval + "ms"
-                + " · 耗时" + statCostMs + "ms"
-                + " · 队列" + statQueuedKb + "KB"
-                + " · 预算" + (bytesPerSecond / 1024) + "KB/s"
-                + " · 画质" + jpegBias;
+        StringBuilder sb = new StringBuilder();
+        if (h264Mode) {
+            VideoEncoder enc = encoder;
+            VideoSender snd = sender;
+            sb.append("模式 H.264");
+            if (enc != null) sb.append("（").append(enc.codecName()).append("）");
+            sb.append(" · ").append(encW).append("x").append(encH)
+              .append(" ").append(encFps).append("fps")
+              .append(" 目标").append(encBitrate / 1000).append("kbps")
+              .append(" 档").append(h264Tier);
+            if (snd != null) {
+                sb.append(" · 实发").append(snd.instantBps() * 8 / 1024).append("kbps")
+                  .append(" · 队列").append(snd.queuedBytes() / 1024).append("KB")
+                  .append(" · 弃").append(snd.droppedFrames());
+            }
+            sb.append(" · 编码").append(statH264Frames)
+              .append(" 配置").append(statConfigSent)
+              .append(" 重建").append(statEncoderRebuild);
+            if (waitingKeyframe) sb.append(" · 等关键帧");
+            sb.append(" · seq").append(statLastSeq);
+            if (ackRttMs >= 0) sb.append(" · 显示往返").append(ackRttMs).append("ms");
+            sb.append("\n音频 ").append(micOn ? "麦开" : "麦关")
+              .append(" · 通道 ").append(active() == null ? "未连接" : "已连接");
+            return sb.toString();
+        }
+        sb.append("模式 JPEG")
+          .append(" · 抓帧 成功").append(statCapOk)
+          .append(" 空").append(statCapNull)
+          .append(" 异常").append(statCapFail)
+          .append(" · 重建").append(statRebuild)
+          .append(" · 发帧").append(framesSent)
+          .append(" · 弃").append(statDrop).append(" 跳").append(statSkip);
+        if (statDownscale > 0) sb.append(" 缩图").append(statDownscale);
+        sb.append(" · 间隔").append(currentInterval).append("ms")
+          .append(" · 耗时").append(statCostMs).append("ms")
+          .append(" · 队列").append(statQueuedKb).append("KB")
+          .append(" · 预算").append(bytesPerSecond / 1024).append("KB/s")
+          .append(" · 画质").append(jpegBias);
+        if (ackRttMs >= 0) sb.append(" · 显示往返").append(ackRttMs).append("ms");
+        return sb.toString();
     }
 
     /** 诊断：每 2 秒往 logcat 打一行真实运行数据，卡顿时凭这个定位 */
@@ -210,6 +249,71 @@ public class ShareService extends Service {
     private volatile int qualityLevel = START_QUALITY_LEVEL;
     /** 需要按新画质重建虚拟屏幕（由抓帧循环执行，避免并发抢资源） */
     private volatile boolean needRebuild = false;
+
+    // ================= 视频编码模式（H.264 / JPEG） =================
+    //
+    // 两条路互斥：H.264 模式下不再跑 JPEG 抓帧循环，JPEG 模式下没有编码器。
+    // 原因很简单：两条同时跑等于把省下来的 CPU 又烧回去，还多占一份带宽。
+
+    /** 当前是否走硬件 H.264。false = 旧的 JPEG 通道（兼容/回退） */
+    private volatile boolean h264Mode = false;
+    /** H.264 编码器（只在 h264Mode=true 时非 null） */
+    private volatile VideoEncoder encoder;
+    /** 统一的视频发送调度器：JPEG 和 H.264 都经过它 */
+    private volatile VideoSender sender;
+    /** 对方是否声明了支持 H.264（旧版本 App 不会声明，就继续走 JPEG） */
+    private volatile boolean guestH264 = false;
+    /** 丢帧/换编码器之后，还没等到关键帧：这期间不往网络送 P 帧 */
+    private volatile boolean waitingKeyframe = true;
+    /** SPS/PPS 这一轮是否已经发过（解码器必须先收到它） */
+    private volatile boolean configSent = false;
+
+    /** 视频帧序号：JPEG 和 H.264 共用一个计数器，接收端靠它发现丢帧 */
+    private final java.util.concurrent.atomic.AtomicInteger seqCounter =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    /** 最近一次编码目标的参数（重建编码器时复用） */
+    private volatile int encW, encH, encFps = 15, encBitrate = 1500 * 1000;
+    /** H.264 自适应档位：{长边, 帧率, 目标码率 kbps}，从清楚到省流量 */
+    private static final int[][] H264_TIERS = {
+            {1080, 20, 4000},   // 0 高清
+            { 720, 20, 2600},   // 1
+            { 720, 15, 1600},   // 2 默认
+            { 540, 15, 1100},   // 3
+            { 480, 12,  800},   // 4 保底（再低就看不清字了）
+    };
+    private volatile int h264Tier = 2;
+    /** 同一档内的码率微调系数（1.0 → 0.6），先动它，不动帧率和分辨率 */
+    private volatile double h264BitrateFactor = 1.0;
+    private volatile long lastTierChangeAt = 0;
+
+    /** 编码器重建次数、关键帧等待次数、H.264 帧数、缩图次数 */
+    public volatile long statEncoderRebuild = 0;
+    public volatile long statKeyframeWait = 0;
+    public volatile long statH264Frames = 0;
+    public volatile long statDownscale = 0;
+    public volatile long statConfigSent = 0;
+
+    /** 帧序号 → 发送时刻（只保留最近一小段，用来算「发出到显示」的往返耗时） */
+    private final java.util.LinkedHashMap<Integer, Long> seqSentAt =
+            new java.util.LinkedHashMap<Integer, Long>() {
+                @Override protected boolean removeEldestEntry(
+                        java.util.Map.Entry<Integer, Long> eldest) {
+                    return size() > 240;
+                }
+            };
+    /** 最近一次帧确认的往返耗时（毫秒）；-1 表示还没收到过 */
+    public volatile long ackRttMs = -1;
+    public volatile long statAckCount = 0;
+
+    /** 所有 VirtualDisplay 的创建/变更都走主线程，避免跨线程抢 DisplayManager */
+    private final Handler mainH = new Handler(Looper.getMainLooper());
+    /** 当前挂在 VirtualDisplay 上的 Surface，用来判断是否真的变了 */
+    private volatile Surface displaySurface;
+    /** 创建 VirtualDisplay 的次数。正常情况一次授权只应该 +1 */
+    public volatile long statDisplayCreate = 0;
+    /** 发送端记录的最近一次已发送/已显示序号 */
+    public volatile int statLastSeq = 0;
+    public volatile int statLastShownSeq = 0;
 
     /** 复用的位图，避免每帧都分配/回收 8MB 的内存（这是卡顿的主因） */
     private Bitmap reuseRaw;
@@ -305,9 +409,44 @@ public class ShareService extends Service {
             // 注册失败只是收不到系统收回授权的回调，画面本身还能用
         }
 
-        createDisplay();
+        // 统一的视频发送调度器：所有视频帧都经它，队列有硬上限，
+        // 音频和控制消息不排队，所以永远不会被视频堵住。
+        sender = new VideoSender(new VideoSender.Transport() {
+            @Override public boolean send(byte[] packet) {
+                Signal s = active();
+                return s != null && s.sendBytes(packet);
+            }
 
-        // 旋转/折叠屏变化时重建，否则抓帧会一直失败
+            @Override public long queuedBytes() {
+                Signal s = active();
+                return s == null ? -1 : s.queuedBytes();
+            }
+
+            @Override public boolean connected() { return active() != null; }
+        }, new VideoSender.Listener() {
+            @Override public void onNeedKeyFrame() {
+                // H.264 丢帧后必须重新从关键帧开始，否则对方会一直花屏
+                if (!h264Mode) return;
+                waitingKeyframe = true;
+                statKeyframeWait++;
+                requestKeyFrameAndConfig();
+            }
+
+            @Override public void onCongestion() {
+                // 真实拥塞：先记下来，让自适应线程在下一拍降档
+                goodStreak = 0;
+            }
+        });
+        sender.setTargetBytesPerSec(bytesPerSecond);
+        sender.start();
+
+        // 初始是 JPEG：先把画面传起来，等对方声明支持 H.264 再切。
+        // 这样老版本 App 也能正常看，不会收到它不认识的码流。
+        createJpegDisplay();
+
+        // 旋转/折叠屏变化：只调整现有 VirtualDisplay 的尺寸和 Surface，
+        // 绝不重新 createVirtualDisplay —— Android 14 上重复创建同一个
+        // MediaProjection 的 VirtualDisplay 会直接失败。
         try {
             android.hardware.display.DisplayManager dmg =
                     (android.hardware.display.DisplayManager) getSystemService(DISPLAY_SERVICE);
@@ -317,11 +456,11 @@ public class ShareService extends Service {
                     @Override public void onDisplayRemoved(int id) {}
                     @Override public void onDisplayChanged(int id) {
                         if (id == android.view.Display.DEFAULT_DISPLAY) {
-                            new Thread(ShareService.this::rebuildDisplay).start();
+                            mainH.post(ShareService.this::onDisplayChanged);
                         }
                     }
                 };
-                dmg.registerDisplayListener(displayListener, null);
+                dmg.registerDisplayListener(displayListener, mainH);
                 displayMgr = dmg;
             }
         } catch (Throwable ignored) {}
@@ -353,6 +492,12 @@ public class ShareService extends Service {
             return t;
         });
         worker.execute(this::loop);
+
+        // 自适应线程：每秒看一次真实链路状况（丢帧、队列、往返耗时），
+        // 按「先码率 → 再帧率 → 最后分辨率」的顺序降，反过来升。
+        Thread adapt = new Thread(this::adaptLoop, "yx-adapt");
+        adapt.setDaemon(true);
+        adapt.start();
 
         // 抓取系统正在播放的声音，交给对方听。
         // 不支持或失败都只是没声音，绝不影响画面。
@@ -435,6 +580,7 @@ public class ShareService extends Service {
         alive.set(false);
         RUNNING = false;
         releaseWakeLock();
+        teardownVideo();
         if (audio != null) { audio.stop(); audio = null; }
         stopMic();
         if (voiceIn != null) { voiceIn.stop(); voiceIn = null; }
@@ -460,83 +606,144 @@ public class ShareService extends Service {
         stopSelf();
     }
 
-    private void createDisplay() {
+    // ================= 虚拟屏幕生命周期（A1） =================
+
+    /**
+     * 创建 JPEG 采集用的虚拟屏幕。
+     *
+     * 只有在「这次录屏授权之后第一次需要画面」时才会真的 createVirtualDisplay；
+     * 之后所有尺寸/画质变化都走 {@link #applyDisplay} 的 resize/setSurface。
+     */
+    private void createJpegDisplay() {
+        int[] t = jpegTargetSize();
+        w = t[0]; h = t[1]; dpi = t[2];
+        ImageReader old = reader;
+        ImageReader r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2);
+        reader = r;
+        jpegSurface = r.getSurface();
+        applyDisplay(w, h, dpi, jpegSurface);
+        if (old != null && old != r) {
+            try { old.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /** 按当前画质档位算出 JPEG 采集尺寸。宽度对齐 16，避免行填充导致每帧整图拷贝。 */
+    private int[] jpegTargetSize() {
+        DisplayMetrics dm = new DisplayMetrics();
+        WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+        wm.getDefaultDisplay().getRealMetrics(dm);
+        realW = dm.widthPixels;
+        realH = dm.heightPixels;
+        int longSide = Math.max(1, Math.max(dm.widthPixels, dm.heightPixels));
+        int target = qualityLong();
+        int nw = Math.max(16, (int) (dm.widthPixels * (double) target / longSide) & ~15);
+        int nh = Math.max(2, (int) (dm.heightPixels * (double) target / longSide) & ~1);
+        int ndpi = (int) (dm.densityDpi * (double) target / longSide);
+        return new int[]{nw, nh, Math.max(1, ndpi)};
+    }
+
+    /**
+     * 把虚拟屏幕对齐到指定尺寸和 Surface。
+     *
+     * 关键规则：
+     *  - 已经存在 VirtualDisplay 时只 resize + setSurface，绝不重新创建
+     *    （Android 14 上同一个 MediaProjection 重复 createVirtualDisplay 会失败）
+     *  - API 30 以下没有 setSurface，只能退一步重建（系统限制，不是这里的设计选择）
+     */
+    private void applyDisplay(int nw, int nh, int ndpi, Surface surface) {
+        if (!isMainThread()) {
+            final int fw = nw, fh = nh, fd = ndpi;
+            final Surface fs = surface;
+            mainH.post(() -> applyDisplay(fw, fh, fd, fs));
+            return;
+        }
         try {
-            // maxImages 用 2 而不是 3：
-            // 缓冲越多，acquireLatestImage 越容易拿到积压的旧帧，画面就会滞后。
-            reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2);
-            vd = projection.createVirtualDisplay("yuanxie", w, h, dpi,
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, null);
-            if (vd == null) {
-                // 建不出来先记一次失败，让抓帧循环继续重试；真的没救了会由投影回调处理
-                failCount++;
+            VirtualDisplay d = vd;
+            if (d == null) {
+                if (projection == null) return;
+                d = projection.createVirtualDisplay("yuanxie", nw, nh, ndpi,
+                        DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                        surface, null, null);
+                if (d == null) { failCount++; return; }
+                vd = d;
+                displaySurface = surface;
+                w = nw; h = nh; dpi = ndpi;
+                statDisplayCreate++;
+                return;
+            }
+            if (nw != w || nh != h || ndpi != dpi) {
+                d.resize(nw, nh, ndpi);
+                w = nw; h = nh; dpi = ndpi;
+                statRebuild++;
+            }
+            if (surface != null && surface != displaySurface) {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    d.setSurface(surface);
+                    displaySurface = surface;
+                } else {
+                    // 10 及以下没有 setSurface：只能重建一次，属于系统能力限制
+                    try { d.release(); } catch (Throwable ignored) {}
+                    vd = null;
+                    displaySurface = null;
+                    VirtualDisplay nd = projection.createVirtualDisplay("yuanxie", nw, nh, ndpi,
+                            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                            surface, null, null);
+                    if (nd != null) {
+                        vd = nd;
+                        displaySurface = surface;
+                        statDisplayCreate++;
+                    }
+                }
             }
         } catch (Throwable t) {
             failCount++;
         }
     }
 
-    /** 屏幕尺寸变了（横竖屏切换、分屏），按当前真实尺寸调整虚拟屏幕。
+    private boolean isMainThread() {
+        return Looper.myLooper() == Looper.getMainLooper();
+    }
+
+    /**
+     * 屏幕尺寸变了（横竖屏、折叠屏展开、分屏）。
      *
-     * 绝不能像旧版那样「release 旧的再 createVirtualDisplay」——
-     * Android 14 起，一次用户授权只允许调用一次 createVirtualDisplay，
-     * 第二次调用直接抛 IllegalStateException；而且旧 VirtualDisplay 一旦 release，
-     * 这个 MediaProjection 会话就被系统判死，随后触发 onStop → onProjectionStopped
-     * → stopSelf，表现正是「分享着分享着自己就断了」。
-     *
-     * 正确做法：VirtualDisplay 从头到尾不释放、不再创建，尺寸用 resize() 改，
-     * 采集面用 setSurface() 换。整个过程投影会话一直有效。 */
-    private synchronized void rebuildDisplay() {
-        if (!alive.get()) return;
-        try {
-            DisplayMetrics dm = new DisplayMetrics();
-            WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-            wm.getDefaultDisplay().getRealMetrics(dm);
-            int longSide = Math.max(dm.widthPixels, dm.heightPixels);
-            if (longSide <= 0) return;
-            double scale = (double) qualityLong() / longSide;
-            // 采集宽度对齐到 16 的倍数。
-            //
-            // 为什么：ImageReader 给的 RGBA 行跨度（rowStride）通常是 64 字节对齐的，
-            // 所以宽度不是 16 的倍数时就有行填充（rowPadding != 0）。
-            // 一旦有填充，每帧都要 Bitmap.createBitmap(原图, 0, 0, w, h) 裁一次 ——
-            // 那是**每帧一次全图分配 + 全图拷贝**（约 2MB），十几帧/秒就是几十 MB 的内存抖动，
-            // GC 一跑画面就顿。
-            // 宽度对齐后 w*4 正好是 64 的倍数，rowPadding 变成 0，这条拷贝路径就消失了。
-            // 代价只是画面边缘最多多/少几个像素，肉眼看不出来。
-            int nw = Math.max(2, (int) (dm.widthPixels * scale)) & ~15;
-            if (nw < 16) nw = 16;
-            int nh = Math.max(2, (int) (dm.heightPixels * scale)) & ~1;
-            int ndpi = Math.max(1, (int) (dm.densityDpi * scale));
+     * JPEG 模式：换一个尺寸匹配的 ImageReader，再用 setSurface 挂到同一个 VirtualDisplay。
+     * H.264 模式：重建编码器（尺寸变了），同样只 resize + setSurface。
+     */
+    private void onDisplayChanged() {
+        long now = System.currentTimeMillis();
+        if (now - lastRebuildAt < 400) return;
+        lastRebuildAt = now;
+        if (h264Mode) {
+            rebuildEncoderOnMain("屏幕尺寸变化");
+            return;
+        }
+        int[] t = jpegTargetSize();
+        if (t[0] == w && t[1] == h) return;
+        w = t[0]; h = t[1]; dpi = t[2];
+        ImageReader old = reader;
+        ImageReader r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2);
+        reader = r;
+        jpegSurface = r.getSurface();
+        applyDisplay(w, h, dpi, jpegSurface);
+        if (old != null && old != r) {
+            try { old.close(); } catch (Throwable ignored) {}
+        }
+    }
 
-            long now = System.currentTimeMillis();
-            if (now - lastRebuildAt < 400) return;
-            lastRebuildAt = now;
-
-            // onDisplayChanged 会被刷新率切换、亮度变化、进出省电等无关事件触发，
-            // 尺寸没变就一律跳过，绝不能因此去动虚拟屏。
-            if (vd != null && nw == w && nh == h && ndpi == dpi) return;
-
-            VirtualDisplay v = vd;
-            if (v == null) return;   // 初始虚拟屏还没建好，等 createDisplay 那次
-
-            statRebuild++;
-
-            // 顺序很重要：先 resize 尺寸，成功后再换采集面。
-            // 任一步失败就整体放弃、保持现状，绝不 release、绝不二次 createVirtualDisplay。
-            v.resize(nw, nh, ndpi);
-            ImageReader nr = ImageReader.newInstance(nw, nh, PixelFormat.RGBA_8888, 2);
-            v.setSurface(nr.getSurface());
-            ImageReader old = reader;
-            reader = nr;
-            w = nw; h = nh; dpi = ndpi;
-            realW = dm.widthPixels;
-            realH = dm.heightPixels;
-
-            if (old != null) { try { old.close(); } catch (Throwable ignored) {} }
-        } catch (Throwable t) {
-            // resize/setSurface 在个别 ROM 上可能不支持；失败就保持现状继续用，
-            // 绝不能 release vd 或再次 createVirtualDisplay（那会把投影会话搞死）。
+    /** 画质档位变化：JPEG 只需要换一个尺寸匹配的 ImageReader，不重建 VirtualDisplay。 */
+    private void rebuildJpegQuality() {
+        if (h264Mode || reader == null) return;
+        int[] t = jpegTargetSize();
+        if (t[0] == w && t[1] == h) return;
+        w = t[0]; h = t[1]; dpi = t[2];
+        ImageReader old = reader;
+        ImageReader r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2);
+        reader = r;
+        jpegSurface = r.getSurface();
+        applyDisplay(w, h, dpi, jpegSurface);
+        if (old != null && old != r) {
+            try { old.close(); } catch (Throwable ignored) {}
         }
     }
 
@@ -672,6 +879,20 @@ public class ShareService extends Service {
     private Signal.Listener hostListener(final boolean directSide) {
         return new Signal.Listener() {
             @Override public void onOpen() {
+                // 新连接：对方还没声明支持 H.264，关键帧/配置都要重新来一遍
+                guestH264 = false;
+                waitingKeyframe = true;
+                configSent = false;
+                sendVideoMode();
+                // 请对方重新声明解码能力：对面可能在我们之前就进房间了，
+                // 它的 videoCap 只在它自己建连时发一次，不重新问就永远收不到。
+                try {
+                    JSONObject hello = new JSONObject();
+                    Signal a = out;
+                    Signal b = alt;
+                    if (a != null) a.sendTag("videoHello", hello);
+                    if (b != null) b.sendTag("videoHello", hello);
+                } catch (Throwable ignored) {}
                 // 中继一连上只是「连到了中转站」，不代表对方在线；
                 // 直连连上就是对方真的连过来了，这时候得告诉界面。
                 if (directSide) {
@@ -729,6 +950,24 @@ public class ShareService extends Service {
             h.addCategory(Intent.CATEGORY_HOME);
             h.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             startActivity(h);
+        } else if ("videoCap".equals(tag)) {
+            // 对方声明解码能力。只有它明确说支持 H.264，才敢把 K=4 发过去。
+            guestH264 = obj.optBoolean("h264", false);
+            if (guestH264) {
+                if (h264Mode) requestKeyFrameAndConfig();
+                else maybeEnableH264();
+            }
+        } else if ("videoFallback".equals(tag)) {
+            // 对方解码器起不来：立刻回 JPEG，别让它一直黑屏
+            guestH264 = false;
+            if (h264Mode) disableH264("对方解码器不可用");
+        } else if ("keyframe".equals(tag)) {
+            if (h264Mode) {
+                waitingKeyframe = true;
+                requestKeyFrameAndConfig();
+            }
+        } else if ("vack".equals(tag)) {
+            onFrameAck(obj.optInt("n", 0));
         }
     }
 
@@ -750,72 +989,69 @@ public class ShareService extends Service {
         };
     }
 
+    /**
+     * JPEG 采集循环（H.264 模式下这个循环只做维护，不抓帧）。
+     *
+     * 变化点：
+     *  - 帧不再直接塞给 WebSocket，而是交给 VideoSender：队列有上限，超出丢旧帧
+     *  - 拥塞时先停下采集（不再编码过期画面），而不是把帧堆进网络
+     *  - 超大帧走 encodeBounded 的多级降质/缩图，实在压不下来才丢，并记原因
+     */
     private void loop() {
         while (alive.get()) {
             long t0 = System.currentTimeMillis();
             try {
-                // 上一帧如果是裁剪出来的临时块，这里回收掉
                 recycleTemp();
+                if (h264Mode) {
+                    // H.264 由编码器回调驱动，这里不抓帧、不压缩，只睡一小会儿
+                    try { Thread.sleep(60); } catch (InterruptedException e) { return; }
+                    continue;
+                }
                 if (needRebuild) {
                     needRebuild = false;
-                    rebuildDisplay();
+                    mainH.post(this::rebuildJpegQuality);
                 }
-                // 背压：看 WebSocket 里到底还有多少字节没发出去。
-                // 这是唯一真实的拥塞信号 —— 队列堆着就说明发得比网快，
-                // 此时必须停下来等它排空，否则延迟只会越积越大。
-                long queued = active() == null ? 0 : active().queuedBytes();
-                statQueuedKb = queued / 1024;
-                if (queued > QUEUE_CONGESTED_BYTES) {
-                    // 不抓帧、不编码，直接等队列排空：宁可少几帧，也不要画面慢半拍
-                    onCongestion(queued);
+                VideoSender snd = sender;
+                Signal link = active();
+                if (link == null) {
+                    // 没人看的时候不抓帧、不编码：省电，也不会因为「丢帧」
+                    // 把画质自适应误判成网络拥塞。
+                    try { Thread.sleep(currentInterval); } catch (InterruptedException e) { return; }
+                    continue;
+                }
+                long queued = snd == null ? 0 : snd.queuedBytes();
+                long linkQueued = link.queuedBytes();
+                statQueuedKb = Math.max(queued, linkQueued) / 1024;
+                if (queued > QUEUE_CONGESTED_BYTES || linkQueued > QUEUE_CONGESTED_BYTES
+                        || (snd != null && snd.stalled())) {
+                    // 队列已经堆起来了：这一轮不抓帧、不编码，先让队列排空。
+                    // 宁可少几帧，也不要让对方看到慢半拍的旧画面。
+                    onCongestion(Math.max(queued, linkQueued));
                 } else {
                     Bitmap bmp = captureBitmap();
                     boolean sendable = bmp != null && shouldSend(bmp);
                     if (bmp != null && !sendable) statSkip++;
                     if (sendable) {
                         int q = qualityJpeg();
-                        // 画面在快速移动时降一点质量：这时人眼来不及看细节，
-                        // 把省下的字节换成帧率，观感明显更顺；静止看字时仍然是满质量。
+                        // 画面快速移动时降一点质量换帧率，静止看字时仍然是满质量
                         int d = lastDiffBits;
                         if (d > 20)      q = Math.max(MOTION_JPEG_MIN, q - 20);
                         else if (d > 8)  q = Math.max(MOTION_JPEG_MIN + 6, q - 8);
 
-                        byte[] jpg = encode(bmp, q);
-                        // 太大就降画质重压（最多退两级，避免反复压同一帧）
-                        for (int i = 0; i < 1 && jpg != null && jpg.length > MAX_FRAME_BYTES && q > 25; i++) {
-                            q = Math.max(25, q - 15);
-                            jpg = encode(bmp, q);
-                        }
+                        byte[] jpg = encodeBounded(bmp, q);
                         if (jpg != null) {
-                            byte[] framed = withMeta(jpg);
-                            // 这里以前还有一道 withinBudget() 闸门，已经删除。
-                            //
-                            // 原因（真机实测数据）：抓帧成功 35 次，却只发出 10 帧，
-                            // 另外 25 帧全被这道闸门丢掉了；同时预算已经跌到最低 400KB/s、
-                            // 画质降到 -24（降档的极限档）。
-                            // 它形成的是死亡螺旋：
-                            //   超预算丢帧 -> 触发降档 -> 预算跌到最低 -> 更不可能通过
-                            //   -> 永远丢帧
-                            // 而恢复需要「连续 25 次成功发送」，在一直丢帧的情况下永远不成立。
-                            //
-                            // 更要命的是：这道闸门用的是「我自己设的预算」，不是真实链路状况。
-                            // 现在已经有 queuedBytes() 这个真实信号了，就该只信它。
-                            if (framed.length <= MAX_FRAME_BYTES) {
-                                // send() 返回 false 表示发送队列满了——这是真实的拥塞信号，
-                                // 以前把返回值丢掉，等于对着拥塞装看不见
-                                Signal link = active();
-                                if (link == null) {
-                                    slowDown();
-                                } else if (link.sendBytes(framed)) {
-                                    diag(framed.length, System.currentTimeMillis() - t0);
-                                    framesSent++;
-                                    if (framesSent % 30 == 0) updateNotification();
-                                    lastSentAt = System.currentTimeMillis();
-                                    budgetMiss = 0;
-                                    speedUp();
-                                } else {
-                                    slowDown();
-                                }
+                            int seq = seqCounter.incrementAndGet();
+                            statLastSeq = seq;
+                            byte[] framed = Frames.video(realW, realH, seq,
+                                    System.currentTimeMillis(), jpg);
+                            noteSeq(seq);
+                            if (snd != null && snd.offer(framed, false, seq)) {
+                                diag(framed.length, System.currentTimeMillis() - t0);
+                                framesSent++;
+                                if (framesSent % 30 == 0) updateNotification();
+                                lastSentAt = System.currentTimeMillis();
+                                budgetMiss = 0;
+                                speedUp();
                             } else {
                                 statDrop++;
                                 slowDown();
@@ -831,6 +1067,55 @@ public class ShareService extends Service {
                 try { Thread.sleep(sleep); } catch (InterruptedException e) { return; }
             }
         }
+    }
+
+    /**
+     * 把一帧压到上限以内（A3）。
+     *
+     * 顺序：先按当前质量压 → 超限就逐级降质量 → 还超限才缩小图像尺寸
+     * → 仍然超限就丢弃并记原因。每一步都有次数上限，绝不会对同一帧无限重压。
+     */
+    private byte[] encodeBounded(Bitmap bmp, int startQuality) {
+        if (bmp == null) return null;
+        int q = Math.max(20, Math.min(92, startQuality));
+        byte[] jpg = encode(bmp, q);
+        int tries = 0;
+        while (jpg != null && jpg.length > MAX_FRAME_BYTES && q > 22 && tries++ < 5) {
+            q = Math.max(22, q - 12);
+            jpg = encode(bmp, q);
+        }
+        if (jpg != null && jpg.length > MAX_FRAME_BYTES) {
+            // 质量已经到下限：缩图再压（最多两次），这比直接丢帧友好得多
+            Bitmap cur = bmp;
+            for (int i = 0; i < 2 && jpg != null && jpg.length > MAX_FRAME_BYTES; i++) {
+                int nw = Math.max(16, (cur.getWidth() * 85 / 100) & ~1);
+                int nh = Math.max(16, (cur.getHeight() * 85 / 100) & ~1);
+                if (nw >= cur.getWidth() || nh >= cur.getHeight()) break;
+                Bitmap scaled = null;
+                try {
+                    scaled = Bitmap.createScaledBitmap(cur, nw, nh, false);
+                    jpg = encode(scaled, Math.max(22, q));
+                } catch (Throwable ignored) {
+                    jpg = null;
+                } finally {
+                    if (scaled != null && scaled != bmp && !scaled.isRecycled()) {
+                        try { scaled.recycle(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+            if (jpg != null && jpg.length > MAX_FRAME_BYTES) {
+                statDownscale++;
+            }
+        }
+        if (jpg == null || jpg.length > MAX_FRAME_BYTES) {
+            // 记录丢弃原因：真机排查时能一眼看出是「压不下来」还是「网络问题」
+            statDrop++;
+            android.util.Log.w("yuanxie", "JPEG 帧超上限被丢弃："
+                    + (jpg == null ? "编码失败" : (jpg.length / 1024) + "KB > "
+                    + (MAX_FRAME_BYTES / 1024) + "KB"));
+            return null;
+        }
+        return jpg;
     }
 
     /** 回收上一帧临时创建的裁剪块（复用块要留着）。 */
@@ -881,11 +1166,23 @@ public class ShareService extends Service {
             currentInterval = Math.min(MAX_INTERVAL_MS, currentInterval + 12);
             return;
         }
-        // ③ 实在撑不住，才降分辨率 —— 这个动作最重，所以放在最后
+        // ③ 码率配额（真正参与发送节流的那一个）
+        if (bytesPerSecond > MIN_BYTES_PER_SECOND) {
+            bytesPerSecond = Math.max(MIN_BYTES_PER_SECOND, bytesPerSecond * 4 / 5);
+            applyJpegPacing();
+            return;
+        }
+        // ④ 实在撑不住，才降分辨率 —— 这个动作最重，所以放在最后
         if (qualityLevel < QUALITY_LONG.length - 1) {
             qualityLevel++;
             needRebuild = true;
         }
+    }
+
+    /** 把当前的每秒字节配额真正交给发送调度器（它按这个速度节流）。 */
+    private void applyJpegPacing() {
+        VideoSender snd = sender;
+        if (snd != null && !h264Mode) snd.setTargetBytesPerSec(bytesPerSecond);
     }
 
     /**
@@ -908,7 +1205,10 @@ public class ShareService extends Service {
             needRebuild = true;
             return;
         }
-        bytesPerSecond = Math.min(MAX_BYTES_PER_SECOND, bytesPerSecond * 11 / 10);
+        if (bytesPerSecond < MAX_BYTES_PER_SECOND) {
+            bytesPerSecond = Math.min(MAX_BYTES_PER_SECOND, bytesPerSecond * 11 / 10);
+            applyJpegPacing();
+        }
     }
 
     private int goodStreak = 0;
@@ -1036,7 +1336,7 @@ public class ShareService extends Service {
                 // 屏幕尺寸变了，重建采集（帧已确认，先关掉再重建）
                 img.close();
                 img = null;
-                rebuildDisplay();
+                mainH.post(this::rebuildJpegQuality);
                 return null;
             }
 
@@ -1071,7 +1371,7 @@ public class ShareService extends Service {
             // 连续抓不到图（典型就是旋转后尺寸失配），强制重建一次
             if (failCount >= 5) {
                 failCount = 0;
-                rebuildDisplay();
+                mainH.post(this::rebuildJpegQuality);
             }
             return null;
         } finally {
@@ -1136,6 +1436,347 @@ public class ShareService extends Service {
         }
     }
 
+    // ================= H.264 编码通道（B） =================
+
+    /**
+     * 尝试切到 H.264。条件不满足就保持 JPEG —— 这是正常回退，不是错误。
+     *
+     * 之所以要等对方声明 videoCap：
+     * 旧版本 App 不认识 K=4，会把码流当成声音去播，等于把对方弄坏。
+     */
+    private void maybeEnableH264() {
+        if (h264Mode || !guestH264) return;
+        // API 30 以下没有 VirtualDisplay.setSurface，无法在 JPEG/编码器之间换 Surface。
+        // 这类设备继续用 JPEG，功能和画质完全不受影响。
+        if (Build.VERSION.SDK_INT < 30) return;
+        mainH.post(this::enableH264OnMain);
+    }
+
+    private void enableH264OnMain() {
+        if (h264Mode || vd == null || !alive.get() || projection == null) return;
+        int[] tier = H264_TIERS[Math.min(h264Tier, H264_TIERS.length - 1)];
+        DisplayMetrics dm = new DisplayMetrics();
+        WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+        wm.getDefaultDisplay().getRealMetrics(dm);
+        realW = dm.widthPixels;
+        realH = dm.heightPixels;
+        int longSide = Math.max(1, Math.max(dm.widthPixels, dm.heightPixels));
+        double scale = (double) tier[0] / longSide;
+        encW = Math.max(16, (int) (dm.widthPixels * scale) & ~15);
+        encH = Math.max(16, (int) (dm.heightPixels * scale) & ~1);
+        encFps = tier[1];
+        encBitrate = (int) (tier[2] * 1000 * h264BitrateFactor);
+
+        VideoEncoder enc = VideoEncoder.create(encW, encH, encFps, encBitrate, encoderSink());
+        if (enc == null) {
+            // 没有可用的硬件编码器：继续走 JPEG，绝不把这种情况当启动失败
+            android.util.Log.i("yuanxie", "没有可用的 H.264 硬件编码器，继续使用 JPEG");
+            guestH264 = false;
+            return;
+        }
+        encoder = enc;
+        encoderSurface = enc.inputSurface();
+        h264Mode = true;
+        waitingKeyframe = true;
+        configSent = false;
+        lastCsd = null;
+        applyDisplay(encW, encH,
+                Math.max(1, (int) (dm.densityDpi * scale)), encoderSurface);
+        // JPEG 的 ImageReader 这时已经不再被 VirtualDisplay 使用，可以关掉省内存
+        ImageReader old = reader;
+        reader = null;
+        jpegSurface = null;
+        if (old != null) { try { old.close(); } catch (Throwable ignored) {} }
+        if (sender != null) {
+            sender.setH264(true);
+            sender.setTargetBytesPerSec(encBitrate / 8);
+        }
+        sendVideoMode();
+        android.util.Log.i("yuanxie", "切到 H.264：" + enc.codecName() + " " + encW + "x" + encH
+                + " " + encFps + "fps " + (encBitrate / 1000) + "kbps"
+                + (enc.acceptedParams().isEmpty() ? "" : " [" + enc.acceptedParams() + "]"));
+    }
+
+    /** 编码器输出回调：配置包 → 先发；关键帧 → 从它开始恢复；普通帧 → 排队。 */
+    private VideoEncoder.Sink encoderSink() {
+        return new VideoEncoder.Sink() {
+            @Override public void onConfig(byte[] csd) {
+                if (csd == null || csd.length == 0) return;
+                lastCsd = csd;
+                sendVideoConfig(csd);
+            }
+
+            @Override public void onFrame(byte[] data, boolean keyFrame, long ptsUs) {
+                if (!h264Mode || data == null || data.length == 0) return;
+                if (data.length > VideoEncoder.MAX_UNIT_BYTES) {
+                    // 单包太大，中继/直连都不适合发：请求降码率并等下一个关键帧
+                    statDrop++;
+                    waitingKeyframe = true;
+                    degradeH264();
+                    requestKeyFrameAndConfig();
+                    return;
+                }
+                if (waitingKeyframe && !keyFrame) {
+                    statKeyframeWait++;
+                    return;   // 还没拿到关键帧：P 帧送过去也解不出来，不发
+                }
+                if (keyFrame) waitingKeyframe = false;
+                int seq = seqCounter.incrementAndGet();
+                statLastSeq = seq;
+                byte[] pkt = Frames.h264(realW, realH, seq, System.currentTimeMillis(),
+                        keyFrame, false, data);
+                noteSeq(seq);
+                VideoSender snd = sender;
+                if (snd != null && snd.offer(pkt, keyFrame, seq)) {
+                    statH264Frames++;
+                } else {
+                    statDrop++;
+                    waitingKeyframe = true;
+                }
+            }
+
+            @Override public void onError(String why) {
+                android.util.Log.w("yuanxie", "编码器出错，回退 JPEG：" + why);
+                mainH.post(() -> disableH264OnMain("编码器出错"));
+            }
+        };
+    }
+
+    /** 发编码器配置（SPS/PPS）。解码器必须先收到它。 */
+    private void sendVideoConfig(byte[] csd) {
+        if (csd == null || csd.length == 0) return;
+        // 配置包不占新的帧序号：它不是一个可显示帧，接收端按 C=1 单独处理
+        int seq = seqCounter.get();
+        byte[] pkt = Frames.h264(realW, realH, seq, System.currentTimeMillis(), true, true, csd);
+        VideoSender snd = sender;
+        if (snd != null) snd.offer(pkt, true, seq);
+        configSent = true;
+        statConfigSent++;
+    }
+
+    /** 请求立刻补关键帧，并把 SPS/PPS 再发一遍（丢帧/重连后必须）。 */
+    private void requestKeyFrameAndConfig() {
+        VideoEncoder enc = encoder;
+        if (enc != null) {
+            try { enc.requestKeyFrame(); } catch (Throwable ignored) {}
+        }
+        byte[] csd = lastCsd;
+        if (csd != null && h264Mode) sendVideoConfig(csd);
+    }
+
+    /** 告诉对方当前的视频模式（H.264 或 JPEG）。 */
+    private void sendVideoMode() {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("mode", h264Mode ? "h264" : "jpeg");
+            o.put("w", realW);
+            o.put("h", realH);
+            o.put("w2", encW);
+            o.put("h2", encH);
+            Signal a = out;
+            Signal b = alt;
+            if (a != null) a.sendTag("videoMode", o);
+            if (b != null) b.sendTag("videoMode", o);
+        } catch (Throwable ignored) {}
+    }
+
+    private void disableH264(String why) {
+        mainH.post(() -> disableH264OnMain(why));
+    }
+
+    /** 回到 JPEG 通道。必须保证：编码器停掉、ImageReader 重新挂回同一个 VirtualDisplay。 */
+    private void disableH264OnMain(String why) {
+        if (!h264Mode) return;
+        h264Mode = false;
+        waitingKeyframe = true;
+        configSent = false;
+        guestH264 = false;
+        VideoEncoder enc = encoder;
+        encoder = null;
+        lastCsd = null;
+        if (sender != null) {
+            sender.setH264(false);
+            sender.setTargetBytesPerSec(bytesPerSecond);
+        }
+        // 先把 VirtualDisplay 切回 ImageReader，再释放编码器 Surface
+        createJpegDisplay();
+        encoderSurface = null;
+        if (enc != null) {
+            try { enc.stop(); } catch (Throwable ignored) {}
+        }
+        sendVideoMode();
+        android.util.Log.i("yuanxie", "回到 JPEG 通道：" + why);
+    }
+
+    /** 用当前档位重建编码器（分辨率/帧率变了）。VirtualDisplay 只 resize + setSurface。 */
+    private void rebuildEncoderOnMain(String why) {
+        if (!h264Mode || vd == null || !alive.get()) return;
+        VideoEncoder old = encoder;
+        encoder = null;
+
+        int[] tier = H264_TIERS[Math.min(h264Tier, H264_TIERS.length - 1)];
+        DisplayMetrics dm = new DisplayMetrics();
+        WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+        wm.getDefaultDisplay().getRealMetrics(dm);
+        realW = dm.widthPixels;
+        realH = dm.heightPixels;
+        int longSide = Math.max(1, Math.max(dm.widthPixels, dm.heightPixels));
+        double scale = (double) tier[0] / longSide;
+        encW = Math.max(16, (int) (dm.widthPixels * scale) & ~15);
+        encH = Math.max(16, (int) (dm.heightPixels * scale) & ~1);
+        encFps = tier[1];
+        encBitrate = (int) (tier[2] * 1000 * h264BitrateFactor);
+
+        VideoEncoder enc = VideoEncoder.create(encW, encH, encFps, encBitrate, encoderSink());
+        if (enc == null) {
+            disableH264OnMain(why + "：编码器重建失败");
+            return;
+        }
+        encoder = enc;
+        encoderSurface = enc.inputSurface();
+        statEncoderRebuild++;
+        waitingKeyframe = true;
+        configSent = false;
+        // 新 Surface 先挂上去，再停旧编码器，避免中间有一段时间没有画面源
+        applyDisplay(encW, encH, Math.max(1, (int) (dm.densityDpi * scale)), encoderSurface);
+        if (old != null) { try { old.stop(); } catch (Throwable ignored) {} }
+        if (sender != null) {
+            sender.setH264(true);
+            sender.setTargetBytesPerSec(encBitrate / 8);
+        }
+        enc.requestKeyFrame();
+        android.util.Log.i("yuanxie", "编码器重建（" + why + "）：" + encW + "x" + encH
+                + " " + encFps + "fps " + (encBitrate / 1000) + "kbps");
+    }
+
+    /** 停止视频链路（编码器 + 发送器）。可以重复调用。 */
+    private void teardownVideo() {
+        h264Mode = false;
+        VideoSender snd = sender;
+        sender = null;
+        if (snd != null) {
+            try { snd.stop(); } catch (Throwable ignored) {}
+        }
+        VideoEncoder enc = encoder;
+        encoder = null;
+        encoderSurface = null;
+        if (enc != null) {
+            try { enc.stop(); } catch (Throwable ignored) {}
+        }
+        lastCsd = null;
+        waitingKeyframe = true;
+        configSent = false;
+    }
+
+    // ================= 自适应码率与画质（F） =================
+
+    private void adaptLoop() {
+        while (alive.get()) {
+            try { Thread.sleep(1000); } catch (InterruptedException e) { return; }
+            if (!alive.get()) return;
+            try { adaptTick(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private long adaptDroppedSeen = 0;
+    private long lastCleanAt = 0;
+
+    /**
+     * 每秒一次的链路评估。
+     *
+     * 判据只用真实信号：发送器丢帧数、应用层队列、底层待发字节、是否卡住。
+     * 降档顺序：码率 → 帧率 → 分辨率；升档顺序反过来，并且要连续 6 秒干净。
+     */
+    private void adaptTick() {
+        VideoSender snd = sender;
+        if (snd == null) return;
+        long dropped = snd.droppedFrames();
+        long delta = dropped - adaptDroppedSeen;
+        adaptDroppedSeen = dropped;
+        Signal link = active();
+        long linkQueue = link == null ? -1 : link.queuedBytes();
+        boolean congested = delta > 0 || snd.stalled()
+                || snd.queuedBytes() > 200 * 1024
+                || (linkQueue > 240 * 1024);
+        long now = System.currentTimeMillis();
+        if (link == null) return;          // 没连接时不做任何档位调整
+        if (congested) {
+            lastCleanAt = 0;
+            if (h264Mode) degradeH264(); else degrade();
+            return;
+        }
+        if (lastCleanAt == 0) { lastCleanAt = now; return; }
+        if (now - lastCleanAt < 6000) return;
+        if (now - lastTierChangeAt < 5000) return;
+        lastCleanAt = now;
+        if (h264Mode) upgradeH264(); else upgrade();
+    }
+
+    /** H.264 降档：先把码率往下压，压到底才降帧率/分辨率。 */
+    private void degradeH264() {
+        if (!h264Mode) return;
+        if (h264BitrateFactor > 0.6) {
+            h264BitrateFactor = Math.max(0.6, h264BitrateFactor - 0.15);
+            applyH264Bitrate();
+            return;
+        }
+        if (h264Tier < H264_TIERS.length - 1) {
+            h264Tier++;
+            h264BitrateFactor = 1.0;
+            lastTierChangeAt = System.currentTimeMillis();
+            rebuildEncoderOnMain("拥塞降档");
+        }
+    }
+
+    /** H.264 升档：先帧率，再码率，最后分辨率。 */
+    private void upgradeH264() {
+        if (!h264Mode) return;
+        if (h264BitrateFactor < 1.0) {
+            h264BitrateFactor = Math.min(1.0, h264BitrateFactor + 0.1);
+            applyH264Bitrate();
+            return;
+        }
+        if (h264Tier > 0) {
+            h264Tier--;
+            lastTierChangeAt = System.currentTimeMillis();
+            rebuildEncoderOnMain("链路恢复升档");
+        }
+    }
+
+    private void applyH264Bitrate() {
+        int[] tier = H264_TIERS[Math.min(h264Tier, H264_TIERS.length - 1)];
+        encBitrate = (int) (tier[2] * 1000 * h264BitrateFactor);
+        VideoEncoder enc = encoder;
+        if (enc != null) {
+            // 能动态改就动态改，不改 MediaProjection、也不重建编码器
+            try { enc.setBitrate(encBitrate); } catch (Throwable ignored) {}
+        }
+        VideoSender snd = sender;
+        if (snd != null) snd.setTargetBytesPerSec(encBitrate / 8);
+    }
+
+    // ================= 帧确认（G） =================
+
+    /** 记下这一帧的发送时刻，接收端回传序号时用来算往返耗时。 */
+    private void noteSeq(int seq) {
+        synchronized (seqSentAt) {
+            seqSentAt.put(seq, System.currentTimeMillis());
+        }
+    }
+
+    /** 对方显示完一帧后回传的序号。 */
+    private void onFrameAck(int seq) {
+        if (seq <= 0) return;
+        statAckCount++;
+        statLastShownSeq = seq;
+        Long sentAt;
+        synchronized (seqSentAt) { sentAt = seqSentAt.get(seq); }
+        if (sentAt == null) return;
+        long rtt = System.currentTimeMillis() - sentAt;
+        if (rtt < 0 || rtt > 30000) return;
+        ackRttMs = ackRttMs < 0 ? rtt : (ackRttMs * 3 + rtt) / 4;
+    }
+
     /** 锁屏/熄屏后保持 CPU 运行，防止 Doze 把抓帧和网络掐断。 */
     @SuppressWarnings("deprecation")
     private void acquireWakeLock() {
@@ -1172,6 +1813,7 @@ public class ShareService extends Service {
         alive.set(false);
         RUNNING = false;
         releaseWakeLock();
+        teardownVideo();
         if (MainActivity.liveService == this) MainActivity.liveService = null;
         if (audio != null) { audio.stop(); audio = null; }
         // 麦克风必须停：服务退了还在录，用户不知道的时候最危险

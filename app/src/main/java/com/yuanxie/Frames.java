@@ -10,22 +10,66 @@ package com.yuanxie;
  *   K=1  被帮助方手机里正在播放的声音（系统声音，如视频/音乐）
  *   K=2  被帮助方的麦克风（让对方听到你说话、听到周围的声音）
  *   K=3  协助方的麦克风（让你听到对方说话）
+ *   K=4  画面（H.264 码流），比 K=0 多 N/T/I/C 四个字段
+ *
+ * K=0 和 K=4 都表示「画面」，区别只在编码格式：
+ *   - K=0 是能独立解码的 JPEG，旧版本也能看，作为兼容和故障回退通道一直保留
+ *   - K=4 是 H.264 码流，必须按顺序喂给解码器，且依赖关键帧才能恢复
  *
  * 以前打包逻辑散在 ShareService 里，现在收拢到这里：
  * 两边（被帮助方 / 协助方）都用同一个口打包，字段就不会写歪。
  */
 public final class Frames {
 
+    /** JPEG 画面 */
     public static final int KIND_FRAME = 0;
+    /** 系统声音 */
     public static final int KIND_SYSTEM_AUDIO = 1;
+    /** 被帮助方麦克风 */
     public static final int KIND_HOST_MIC = 2;
+    /** 协助方麦克风 */
     public static final int KIND_GUEST_MIC = 3;
+    /** H.264 画面 */
+    public static final int KIND_H264 = 4;
 
     private Frames() {}
 
-    /** 一帧画面。 */
+    /** 一帧 JPEG 画面（不带序号，兼容旧版本）。 */
     public static byte[] video(int realW, int realH, byte[] jpg) {
-        return frame("{\"M\":[" + realW + "," + realH + "],\"A\":0,\"K\":" + KIND_FRAME + "}", jpg);
+        return video(realW, realH, 0, 0, jpg);
+    }
+
+    /**
+     * 一帧 JPEG 画面，带帧序号和发送时刻。
+     *
+     * N/T 是这一版新加的：接收端显示后会把 N 回传，发送端据此算「发出到显示」
+     * 的真实耗时，用来判断是不是在持续积压。旧版本收到多出来的字段不受影响，
+     * 只是不会回传，所以加字段是向后兼容的。
+     */
+    public static byte[] video(int realW, int realH, int seq, long tsMs, byte[] jpg) {
+        return frame("{\"M\":[" + realW + "," + realH + "],\"A\":0,\"K\":" + KIND_FRAME
+                + ",\"N\":" + seq + ",\"T\":" + tsMs + "}", jpg);
+    }
+
+    /**
+     * 一帧 H.264 数据。
+     *
+     * @param realW   对方屏幕真实宽度（触摸坐标换算用，不是编码尺寸）
+     * @param realH   对方屏幕真实高度
+     * @param seq     帧序号，从 1 开始连续递增；解码端靠它发现丢包
+     * @param tsMs    编码完成的时刻（发送端本地时钟，毫秒）
+     * @param keyFrame 是否关键帧（IDR）。恢复时必须从关键帧开始
+     * @param config  是否是编码器配置数据（SPS/PPS）。必须是解码器启动前第一包
+     * @param data    Annex-B 格式的 H.264 数据
+     */
+    public static byte[] h264(int realW, int realH, int seq, long tsMs,
+                              boolean keyFrame, boolean config, byte[] data) {
+        return frame("{\"K\":" + KIND_H264
+                + ",\"M\":[" + realW + "," + realH + "]"
+                + ",\"N\":" + seq
+                + ",\"T\":" + tsMs
+                + ",\"I\":" + (keyFrame ? 1 : 0)
+                + ",\"C\":" + (config ? 1 : 0) + "}", data);
     }
 
     /**
@@ -57,5 +101,15 @@ public final class Frames {
         } catch (Throwable t) {
             return payload;
         }
+    }
+
+    /** 这个 K 是不是画面（JPEG 或 H.264）。 */
+    public static boolean isVideo(int kind) {
+        return kind == KIND_FRAME || kind == KIND_H264;
+    }
+
+    /** 这个 K 是不是声音。 */
+    public static boolean isAudio(int kind) {
+        return kind == KIND_SYSTEM_AUDIO || kind == KIND_HOST_MIC || kind == KIND_GUEST_MIC;
     }
 }
