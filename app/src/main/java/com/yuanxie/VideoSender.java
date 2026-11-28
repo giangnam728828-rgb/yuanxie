@@ -214,17 +214,15 @@ public final class VideoSender {
                     droppedFrames++;
                     dropped = true;
                 } else {
-                    waiting.addLast(new Frame(packet, keyFrame, false, seq));
-                    waitingBytes += packet.length;
-                    lastAcceptedSeq = seq;
                     if (h264 && keyFrame && syncState == SyncState.WAIT_IDR) {
                         // 新 IDR 到达：清掉旧参考链残留（配置包保留在单独通道）。
                         clearWaitingLocked();
-                        waiting.addLast(new Frame(packet, keyFrame, false, seq));
-                        waitingBytes += packet.length;
                         syncState = SyncState.STREAMING;
                         startStreaming = true;
                     }
+                    waiting.addLast(new Frame(packet, keyFrame, false, seq));
+                    waitingBytes += packet.length;
+                    lastAcceptedSeq = seq;
                     lock.notifyAll();
                 }
             }
@@ -345,12 +343,15 @@ public final class VideoSender {
                     dropInFlight("disconnected after pace", true);
                     continue;
                 }
+                boolean maySend;
                 synchronized (lock) {
-                    if (h264 && !f.config && syncState == SyncState.WAIT_CONFIG) {
-                        // 状态在等待期间被重置，这一帧不能发
-                    } else {
-                        ok = transport.send(f.packet);
-                    }
+                    // 状态在等待期间可能被重置：WAIT_CONFIG 下普通帧不能发
+                    maySend = !(h264 && !f.config && syncState == SyncState.WAIT_CONFIG);
+                }
+                if (maySend) {
+                    // 发送期间不持锁：慢链路不能把生产者（offer/统计）一起卡住，
+                    // inFlight 由发送线程独占，producer 不会淘汰它。
+                    ok = transport.send(f.packet);
                 }
             } catch (Throwable t) {
                 ok = false;
@@ -417,7 +418,8 @@ public final class VideoSender {
     private void pace(int bytes) {
         int rate = effectiveRate();
         if (rate <= 0) return;
-        double maxTokens = rate * MAX_BURST_MS / 1000.0;
+        // 桶容量必须至少装得下一帧：否则低速率下令牌永远攒不够，会死等。
+        double maxTokens = Math.max(rate * MAX_BURST_MS / 1000.0, bytes);
         while (running) {
             long now = System.nanoTime();
             long dt = now - refillNanos;
