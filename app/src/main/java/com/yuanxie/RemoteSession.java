@@ -6,10 +6,15 @@ import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.Matrix;
+import android.graphics.RectF;
 import android.graphics.SurfaceTexture;
 import android.os.Bundle;
+import android.util.Log;
 import android.view.MotionEvent;
 import android.view.TextureView;
+import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
@@ -55,6 +60,12 @@ public class RemoteSession extends android.app.Activity {
     private int frameW = 0, frameH = 0;   // 对方屏幕真实尺寸
     /** 对方编码尺寸（H.264 解码器按这个开） */
     private int encW = 0, encH = 0;
+    /** 当前实际显示内容的像素尺寸：H.264 用编码尺寸，JPEG 用 Bitmap 尺寸。 */
+    private int contentW = 0, contentH = 0;
+    /** 内容在容器中的 FIT_CENTER 矩形；触控映射和诊断都使用这一份状态。 */
+    private final RectF contentRect = new RectF();
+    private final Matrix displayMatrix = new Matrix();
+    private String lastGeometryLog = "";
     /** H.264 解码器；只在对方切到 H.264 时创建 */
     private volatile VideoDecoder h264;
     /** 当前画面是不是 H.264 */
@@ -151,7 +162,8 @@ public class RemoteSession extends android.app.Activity {
         // FIT_CENTER：等比缩放居中，两侧可能留黑边，和下面的坐标换算一致
         screen.setScaleType(ImageView.ScaleType.FIT_CENTER);
         screen.setAdjustViewBounds(false);
-        root.addView(screen, new FrameLayout.LayoutParams(-1, -1));
+        root.addView(screen, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         screen.setOnTouchListener(this::onTouch);
 
         // H.264 画面直接渲染到这块 TextureView 上，两种画面同一套坐标换算
@@ -159,11 +171,13 @@ public class RemoteSession extends android.app.Activity {
         texture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override public void onSurfaceTextureAvailable(SurfaceTexture st, int w, int h) {
                 applyDecoderSurfaceSize(st);
+                applyDisplayGeometry();
                 ensureDecoder();
             }
 
             @Override public void onSurfaceTextureSizeChanged(SurfaceTexture st, int w, int h) {
                 applyDecoderSurfaceSize(st);
+                applyDisplayGeometry();
             }
 
             @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
@@ -178,7 +192,8 @@ public class RemoteSession extends android.app.Activity {
         });
         texture.setVisibility(android.view.View.GONE);
         texture.setOnTouchListener(this::onTouch);
-        root.addView(texture, new FrameLayout.LayoutParams(-1, -1));
+        root.addView(texture, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         // 连接中的提示：放在画面正中，带一层半透明底，读得清
         tip = Ui.label(this, "正在连接 " + room + " …", 14, ON_DARK, false);
@@ -255,6 +270,10 @@ public class RemoteSession extends android.app.Activity {
         bl.setMargins(m, 0, m, Ui.dp(this, 24));
         root.addView(bottomBar, bl);
 
+        // 容器尺寸只由布局系统决定；每次真实布局完成后重算内容 Matrix。
+        root.addOnLayoutChangeListener((v, left, top, right, bottom,
+                                        oldLeft, oldTop, oldRight, oldBottom) ->
+                applyDisplayGeometry());
         setContentView(root);
     }
 
@@ -427,19 +446,26 @@ public class RemoteSession extends android.app.Activity {
                     } catch (Throwable ignored) {}
                 } else if ("videoMode".equals(t)) {
                     boolean toH264 = "h264".equals(obj.optString("mode", ""));
+                    int w = obj.optInt("w", 0), h = obj.optInt("h", 0);
                     int w2 = obj.optInt("w2", 0), h2 = obj.optInt("h2", 0);
+                    if (w > 0 && h > 0) { frameW = w; frameH = h; }
                     if (w2 > 0 && h2 > 0) { encW = w2; encH = h2; }
-                    if (toH264) {
-                        runOnUiThread(() -> {
+                    if (toH264 && encW > 0 && encH > 0) {
+                        contentW = encW;
+                        contentH = encH;
+                    }
+                    runOnUiThread(() -> {
+                        if (toH264) {
                             if (texture != null && texture.isAvailable()) {
                                 applyDecoderSurfaceSize(texture.getSurfaceTexture());
                                 ensureDecoder();
                             }
                             if (tip != null) setTip("");
-                        });
-                    } else {
-                        releaseDecoder();
-                    }
+                        } else {
+                            releaseDecoder();
+                        }
+                        applyDisplayGeometry();
+                    });
                 } else if ("peer".equals(t)) {
                     boolean online = obj.optBoolean("online", false);
                     String why = obj.optString("reason", "");
@@ -538,9 +564,12 @@ public class RemoteSession extends android.app.Activity {
                 frameH = m.getInt(1);
             }
             int w2 = meta.optInt("w2", 0), h2 = meta.optInt("h2", 0);
-            if (w2 > 0 && h2 > 0) { encW = w2; encH = h2; }
+            if (w2 > 0 && h2 > 0) {
+                encW = w2; encH = h2;
+                if (usingH264) { contentW = w2; contentH = h2; }
+            }
             lastIsAppFrame = meta.optInt("A", 0) == 1;
-            if (usingH264) runOnUiThread(this::applyTextureAspect);
+            if (usingH264) runOnUiThread(this::applyDisplayGeometry);
         } catch (Exception ignored) {}
     }
 
@@ -549,6 +578,20 @@ public class RemoteSession extends android.app.Activity {
     /** 收到一帧 H.264：配置包先存着，画面帧直接喂解码器。 */
     public void onH264(JSONObject meta, byte[] payload) {
         if (payload == null || payload.length == 0) return;
+        if (meta != null) {
+            org.json.JSONArray m = meta.optJSONArray("M");
+            if (m != null && m.length() == 2) {
+                frameW = m.getInt(0);
+                frameH = m.getInt(1);
+            }
+            int w2 = meta.optInt("w2", 0), h2 = meta.optInt("h2", 0);
+            if (w2 > 0 && h2 > 0) {
+                encW = w2; encH = h2;
+                contentW = w2; contentH = h2;
+            } else if (encW > 0 && encH > 0) {
+                contentW = encW; contentH = encH;
+            }
+        }
         boolean config = meta != null && meta.optInt("C", 0) == 1;
         boolean key = meta != null && meta.optInt("I", 0) == 1;
         int seq = meta == null ? 0 : meta.optInt("N", 0);
@@ -562,9 +605,11 @@ public class RemoteSession extends android.app.Activity {
             // 已经有解码器还在跑，说明是中途重建：让它从新的关键帧重新开始。
             // 刚创建解码器的话不用催，对方本来就会从关键帧起送。
             if (hadDecoder) requestKeyframe();
+            runOnUiThread(this::applyDisplayGeometry);
             return;
         }
         ensureDecoder();
+        runOnUiThread(this::applyDisplayGeometry);
         VideoDecoder d = h264;
         if (d != null && d.isRunning()) {
             d.feed(payload, key, seq, ptsUs);
@@ -628,7 +673,7 @@ public class RemoteSession extends android.app.Activity {
                     screen.setImageDrawable(null);
                 }
                 releaseShowingBitmap();
-                applyTextureAspect();
+                applyDisplayGeometry();
             });
         }
         setTip("");
@@ -645,18 +690,61 @@ public class RemoteSession extends android.app.Activity {
         }
     }
 
-    /** 等比居中：TextureView 按码流宽高比铺开，和 ImageView 的 FIT_CENTER 一致。 */
-    private void applyTextureAspect() {
-        if (root == null || texture == null) return;
+    /**
+     * 容器始终 MATCH_PARENT；这里只计算内容 FIT_CENTER 矩形并设置 TextureView Matrix。
+     * JPEG 由 ImageView 的 FIT_CENTER 显示，但触控和诊断共用同一个 contentRect。
+     */
+    private void applyDisplayGeometry() {
+        if (root == null || texture == null || screen == null) return;
         int vw = root.getWidth(), vh = root.getHeight();
-        int dw = frameW, dh = frameH;
-        if (vw <= 0 || vh <= 0 || dw <= 0 || dh <= 0) return;
-        float s = Math.min(vw / (float) dw, vh / (float) dh);
-        int w = Math.max(1, Math.round(dw * s));
-        int h = Math.max(1, Math.round(dh * s));
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, h);
-        lp.gravity = android.view.Gravity.CENTER;
-        texture.setLayoutParams(lp);
+        if (vw <= 0 || vh <= 0) return;
+
+        int dw = contentW > 0 && contentH > 0 ? contentW : frameW;
+        int dh = contentW > 0 && contentH > 0 ? contentH : frameH;
+        if (dw <= 0 || dh <= 0) {
+            dw = encW > 0 ? encW : frameW;
+            dh = encH > 0 ? encH : frameH;
+        }
+        if (dw <= 0 || dh <= 0) return;
+
+        DisplayGeometry.Rect r = DisplayGeometry.fitCenter(vw, vh, dw, dh);
+        contentRect.set(r.left, r.top, r.right, r.bottom);
+
+        if (usingH264 && texture.isAvailable() && contentW > 0 && contentH > 0) {
+            RectF src = new RectF(0f, 0f, contentW, contentH);
+            displayMatrix.reset();
+            displayMatrix.setRectToRect(src, contentRect, Matrix.ScaleToFit.FILL);
+            texture.setTransform(displayMatrix);
+        } else {
+            displayMatrix.reset();
+        }
+
+        int[] location = new int[2];
+        texture.getLocationOnScreen(location);
+        boolean textureFull = DisplayGeometry.isFullContainer(
+                texture.getWidth(), texture.getHeight(), vw, vh);
+        boolean imageFull = DisplayGeometry.isFullContainer(
+                screen.getWidth(), screen.getHeight(), vw, vh);
+        float[] mv = new float[9];
+        displayMatrix.getValues(mv);
+        String geometry = "root=" + vw + "x" + vh
+                + " image=" + screen.getWidth() + "x" + screen.getHeight()
+                + " texture=" + texture.getWidth() + "x" + texture.getHeight()
+                + " textureScreen=" + location[0] + "," + location[1]
+                + " remote=" + frameW + "x" + frameH
+                + " encoded=" + encW + "x" + encH
+                + " content=" + contentW + "x" + contentH
+                + " rect=" + contentRect.left + "," + contentRect.top
+                + "," + contentRect.right + "," + contentRect.bottom
+                + " matrix=" + java.util.Arrays.toString(mv)
+                + " fullContainer=" + textureFull + "/" + imageFull;
+        if (!geometry.equals(lastGeometryLog)) {
+            lastGeometryLog = geometry;
+            Log.i("yuanxie", "displayGeometry " + geometry);
+            if (!textureFull || !imageFull) {
+                Log.w("yuanxie", "displayGeometry container mismatch; video views must remain MATCH_PARENT");
+            }
+        }
     }
 
     /** 请对方立刻补一个关键帧（丢帧或解码器重建后必须）。 */
@@ -761,7 +849,10 @@ public class RemoteSession extends android.app.Activity {
             }
             Bitmap old = showing;
             showing = bmp;
+            contentW = bmp.getWidth();
+            contentH = bmp.getHeight();
             screen.setImageBitmap(bmp);
+            applyDisplayGeometry();
             // 旧帧不再被显示，留着给解码线程当 inBitmap 复用，而不是直接回收
             if (old != null && old != bmp && !old.isRecycled()) {
                 if (reusable == null) reusable = old;
@@ -777,6 +868,8 @@ public class RemoteSession extends android.app.Activity {
         if (signal == null) return true;
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
+                // 黑色留边不属于远端屏幕，按下时直接拒绝，不能创建手势。
+                if (norm(e.getX(), e.getY()) == null) return true;
                 downX = lastX = e.getX();
                 downY = lastY = e.getY();
                 downT = System.currentTimeMillis();
@@ -846,7 +939,8 @@ public class RemoteSession extends android.app.Activity {
 
     private void sendTouch(String type, float x, float y) {
         try {
-            float[] a = norm(x, y);
+            // DOWN 必须落在内容区；已经成立的手势滑出黑边时钳制到边缘，保证 UP 能到达。
+            float[] a = "touchDown".equals(type) ? norm(x, y) : normClamped(x, y);
             if (a == null) return;
             JSONObject o = new JSONObject();
             o.put("type", type);
@@ -880,22 +974,20 @@ public class RemoteSession extends android.app.Activity {
         } catch (Exception ignored) {}
     }
 
-    /** 视图坐标 → 画面内 0~1 比例 */
+    /** 视图坐标 → 画面内 0~1 比例；黑色留边返回 null。 */
     private float[] norm(float x, float y) {
-        // 画面可能显示在 ImageView（JPEG）或 TextureView（H.264），
-        // 两者都是等比居中，坐标换算用同一个公式，取当前可见的那个的尺寸。
-        android.view.View view = usingH264 ? texture : screen;
-        if (view == null) return null;
-        int dw = frameW, dh = frameH;
-        if (dw <= 0 || dh <= 0) return null;
-        float vw = view.getWidth(), vh = view.getHeight();
-        if (vw <= 0 || vh <= 0) return null;
-        float s = Math.min(vw / dw, vh / dh);
-        float sw = dw * s, sh = dh * s;
-        float ox = (vw - sw) / 2f, oy = (vh - sh) / 2f;
-        float nx = (x - ox) / sw, ny = (y - oy) / sh;
-        if (nx < -0.02 || nx > 1.02 || ny < -0.02 || ny > 1.02) return null;
-        return new float[]{Math.max(0f, Math.min(1f, nx)), Math.max(0f, Math.min(1f, ny))};
+        if (frameW <= 0 || frameH <= 0 || contentRect.isEmpty()) return null;
+        DisplayGeometry.Rect r = new DisplayGeometry.Rect(
+                contentRect.left, contentRect.top, contentRect.right, contentRect.bottom);
+        return DisplayGeometry.normalize(x, y, r, false);
+    }
+
+    /** 已按下的手势允许钳制到内容边缘，避免滑出黑边后无法结束远端手势。 */
+    private float[] normClamped(float x, float y) {
+        if (frameW <= 0 || frameH <= 0 || contentRect.isEmpty()) return null;
+        DisplayGeometry.Rect r = new DisplayGeometry.Rect(
+                contentRect.left, contentRect.top, contentRect.right, contentRect.bottom);
+        return DisplayGeometry.normalize(x, y, r, true);
     }
 
     // ---------- 生命周期 ----------
@@ -906,8 +998,9 @@ public class RemoteSession extends android.app.Activity {
 
     @Override public void onConfigurationChanged(Configuration c) {
         super.onConfigurationChanged(c);
-        // 旋转时不重建界面，避免连接被断开；只把画面的等比居中重新算一遍
-        ui.postDelayed(this::applyTextureAspect, 120);
+        // 旋转时不重建界面，避免连接被断开；真实布局完成后由 layout listener 重算。
+        root.requestLayout();
+        applyDisplayGeometry();
     }
 
     @Override protected void onDestroy() {
