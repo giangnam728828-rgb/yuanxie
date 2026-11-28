@@ -1,0 +1,41 @@
+name: Push v4 branches
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: write
+jobs:
+  push:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fix/fullscreen-lowlatency
+          fetch-depth: 0
+      - name: Apply v4 patch -> fix/video-quality-latency-v4
+        run: |
+          set -e
+          curl -fsSL -o /tmp/v4.patch https://h.uguu.se/TUeikqtzVjnb.patch
+          wc -c /tmp/v4.patch
+          git apply --check /tmp/v4.patch
+          git apply --index /tmp/v4.patch
+          git config user.name "yuanxie-bot"
+          git config user.email "bot@yuanxie.local"
+          git commit -m "v4 画质/延迟优化：1600均衡档、动态帧上限、低频补帧、帧显示确认RTT与Ping RTT"
+          git push origin HEAD:fix/video-quality-latency-v4
+      - name: Create experiment/h264-stream (independent, JPEG default)
+        run: |
+          set -e
+          git checkout -B experiment/h264-stream
+          curl -fsSL -o /tmp/exp.patch https://d.uguu.se/fESbvcsxHTSK.patch
+          git apply --check /tmp/exp.patch
+          git apply --index /tmp/exp.patch
+          git commit -m "F: H.264 独立实验分支说明（默认仍 JPEG，不合并）"
+          git push origin HEAD:experiment/h264-stream
+      - name: Trigger v4 build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -sS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/build.yml/dispatches" \
+            -d '{"ref":"fix/video-quality-latency-v4"}'
