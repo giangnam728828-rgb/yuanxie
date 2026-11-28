@@ -144,9 +144,9 @@ public class VideoEncoder {
             if (caps == null) return false;
             MediaCodecInfo.VideoCapabilities vc = caps.getVideoCapabilities();
             if (vc == null) return false;
-            if (!vc.areSizeSupported(w, h)) return false;
-            android.util.Range<Integer> rates = vc.getSupportedFrameRatesFor(w, h);
-            if (rates == null || !rates.contains(Math.max(1, fps))) return false;
+            if (!vc.isSizeSupported(w, h)) return false;
+            android.util.Range<Double> rates = vc.getSupportedFrameRatesFor(w, h);
+            if (rates == null || !rates.contains((double) Math.max(1, fps))) return false;
             android.util.Range<Integer> br = vc.getBitrateRange();
             if (br == null || !br.contains(Math.max(64 * 1024, bitrate))) return false;
             return true;
