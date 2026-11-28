@@ -4,16 +4,22 @@ import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
 import android.content.Context;
 import android.graphics.Path;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.DisplayMetrics;
 import android.view.accessibility.AccessibilityEvent;
 
 import org.json.JSONObject;
 
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
 /**
  * 被帮助方：把协助者的点击/滑动注入到自己屏幕。
  *
- * 坐标约定：协助方传 0~1 的比例，这里乘上本机真实分辨率和显示区域，
- * 这样不管两边屏幕比例差多少，点到的位置都对得上。
+ * 连续触控用一条可继续的 StrokeDescription，在单线程执行器里串行派发；
+ * DOWN 开始手势、MOVE 只保留最新位置、UP 用最后一次 continueStroke 释放手指，
+ * CANCEL/断线/超时都会安全释放。Tap/long/swipe 老协议保持原样。
  */
 public class ControlService extends AccessibilityService {
 
@@ -21,6 +27,29 @@ public class ControlService extends AccessibilityService {
 
     private int screenW, screenH;
     private int areaLeft, areaTop, areaW, areaH;
+
+    /** 所有手势分段派发都在这一条线程上排队，上一段没回调不会提交下一段。 */
+    private final ExecutorService dispatcher = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "yx-gesture");
+        t.setDaemon(true);
+        return t;
+    });
+    private final Handler main = new Handler(Looper.getMainLooper());
+
+    private static final long IDLE_RELEASE_MS = 1500L;
+    private static final long MAX_GESTURE_MS = 30_000L;
+    private static final long SEGMENT_MS = 20L;
+
+    private final Object lock = new Object();
+    private String activeId;
+    private GestureDescription.StrokeDescription stroke;
+    private float lastX, lastY;
+    private float pendingX, pendingY;
+    private boolean hasPending, pendingUp, busy, live, forceEnd, first;
+    private long gestureStartAt, lastEventAt;
+
+    private final Runnable safetyRelease = () -> enqueueRelease("idle timeout");
+    private final Runnable maxAgeRelease = () -> enqueueRelease("gesture timeout");
 
     @Override protected void onServiceConnected() {
         super.onServiceConnected();
@@ -32,12 +61,9 @@ public class ControlService extends AccessibilityService {
         DisplayMetrics dm = getResources().getDisplayMetrics();
         screenW = dm.widthPixels;
         screenH = dm.heightPixels;
-
-        // 无障碍服务拿到的可用区域（去掉状态栏/导航栏）
         try {
-            android.view.WindowManager wm = (android.view.WindowManager) getSystemService(Context.WINDOW_SERVICE);
-            android.graphics.Rect r = new android.graphics.Rect();
-            wm.getDefaultDisplay().getRectSize(r);
+            android.view.WindowManager wm =
+                    (android.view.WindowManager) getSystemService(Context.WINDOW_SERVICE);
             android.util.DisplayMetrics real = new android.util.DisplayMetrics();
             wm.getDefaultDisplay().getRealMetrics(real);
             areaW = real.widthPixels;
@@ -54,22 +80,26 @@ public class ControlService extends AccessibilityService {
 
     @Override public void onAccessibilityEvent(AccessibilityEvent e) {}
 
-    @Override public void onInterrupt() {}
+    @Override public void onInterrupt() { releaseAll("service interrupted"); }
 
     @Override public void onDestroy() {
+        releaseAll("service destroyed");
         instance = null;
+        main.removeCallbacksAndMessages(null);
+        dispatcher.shutdownNow();
         super.onDestroy();
     }
 
     public static boolean isReady() { return instance != null; }
 
-    /**
-     * App 内部画面（用户自己作为被帮助方看协助者操作自己 App 时的场景）
-     * 坐标已经是整屏比例，直接换算。
-     */
     public static void runScreenSpace(Context ctx, JSONObject cmd, boolean swipe) {
         ControlService s = instance;
         if (s == null) return;
+        String type = cmd.optString("type", "");
+        if (type.startsWith("touch")) {
+            s.handleLive(cmd, false);
+            return;
+        }
         s.refreshMetrics();
         try {
             int rw = s.areaW, rh = s.areaH;
@@ -77,50 +107,45 @@ public class ControlService extends AccessibilityService {
             float y = (float) (cmd.optDouble("y", 0) * rh);
             float x2 = (float) (cmd.optDouble("x2", 0) * rw);
             float y2 = (float) (cmd.optDouble("y2", 0) * rh);
-
             boolean isSwipe = swipe || cmd.has("x2") || cmd.has("y2");
             Path path = new Path();
             path.moveTo(x, y);
             long dur = isSwipe ? Math.max(120, (long) cmd.optDouble("ms", 250)) : 40;
             if (isSwipe) path.lineTo(x2, y2);
-
             GestureDescription.Builder b = new GestureDescription.Builder();
             b.addStroke(new GestureDescription.StrokeDescription(path, 0, dur));
             s.dispatchGesture(b.build(), null, null);
         } catch (Throwable ignored) {}
     }
 
-    /** 全局返回 */
     public static void pressBack() {
         ControlService s = instance;
         if (s != null) s.performGlobalAction(GLOBAL_ACTION_BACK);
     }
 
-    /** 帮助方发来的动作：tap / swipe / long */
+    /** 兼容老协议的 tap / long / swipe（整段执行，不参与连续手势）。 */
     public static void run(Context ctx, JSONObject cmd) {
         ControlService s = instance;
         if (s == null) return;
+        String type = cmd.optString("type", "tap");
+        if (type.startsWith("touch")) {
+            s.handleLive(cmd, true);
+            return;
+        }
         s.refreshMetrics();
-
         try {
-            String type = cmd.optString("type", "tap");
             float nx = (float) cmd.optDouble("x", 0);
             float ny = (float) cmd.optDouble("y", 0);
-
-            float px = s.areaLeft + nx * s.areaW;
-            float py = s.areaTop + ny * s.areaH;
-            px = Math.max(1, Math.min(s.areaW - 1, px));
-            py = Math.max(1, Math.min(s.areaH - 1, py));
-
+            float px = clamp(s.areaLeft + nx * s.areaW, 1, s.areaW - 1);
+            float py = clamp(s.areaTop + ny * s.areaH, 1, s.areaH - 1);
             Path path = new Path();
             path.moveTo(px, py);
-
             long duration;
             if ("swipe".equals(type)) {
                 float nx2 = (float) cmd.optDouble("x2", nx);
                 float ny2 = (float) cmd.optDouble("y2", ny);
-                float px2 = Math.max(1, Math.min(s.areaW - 1, s.areaLeft + nx2 * s.areaW));
-                float py2 = Math.max(1, Math.min(s.areaH - 1, s.areaTop + ny2 * s.areaH));
+                float px2 = clamp(s.areaLeft + nx2 * s.areaW, 1, s.areaW - 1);
+                float py2 = clamp(s.areaTop + ny2 * s.areaH, 1, s.areaH - 1);
                 path.lineTo(px2, py2);
                 duration = (long) Math.max(120, cmd.optDouble("ms", 300));
             } else if ("long".equals(type)) {
@@ -128,10 +153,231 @@ public class ControlService extends AccessibilityService {
             } else {
                 duration = 40;
             }
-
             GestureDescription.Builder b = new GestureDescription.Builder();
             b.addStroke(new GestureDescription.StrokeDescription(path, 0, duration));
             s.dispatchGesture(b.build(), null, null);
         } catch (Throwable ignored) {}
+    }
+
+    private static float clamp(float v, float lo, float hi) {
+        return Math.max(lo, Math.min(hi, v));
+    }
+
+    /** 收到 touchDown/touchMove/touchUp/touchCancel。appSpace=true 表示整屏坐标。 */
+    private void handleLive(JSONObject cmd, boolean appSpace) {
+        refreshMetrics();
+        String type = cmd.optString("type", "");
+        String id = cmd.optString("gestureId", "");
+        if (id.isEmpty()) return;
+        float nx = (float) cmd.optDouble("x", 0);
+        float ny = (float) cmd.optDouble("y", 0);
+        float x = clamp(areaLeft + nx * areaW, 1, areaW - 1);
+        float y = clamp(areaTop + ny * areaH, 1, areaH - 1);
+        long now = System.currentTimeMillis();
+
+        main.removeCallbacks(safetyRelease);
+        main.removeCallbacks(maxAgeRelease);
+
+        synchronized (lock) {
+            if ("touchDown".equals(type)) {
+                endCurrentLocked("new down");
+                activeId = id;
+                live = true;
+                first = true;
+                stroke = null;
+                busy = false;
+                forceEnd = false;
+                hasPending = true;
+                pendingUp = false;
+                pendingX = lastX = x;
+                pendingY = lastY = y;
+                gestureStartAt = lastEventAt = now;
+            } else if ("touchMove".equals(type)) {
+                if (!live || (activeId != null && !activeId.equals(id))) return;
+                pendingX = x;
+                pendingY = y;
+                hasPending = true;
+                lastEventAt = now;
+            } else if ("touchUp".equals(type)) {
+                if (!live || (activeId != null && !activeId.equals(id))) return;
+                pendingX = x;
+                pendingY = y;
+                hasPending = true;
+                pendingUp = true;
+                lastEventAt = now;
+            } else if ("touchCancel".equals(type)) {
+                endCurrentLocked("cancel");
+                return;
+            } else {
+                return;
+            }
+        }
+
+        if ("touchDown".equals(type)) {
+            main.postDelayed(maxAgeRelease, MAX_GESTURE_MS);
+        }
+        main.postDelayed(safetyRelease, IDLE_RELEASE_MS);
+        dispatcher.execute(this::pump);
+    }
+
+    private void endCurrentLocked(String why) {
+        if (live && stroke != null && busy) {
+            forceEnd = true;
+            return;
+        }
+        if (live && stroke != null && !busy) {
+            dispatchReleaseLocked(why);
+        }
+        activeId = null;
+        stroke = null;
+        live = false;
+        busy = false;
+        first = false;
+        forceEnd = false;
+        hasPending = false;
+        pendingUp = false;
+        main.removeCallbacks(safetyRelease);
+        main.removeCallbacks(maxAgeRelease);
+    }
+
+    /** 单线程里检查是否可以派发下一段。MOVE 在等待期间只保留最新坐标。 */
+    private void pump() {
+        float sx = 0, sy = 0, ex = 0, ey = 0;
+        boolean up = false, begin = false;
+        GestureDescription.StrokeDescription prev = null;
+        synchronized (lock) {
+            if (!live || busy) return;
+            if (forceEnd) {
+                busy = true;
+                forceEnd = false;
+                up = true;
+                sx = sy = 0;
+                ex = lastX;
+                ey = lastY;
+                prev = stroke;
+            } else {
+                if (!hasPending || stroke == null && !first) return;
+                sx = first ? pendingX : lastX;
+                sy = first ? pendingY : lastY;
+                ex = pendingX;
+                ey = pendingY;
+                up = pendingUp;
+                begin = first;
+                prev = first ? null : stroke;
+                hasPending = false;
+                pendingUp = false;
+                first = false;
+                busy = true;
+            }
+        }
+        if (forceEndGlobal()) return;
+        dispatchSegment(prev, sx, sy, ex, ey, begin, up);
+    }
+
+    private boolean forceEndGlobal() {
+        synchronized (lock) { return !live && stroke == null; }
+    }
+
+    private void dispatchSegment(GestureDescription.StrokeDescription prev,
+                                 float sx, float sy, float ex, float ey,
+                                 boolean begin, boolean up) {
+        try {
+            // 零长度路径某些系统不接受，补一个极小位移
+            if (Math.abs(ex - sx) < 0.1f && Math.abs(ey - sy) < 0.1f) {
+                ey = sy + (up ? 0.6f : 0.3f);
+            }
+            Path path = new Path();
+            path.moveTo(sx, sy);
+            path.lineTo(ex, ey);
+            GestureDescription.StrokeDescription next;
+            if (begin) {
+                next = new GestureDescription.StrokeDescription(path, 0, SEGMENT_MS, true);
+            } else {
+                next = prev.continueStroke(path, 0, SEGMENT_MS, !up);
+            }
+            final boolean willContinue = !up;
+            boolean ok = dispatchGesture(new GestureDescription.Builder().addStroke(next).build(),
+                    new GestureResultCallback() {
+                        @Override public void onCompleted(GestureDescription d) {
+                            onSegmentDone(next, ex, ey, willContinue, true);
+                        }
+                        @Override public void onCancelled(GestureDescription d) {
+                            onSegmentDone(next, ex, ey, willContinue, false);
+                        }
+                    }, null);
+            if (!ok) onSegmentDone(next, ex, ey, willContinue, false);
+        } catch (Throwable t) {
+            synchronized (lock) {
+                busy = false;
+                activeId = null;
+                stroke = null;
+                live = false;
+            }
+        }
+    }
+
+    private void onSegmentDone(GestureDescription.StrokeDescription next,
+                               float x, float y, boolean willContinue, boolean ok) {
+        boolean again = false;
+        synchronized (lock) {
+            busy = false;
+            if (!ok || !live) {
+                activeId = null;
+                stroke = null;
+                live = false;
+                forceEnd = false;
+                hasPending = false;
+                return;
+            }
+            stroke = next;
+            lastX = x;
+            lastY = y;
+            if (!willContinue) {
+                activeId = null;
+                stroke = null;
+                live = false;
+                forceEnd = false;
+                hasPending = false;
+                return;
+            }
+            if (forceEnd) {
+                forceEnd = false;
+                hasPending = true;
+                pendingX = x;
+                pendingY = y;
+                pendingUp = true;
+            }
+            again = hasPending;
+        }
+        if (again) dispatcher.execute(this::pump);
+    }
+
+    private void dispatchReleaseLocked(String why) {
+        try {
+            if (stroke == null) return;
+            Path path = new Path();
+            path.moveTo(lastX, lastY);
+            path.lineTo(lastX, lastY + 0.6f);
+            GestureDescription.StrokeDescription end =
+                    stroke.continueStroke(path, 0, SEGMENT_MS, false);
+            dispatchGesture(new GestureDescription.Builder().addStroke(end).build(), null, null);
+        } catch (Throwable ignored) {
+            // 状态已清，系统超时也会释放
+        }
+    }
+
+    /** 断线、服务停止、超时都走这里，保证远端手指释放。 */
+    public static void releaseAll(String why) {
+        ControlService s = instance;
+        if (s == null) return;
+        synchronized (s.lock) {
+            s.endCurrentLocked(why);
+        }
+    }
+
+    private void enqueueRelease(String why) {
+        dispatcher.execute(() -> {
+            synchronized (lock) { endCurrentLocked(why); }
+        });
     }
 }
