@@ -560,8 +560,8 @@ public class RemoteSession extends android.app.Activity {
         try {
             org.json.JSONArray m = meta.optJSONArray("M");
             if (m != null && m.length() == 2) {
-                frameW = m.getInt(0);
-                frameH = m.getInt(1);
+                frameW = m.optInt(0);
+                frameH = m.optInt(1);
             }
             int w2 = meta.optInt("w2", 0), h2 = meta.optInt("h2", 0);
             if (w2 > 0 && h2 > 0) {
@@ -581,8 +581,8 @@ public class RemoteSession extends android.app.Activity {
         if (meta != null) {
             org.json.JSONArray m = meta.optJSONArray("M");
             if (m != null && m.length() == 2) {
-                frameW = m.getInt(0);
-                frameH = m.getInt(1);
+                frameW = m.optInt(0);
+                frameH = m.optInt(1);
             }
             int w2 = meta.optInt("w2", 0), h2 = meta.optInt("h2", 0);
             if (w2 > 0 && h2 > 0) {
