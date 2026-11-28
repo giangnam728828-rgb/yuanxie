@@ -64,10 +64,16 @@ public final class Frames {
      */
     public static byte[] h264(int realW, int realH, int seq, long tsMs,
                               boolean keyFrame, boolean config, byte[] data) {
+        return h264(realW, realH, seq, tsMs, 0L, keyFrame, config, data);
+    }
+
+    public static byte[] h264(int realW, int realH, int seq, long tsMs, long ptsUs,
+                              boolean keyFrame, boolean config, byte[] data) {
         return frame("{\"K\":" + KIND_H264
                 + ",\"M\":[" + realW + "," + realH + "]"
                 + ",\"N\":" + seq
                 + ",\"T\":" + tsMs
+                + ",\"P\":" + ptsUs
                 + ",\"I\":" + (keyFrame ? 1 : 0)
                 + ",\"C\":" + (config ? 1 : 0) + "}", data);
     }

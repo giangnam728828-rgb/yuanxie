@@ -63,11 +63,21 @@ public class RemoteSession extends android.app.Activity {
     private boolean lastIsAppFrame = false;
 
     private float downX, downY;
-    private long downT;
-    private boolean dragging;
-    private float lastX, lastY;
-
-    private static final float SWIPE_THRESHOLD = 24f;
+    private boolean touching;
+    private String gestureId;
+    private int gestureSeq;
+    private boolean movePending;
+    private float pendingX, pendingY;
+    private long lastMoveSentAt;
+    private final android.os.Handler touchFlush = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable flushMove = new Runnable() {
+        @Override public void run() {
+            if (!movePending || !touching) return;
+            movePending = false;
+            emitTouch("touchMove", pendingX, pendingY);
+            lastMoveSentAt = System.currentTimeMillis();
+        }
+    };
     private long lastFrameAt = 0;
     /** 播对方手机里播放的声音（视频/音乐） */
     private AudioPlay player;
@@ -529,7 +539,7 @@ public class RemoteSession extends android.app.Activity {
         ensureDecoder();
         VideoDecoder d = h264;
         if (d != null && d.isRunning()) {
-            d.feed(payload, key, seq);
+            d.feed(payload, key, seq, meta == null ? -1L : meta.optLong("P", -1L));
         } else {
             notifyFallback();
         }
@@ -737,54 +747,67 @@ public class RemoteSession extends android.app.Activity {
 
     private boolean onTouch(android.view.View v, MotionEvent e) {
         if (signal == null) return true;
-        switch (e.getActionMasked()) {
-            case MotionEvent.ACTION_DOWN:
-                downX = lastX = e.getX();
-                downY = lastY = e.getY();
-                downT = System.currentTimeMillis();
-                dragging = false;
-                return true;
-
-            case MotionEvent.ACTION_MOVE: {
-                if (Math.hypot(e.getX() - downX, e.getY() - downY) > SWIPE_THRESHOLD) dragging = true;
-                lastX = e.getX();
-                lastY = e.getY();
-                return true;
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            touching = true;
+            gestureId = Long.toHexString(System.nanoTime());
+            gestureSeq = 0;
+            movePending = false;
+            touchFlush.removeCallbacks(flushMove);
+            downX = e.getX();
+            downY = e.getY();
+            emitTouch("touchDown", e.getX(), e.getY());
+            return true;
+        }
+        if (action == MotionEvent.ACTION_MOVE) {
+            if (!touching) return true;
+            pendingX = e.getX();
+            pendingY = e.getY();
+            movePending = true;
+            long now = System.currentTimeMillis();
+            long wait = 33 - (now - lastMoveSentAt);
+            touchFlush.removeCallbacks(flushMove);
+            if (wait <= 0) flushMove.run();
+            else touchFlush.postDelayed(flushMove, wait);
+            return true;
+        }
+        if (action == MotionEvent.ACTION_UP) {
+            if (movePending) {
+                movePending = false;
+                touchFlush.removeCallbacks(flushMove);
+                emitTouch("touchMove", e.getX(), e.getY());
             }
-
-            case MotionEvent.ACTION_UP: {
-                long held = System.currentTimeMillis() - downT;
-                if (dragging) {
-                    send("swipe", downX, downY, e.getX(), e.getY(), Math.min(held, 600));
-                } else if (held > 550) {
-                    send("long", e.getX(), e.getY(), 0, 0, Math.min(held, 1500));
-                } else {
-                    send("tap", e.getX(), e.getY(), 0, 0, 0);
-                }
-                dragging = false;
-                return true;
-            }
+            emitTouch("touchUp", e.getX(), e.getY());
+            touching = false;
+            gestureId = null;
+            return true;
+        }
+        if (action == MotionEvent.ACTION_CANCEL) {
+            movePending = false;
+            touchFlush.removeCallbacks(flushMove);
+            emitTouch("touchCancel", e.getX(), e.getY());
+            touching = false;
+            gestureId = null;
+            return true;
         }
         return false;
     }
 
-    private void send(String type, float x1, float y1, float x2, float y2, long ms) {
+    private void emitTouch(String type, float x, float y) {
         try {
-            float[] a = norm(x1, y1);
-            if (a == null) return;
+            float[] a = norm(x, y);
+            if (a == null) {
+                if ("touchUp".equals(type) || "touchCancel".equals(type)) {
+                    a = new float[]{0f, 0f};
+                } else return;
+            }
             JSONObject o = new JSONObject();
             o.put("type", type);
+            o.put("gestureId", gestureId == null ? "" : gestureId);
+            o.put("sequence", ++gestureSeq);
             o.put("x", a[0]);
             o.put("y", a[1]);
-            if ("swipe".equals(type)) {
-                float[] b = norm(x2, y2);
-                if (b == null) return;
-                o.put("x2", b[0]);
-                o.put("y2", b[1]);
-                o.put("ms", Math.max(120, ms));
-            } else if ("long".equals(type)) {
-                o.put("ms", Math.max(600, ms));
-            }
+            o.put("coordinateSpace", lastIsAppFrame ? "app" : "screen");
             signal.sendTag(lastIsAppFrame ? "tapScreen" : "cmd", o);
         } catch (Exception ignored) {}
     }
@@ -822,6 +845,7 @@ public class RemoteSession extends android.app.Activity {
     @Override protected void onDestroy() {
         if (current == this) current = null;
         ui.removeCallbacksAndMessages(null);
+        touchFlush.removeCallbacksAndMessages(null);
         if (signal != null) {
             try { signal.sendTag("bye", new JSONObject()); } catch (Throwable ignored) {}
             signal.stop();

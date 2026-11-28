@@ -134,8 +134,7 @@ public class VideoEncoder {
         // 硬件优先；软件编码器只在没有硬件时才用（它比 JPEG 还费电）
         java.util.ArrayList<String> out = new java.util.ArrayList<>();
         out.addAll(hardware);
-        out.addAll(unknown);
-        out.addAll(software);
+        // 低延迟默认不静默启用软件或未知编码器，失败则由上层回退 JPEG。
         return out;
     }
 

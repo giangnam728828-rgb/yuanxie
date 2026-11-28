@@ -39,13 +39,14 @@ public final class VideoDecoder {
     }
 
     /** 待解码帧上限：解码器自己还有一组输入缓冲，这里只做很小的排队。 */
-    private static final int MAX_PENDING = 6;
+    private static final int MAX_PENDING = 2;
 
     private static final class Entry {
         final byte[] data;
         final boolean key;
         final int seq;
-        Entry(byte[] d, boolean k, int s) { data = d; key = k; seq = s; }
+        final long ptsUs;
+        Entry(byte[] d, boolean k, int s, long p) { data = d; key = k; seq = s; ptsUs = p; }
     }
 
     private final MediaCodec codec;
@@ -222,6 +223,10 @@ public final class VideoDecoder {
      * 喂一帧数据。网络线程直接调用，内部只做入队，不阻塞。
      */
     public void feed(byte[] data, boolean keyFrame, int seq) {
+        feed(data, keyFrame, seq, -1L);
+    }
+
+    public void feed(byte[] data, boolean keyFrame, int seq, long ptsUs) {
         if (!running || data == null || data.length == 0) return;
         synchronized (lock) {
             // 序号不连续 = 中间丢过帧，H.264 的参考链断了，必须等关键帧
@@ -240,7 +245,7 @@ public final class VideoDecoder {
                 droppedFrames++;
                 needKey = true;
             }
-            pending.addLast(new Entry(data, keyFrame, seq));
+            pending.addLast(new Entry(data, keyFrame, seq, ptsUs));
         }
         Handler h = handler;
         if (h != null) h.post(this::pumpInputs);
@@ -276,7 +281,7 @@ public final class VideoDecoder {
                 }
                 b.clear();
                 b.put(e.data);
-                long pts = (ptsCounter++) * 33_333L;
+                long pts = e.ptsUs >= 0 ? e.ptsUs : (ptsCounter++) * 66_666L;
                 codec.queueInputBuffer(index, 0, e.data.length, pts, 0);
                 synchronized (lock) {
                     outputSeqs.addLast(e.seq);

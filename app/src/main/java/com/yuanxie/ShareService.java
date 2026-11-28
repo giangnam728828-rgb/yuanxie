@@ -1514,7 +1514,7 @@ public class ShareService extends Service {
                 if (keyFrame) waitingKeyframe = false;
                 int seq = seqCounter.incrementAndGet();
                 statLastSeq = seq;
-                byte[] pkt = Frames.h264(realW, realH, seq, System.currentTimeMillis(),
+                byte[] pkt = Frames.h264(realW, realH, seq, System.currentTimeMillis(), ptsUs,
                         keyFrame, false, data);
                 noteSeq(seq);
                 VideoSender snd = sender;
@@ -1540,7 +1540,7 @@ public class ShareService extends Service {
         int seq = seqCounter.get();
         byte[] pkt = Frames.h264(realW, realH, seq, System.currentTimeMillis(), true, true, csd);
         VideoSender snd = sender;
-        if (snd != null) snd.offer(pkt, true, seq);
+        if (snd != null) snd.offer(pkt, true, true, seq);
         configSent = true;
         statConfigSent++;
     }
