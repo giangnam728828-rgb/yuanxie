@@ -86,7 +86,8 @@ public class VideoEncoder {
         int cw = w & ~1, ch = h & ~1;
         if (cw < 16 || ch < 16) return null;
 
-        for (String name : candidateCodecs()) {
+        for (String name : candidateCodecs(cw, ch, Math.max(1, fps),
+                Math.max(64 * 1024, bitrate))) {
             VideoEncoder enc = new VideoEncoder(name, cw, ch, Math.max(1, fps),
                     Math.max(64 * 1024, bitrate), true);
             try {
@@ -100,15 +101,13 @@ public class VideoEncoder {
     }
 
     /**
-     * 挑候选编码器：先硬件、再不确定、最后软件。
+     * 低延迟模式只接受明确标记为硬件加速的 H.264 编码器。
      *
-     * 这里只做能力筛选，不写死任何型号 —— 不同手机的硬件编码器名字差别很大，
-     * 写死一个名字等于在别的手机上直接不可用。
+     * 老版本没有 isHardwareAccelerated()，只能靠名字排除已知的软编；
+     * "unknown" 一律不静默接受，宁可回 JPEG，也不能偷偷用高负载软件 H.264。
      */
-    private static java.util.List<String> candidateCodecs() {
+    private static java.util.List<String> candidateCodecs(int w, int h, int fps, int bitrate) {
         java.util.ArrayList<String> hardware = new java.util.ArrayList<>();
-        java.util.ArrayList<String> unknown = new java.util.ArrayList<>();
-        java.util.ArrayList<String> software = new java.util.ArrayList<>();
         try {
             MediaCodecList list = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
             for (MediaCodecInfo info : list.getCodecInfos()) {
@@ -120,23 +119,54 @@ public class VideoEncoder {
                 if (!avc) continue;
                 String name = info.getName();
                 if (Build.VERSION.SDK_INT >= 29) {
-                    if (info.isHardwareAccelerated()) hardware.add(name);
-                    else if (info.isSoftwareOnly()) software.add(name);
-                    else unknown.add(name);
+                    if (!info.isHardwareAccelerated()) continue;
                 } else {
                     String lower = name == null ? "" : name.toLowerCase();
-                    boolean soft = lower.contains("sw.") || lower.contains("google")
-                            || lower.contains("c2.android") || lower.contains("omx.google");
-                    if (soft) software.add(name); else hardware.add(name);
+                    if (lower.contains("sw.") || lower.contains("google")
+                            || lower.contains("c2.android") || lower.contains("omx.google")) {
+                        continue;
+                    }
+                }
+                if (!supportsParams(info, cwOrZero(w), cwOrZero(h), fps, bitrate)) continue;
+                hardware.add(name);
+            }
+        } catch (Throwable ignored) {}
+        return hardware;
+    }
+
+    private static int cwOrZero(int v) { return v > 0 ? (v & ~1) : 0; }
+
+    /** 只接受明确支持当前分辨率、帧率和码率的硬件编码器。 */
+    private static boolean supportsParams(MediaCodecInfo info, int w, int h,
+                                          int fps, int bitrate) {
+        try {
+            MediaCodecInfo.CodecCapabilities caps = info.getCapabilitiesForType(MIME);
+            if (caps == null) return false;
+            MediaCodecInfo.VideoCapabilities vc = caps.getVideoCapabilities();
+            if (vc == null) return false;
+            if (!vc.areSizeSupported(w, h)) return false;
+            android.util.Range<Integer> rates = vc.getSupportedFrameRatesFor(w, h);
+            if (rates == null || !rates.contains(Math.max(1, fps))) return false;
+            android.util.Range<Integer> br = vc.getBitrateRange();
+            if (br == null || !br.contains(Math.max(64 * 1024, bitrate))) return false;
+            return true;
+        } catch (Throwable ignored) {
+            // 能力查询失败时不敢静默当硬件可用。
+            return false;
+        }
+    }
+
+    /** 实际编码器是否硬件加速；只有明确标记为硬件才返回 true。 */
+    public boolean isHardwareAccelerated() {
+        try {
+            MediaCodecList list = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
+            for (MediaCodecInfo info : list.getCodecInfos()) {
+                if (info != null && info.getName().equals(codecName)) {
+                    return Build.VERSION.SDK_INT < 29 || info.isHardwareAccelerated();
                 }
             }
         } catch (Throwable ignored) {}
-        // 硬件优先；软件编码器只在没有硬件时才用（它比 JPEG 还费电）
-        java.util.ArrayList<String> out = new java.util.ArrayList<>();
-        out.addAll(hardware);
-        out.addAll(unknown);
-        out.addAll(software);
-        return out;
+        return Build.VERSION.SDK_INT < 29;
     }
 
     private boolean start(Sink s) throws Exception {
@@ -171,7 +201,6 @@ public class VideoEncoder {
                 accepted.append("无B帧 ");
             } catch (Throwable ignored) {}
         }
-
         // 低延迟编码：只有系统/编码器认这个键时才有意义，认不认都得能跑
         if (lowLatency && Build.VERSION.SDK_INT >= 30) {
             try {
