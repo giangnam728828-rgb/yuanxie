@@ -91,6 +91,9 @@ public class RemoteSession extends android.app.Activity {
     private long lastMoveSentAt;
     private final Runnable moveFlush = this::flushPendingMove;
     private long lastFrameAt = 0;
+    /** A3 基线：最近一秒显示帧数（由 stallCheck 每秒采样一次） */
+    private int shownWindow;
+    private long shownWindowStart = 0;
     /** 播对方手机里播放的声音（视频/音乐） */
     private AudioPlay player;
     /** 播对方说话的声音，独立一路，两路互不干扰 */
@@ -122,6 +125,7 @@ public class RemoteSession extends android.app.Activity {
         }
         room = direct ? dAddr.trim() : room.trim().toLowerCase();
         created = System.currentTimeMillis();
+        try { android.util.Log.i("yuanxie", "协助端 " + BuildInfo.line()); } catch (Throwable ignored) {}
         build();
         connect();
 
@@ -664,6 +668,7 @@ public class RemoteSession extends android.app.Activity {
     /** 一帧 H.264 真正显示出来了。 */
     private void onH264Shown(int seq) {
         lastFrameAt = System.currentTimeMillis();
+        shownWindow++;
         if (!usingH264) {
             usingH264 = true;
             runOnUiThread(() -> {
@@ -815,6 +820,23 @@ public class RemoteSession extends android.app.Activity {
             // 只在「曾经收到过画面」之后才提示，避免刚进来等对方开始分享时乱报
             if (lastFrameAt > 0 && idle > 20000 && tip != null) {
                 setTip("已经 20 秒没收到画面了。\n可能是对方锁屏、切走了，或者网络不好。");
+            }
+            // A3 基线：每个检查窗口（3 秒）采样一次显示帧率，logcat 里直接看到实际显示 FPS
+            long now = System.currentTimeMillis();
+            if (shownWindowStart == 0) shownWindowStart = now;
+            long winMs = now - shownWindowStart;
+            if (winMs >= 1000) {
+                int fps = (int) Math.round(shownWindow * 1000.0 / winMs);
+                if (usingH264) {
+                    android.util.Log.i("yuanxie", "显示FPS=" + fps
+                            + " encWxencH=" + encW + "x" + encH
+                            + " frameWxframeH=" + frameW + "x" + frameH
+                            + " ackSeq=" + lastAckSeq);
+                } else if (lastFrameAt > 0) {
+                    android.util.Log.i("yuanxie", "显示FPS(JPEG)=" + fps);
+                }
+                shownWindow = 0;
+                shownWindowStart = now;
             }
             ui.postDelayed(this, 3000);
         }

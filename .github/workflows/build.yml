@@ -45,7 +45,16 @@ jobs:
           YUANXIE_KEY_PASS: ${{ secrets.YUANXIE_KEY_PASS }}
           # 版本号用 run_number 自动递增，保证每次都能覆盖安装
           YUANXIE_VERSION_CODE: ${{ github.run_number }}
-        run: gradle wrapper --gradle-version 8.7 && ./gradlew assembleDebug --no-daemon
+          # 构建来源标识（A2）：从 APK 诊断信息里能确认这次构建来自哪个分支/commit/Run
+          GIT_BRANCH: ${{ github.ref_name }}
+          GIT_COMMIT: ${{ github.sha }}
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+          BUILD_TIME: ${{ github.event.repository.updated_at }}
+        run: |
+          gradle wrapper --gradle-version 8.7
+          # 完整 JVM 单元测试先行：测试失败就不生成交付 APK（J2）
+          ./gradlew testDebugUnitTest --no-daemon
+          ./gradlew assembleDebug --no-daemon
 
       # 把签名指纹打出来，方便核对每次是不是同一个签名
       - name: Show signing fingerprint

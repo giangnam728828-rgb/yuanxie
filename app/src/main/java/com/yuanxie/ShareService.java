@@ -189,6 +189,8 @@ public class ShareService extends Service {
     /** 一行可读的运行状态，直接画在界面上 */
     public String statLine() {
         StringBuilder sb = new StringBuilder();
+        // 构建来源（A2）：确认当前 APK 来自哪个分支/commit/Run，防止装错旧包
+        try { sb.append(BuildInfo.line()).append("\n"); } catch (Throwable ignored) {}
         if (h264Mode) {
             VideoEncoder enc = encoder;
             VideoSender snd = sender;
@@ -504,6 +506,7 @@ public class ShareService extends Service {
 
         alive.set(true);
         RUNNING = true;
+        try { android.util.Log.i("yuanxie", "服务端 " + BuildInfo.line()); } catch (Throwable ignored) {}
         acquireWakeLock();
         // 抓帧+压缩是持续的重活，用带优先级的单独线程，
         // 避免系统把它当普通后台线程降频，导致画面忽快忽慢。

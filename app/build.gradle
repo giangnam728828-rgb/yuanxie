@@ -41,6 +41,19 @@ android {
         // GitHub Actions 里用 run_number 自动递增（见 build.yml），本地默认 16。
         versionCode readVersionCode()
         versionName "2.7.0"
+
+        // ---------- 构建来源标识（A2） ----------
+        // 不同分支会构建出相近的版本号，容易把旧 APK 当成最新 APK。
+        // CI 构建时注入 GIT_BRANCH / GIT_COMMIT / GITHUB_RUN_NUMBER / BUILD_TIME，
+        // 诊断信息里显示出来，从 APK 就能确认它来自哪个分支、哪个 commit、哪次 Run。
+        buildConfigField "String", "GIT_BRANCH", "\"${envOr('GIT_BRANCH', 'unknown')}\""
+        buildConfigField "String", "GIT_COMMIT", "\"${envOr('GIT_COMMIT', 'unknown')}\""
+        buildConfigField "String", "GIT_RUN_NUMBER", "\"${envOr('GITHUB_RUN_NUMBER', '')}\""
+        buildConfigField "String", "BUILD_TIME", "\"${envOr('BUILD_TIME', '')}\""
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     signingConfigs {
@@ -77,6 +90,15 @@ android {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+}
+
+// 读取环境变量，缺失时返回默认值（Gradle 的 Groovy 脚本里直接用 System.getenv 也可以，
+// 但集中到这里一处，CI 与本机构建的差异只影响这一个函数）。
+static String envOr(String name, String fallback) {
+    def v = System.getenv(name)
+    if (v == null || v.trim().isEmpty()) return fallback
+    // commit / 分支名里可能有引号，注入 BuildConfig 前先去掉，避免 Gradle 脚本语法错误
+    return v.replace('"', '').trim()
 }
 
 dependencies {
