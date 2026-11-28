@@ -659,7 +659,7 @@ public class Signal {
     public boolean queueStateReliable() {
         DirectLink d = link;
         if (d != null) return true;
-        return !queueSizeBroken && queueSizeMethod != null;
+        return ws != null && connected();   // OkHttp 公开 queueSize() 可读
     }
 
     /** 判断当前是否真的连上了中继。必须确认握手完成过，光有 ws 不算。 */
@@ -684,9 +684,6 @@ public class Signal {
         }
     }
 
-    private java.lang.reflect.Method queueSizeMethod;
-    private boolean queueSizeBroken = false;
-
     /**
      * WebSocket 里还没真正写出去的字节数 —— 这是**真正的拥塞信号**。
      *
@@ -696,24 +693,20 @@ public class Signal {
      *
      * 反射失败时返回 0（当作不堵），保证功能不受影响。
      */
+    /**
+     * P0-2：直接调用 OkHttp 公开 API WebSocket.queueSize()（4.12.0 为公开方法）。
+     * 三种状态：已连接且可读 → 字节数；未连接 → -1；读取异常 → -1（未知，绝不冒充 0）。
+     * queueSize 只表示尚未写出的应用层字节，不代表对端已收到或显示。
+     */
     public long queuedBytes() {
         DirectLink d = link;
         if (d != null) return d.queuedBytes();
-        if (queueSizeBroken) return -1;
+        okhttp3.WebSocket w = ws;
+        if (w == null || !connected()) return -1;
         try {
-            okhttp3.WebSocket w = ws;
-            if (w == null) return -1;
-            if (queueSizeMethod == null) {
-                java.lang.reflect.Method m = w.getClass().getMethod("queueSize");
-                m.setAccessible(true);
-                queueSizeMethod = m;
-            }
-            Object v = queueSizeMethod.invoke(w);
-            return v instanceof Long ? (Long) v : -1L;
+            return w.queueSize();
         } catch (Throwable t) {
-            queueSizeBroken = true;
-            queueSizeMethod = null;
-            return -1;   // 未知，不是 0
+            return -1;   // 状态未知，不能当成 0 去自动提速
         }
     }
 

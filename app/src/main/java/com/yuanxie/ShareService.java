@@ -464,6 +464,7 @@ public class ShareService extends Service {
     private void onProjectionStopped() {
         alive.set(false);
         RUNNING = false;
+        ControlService.releaseGesture();
         releaseWakeLock();
         if (audio != null) { audio.stop(); audio = null; }
         stopMic();
@@ -728,6 +729,8 @@ public class ShareService extends Service {
             @Override public void onMessage(JSONObject obj) { hostMessage(obj); }
 
             @Override public void onClosed(String why) {
+                // 连接断开：释放远端可能还按着的手指，避免卡住
+                ControlService.releaseGesture();
                 // 一条断了但另一条还活着，就别报错打扰用户
                 if (active() != null) return;
                 MainActivity ui = MainActivity.current;
@@ -750,6 +753,19 @@ public class ShareService extends Service {
             try {
                 sendBroadcast(new Intent(ACTION_PEER).putExtra("online", online));
             } catch (Throwable ignored) {}
+        } else if ("touch".equals(tag)) {
+            // P0-1：实时连续触控，优先处理（控制消息最高优先级）
+            String phase = obj.optString("phase", "");
+            int seq = obj.optInt("sequence", 0);
+            String gid = obj.optString("gestureId", "");
+            float x = (float) obj.optDouble("x", 0);
+            float y = (float) obj.optDouble("y", 0);
+            boolean appSpace = "app".equals(obj.optString("space", ""));
+            ControlService.onTouchEvent(phase, seq, gid, x, y, appSpace);
+            // 指示器只在 down/move 闪一下，up/cancel 不闪
+            if ("down".equals(phase) || "move".equals(phase)) {
+                TouchOverlay.dot(ShareService.this, x, y);
+            }
         } else if ("cmd".equals(tag)) {
             ControlService.run(ShareService.this, obj);
             TouchOverlay.dot(ShareService.this, obj.optDouble("x", 0), obj.optDouble("y", 0));
@@ -1249,6 +1265,7 @@ public class ShareService extends Service {
     @Override public void onDestroy() {
         alive.set(false);
         RUNNING = false;
+        ControlService.releaseGesture();
         releaseWakeLock();
         if (MainActivity.liveService == this) MainActivity.liveService = null;
         if (audio != null) { audio.stop(); audio = null; }

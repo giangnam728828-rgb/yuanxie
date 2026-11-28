@@ -692,37 +692,109 @@ public class RemoteSession extends android.app.Activity {
 
     // ---------- 触摸 ----------
 
+    // ============ P0-1：实时触控 ============
+    /** 每一个按下-抬起是一个手势，用唯一 id + 递增序号标识。 */
+    private String gestureId = "";
+    private int touchSeq = 0;
+    /** MOVE 限频：约 30Hz，同一周期只发最新坐标 */
+    private static final long MOVE_INTERVAL_MS = 33;
+    private long lastMoveSentAt = 0;
+    private float pendingMoveX = 0f, pendingMoveY = 0f;
+    private boolean hasPendingMove = false;
+    private final Runnable sendPendingMove = () -> {
+        if (hasPendingMove && signal != null) {
+            hasPendingMove = false;
+            sendTouch("move", pendingMoveX, pendingMoveY);
+            lastMoveSentAt = System.currentTimeMillis();
+        }
+    };
+
     private boolean onTouch(android.view.View v, MotionEvent e) {
         if (signal == null) return true;
-        switch (e.getActionMasked()) {
+        int act = e.getActionMasked();
+        switch (act) {
             case MotionEvent.ACTION_DOWN:
+                // 新会话：生成唯一 id，立即发 down，手指马上落到远端
+                gestureId = java.util.UUID.randomUUID().toString();
+                touchSeq = 0;
                 downX = lastX = e.getX();
                 downY = lastY = e.getY();
                 downT = System.currentTimeMillis();
                 dragging = false;
+                hasPendingMove = false;
+                lastMoveSentAt = 0;
+                sendTouch("down", e.getX(), e.getY());
                 return true;
 
             case MotionEvent.ACTION_MOVE: {
                 if (Math.hypot(e.getX() - downX, e.getY() - downY) > SWIPE_THRESHOLD) dragging = true;
-                lastX = e.getX();
-                lastY = e.getY();
+                lastX = e.getX(); lastY = e.getY();
+                // 只保留最新坐标，按 30Hz 限频发送，绝不每像素发一条
+                pendingMoveX = e.getX();
+                pendingMoveY = e.getY();
+                hasPendingMove = true;
+                long now = System.currentTimeMillis();
+                if (now - lastMoveSentAt >= MOVE_INTERVAL_MS) {
+                    ui.removeCallbacks(sendPendingMove);
+                    sendPendingMove.run();
+                } else if (!ui.hasCallbacks(sendPendingMove)) {
+                    ui.postDelayed(sendPendingMove, MOVE_INTERVAL_MS - (now - lastMoveSentAt));
+                }
                 return true;
             }
 
             case MotionEvent.ACTION_UP: {
-                long held = System.currentTimeMillis() - downT;
-                if (dragging) {
-                    send("swipe", downX, downY, e.getX(), e.getY(), Math.min(held, 600));
-                } else if (held > 550) {
-                    send("long", e.getX(), e.getY(), 0, 0, Math.min(held, 1500));
-                } else {
-                    send("tap", e.getX(), e.getY(), 0, 0, 0);
+                ui.removeCallbacks(sendPendingMove);
+                // UP 前确保最后一个有效位置已经发出（不被限频吞掉）
+                if (hasPendingMove) {
+                    hasPendingMove = false;
+                    sendTouch("move", e.getX(), e.getY());
                 }
+                long held = System.currentTimeMillis() - downT;
+                // 先结束连续手势，释放远端手指
+                sendTouch("up", e.getX(), e.getY());
+                // 兼容老协议：短点击/长按仍走原来的 tap/long，滑动不再重复发 swipe
+                if (!dragging && held <= 550) {
+                    send("tap", e.getX(), e.getY(), 0, 0, 0);
+                } else if (!dragging && held > 550) {
+                    send("long", e.getX(), e.getY(), 0, 0, Math.min(held, 1500));
+                }
+                gestureId = "";
                 dragging = false;
+                return true;
+            }
+
+            case MotionEvent.ACTION_CANCEL: {
+                ui.removeCallbacks(sendPendingMove);
+                hasPendingMove = false;
+                sendTouch("cancel", lastX, lastY);
+                gestureId = "";
                 return true;
             }
         }
         return false;
+    }
+
+    /**
+     * 发送一个实时触控事件。phase=down/move/up/cancel。
+     * space 区分坐标空间：lastIsAppFrame 时沿用原 tapScreen 的应用内部整屏坐标，
+     * 否则用真实屏幕坐标；被控端两种都支持。
+     */
+    private void sendTouch(String phase, float x, float y) {
+        try {
+            float[] a = norm(x, y);
+            if (a == null) return;
+            JSONObject o = new JSONObject();
+            o.put("phase", phase);
+            o.put("gestureId", gestureId);
+            o.put("sequence", ++touchSeq);
+            o.put("x", a[0]);
+            o.put("y", a[1]);
+            o.put("space", lastIsAppFrame ? "app" : "screen");
+            o.put("t", System.currentTimeMillis());   // 诊断：触控事件发送时刻
+            // 用独立 tag，不与原有 cmd/tapScreen 冲突；旧版本忽略未知 tag
+            signal.sendTag("touch", o);
+        } catch (Throwable ignored) {}
     }
 
     private void send(String type, float x1, float y1, float x2, float y2, long ms) {
@@ -781,6 +853,14 @@ public class RemoteSession extends android.app.Activity {
             try { signal.sendTag("bye", new JSONObject()); } catch (Throwable ignored) {}
             signal.stop();
         }
+        // P0-1：控制端退出/断连，通知被控端释放可能还按着的手指
+        try {
+            JSONObject cc = new JSONObject();
+            cc.put("phase", "cancel");
+            cc.put("gestureId", gestureId);
+            cc.put("sequence", ++touchSeq);
+            if (signal != null) signal.sendTag("touch", cc);
+        } catch (Throwable ignored) {}
         synchronized (frameLock) { pendingFrame = null; }
         synchronized (displayLock) {
             if (pendingShow != null && !pendingShow.isRecycled()) pendingShow.recycle();
