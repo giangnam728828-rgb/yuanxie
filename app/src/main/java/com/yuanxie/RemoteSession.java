@@ -351,6 +351,16 @@ public class RemoteSession extends android.app.Activity {
             }
             @Override public void onMessage(JSONObject obj) {
                 String t = obj.optString("tag", obj.optString("t"));
+                if ("ping".equals(t)) {
+                    // E：收到 ping 立即回 pong，带原时间戳；不进 UI 提示
+                    try {
+                        JSONObject pong = new JSONObject();
+                        pong.put("tag", "pong");
+                        pong.put("t", obj.optLong("t", 0));
+                        signal.sendTagRaw(pong);
+                    } catch (Throwable ignored) {}
+                    return;
+                }
                 if ("ready".equals(t)) {
                     // 中继的 ready 里 peers 是写死的 1，指望不上。
                     // 真正判断「对方在不在」靠后面那条 peer 消息。
@@ -386,7 +396,8 @@ public class RemoteSession extends android.app.Activity {
         // 画面和声音统一在这里接：画面照旧显示，声音按种类分到两路播放器
         signal.setSink(new Signal.Sink() {
             @Override public void onVideo(JSONObject meta, byte[] jpg) {
-                showFrame(jpg);
+                int fid = meta == null ? 0 : meta.optInt("N", 0);
+                showFrame(jpg, fid);
             }
 
             @Override public void onAudio(int kind, byte[] pcm, int rate, int channels) {
@@ -398,18 +409,22 @@ public class RemoteSession extends android.app.Activity {
     }
 
     /** 一帧 JPEG 到达（D1：总是只保留最新帧） */
-    public void showFrame(byte[] jpg) {
+    public void showFrame(byte[] jpg) { showFrame(jpg, 0); }
+
+    private void showFrame(byte[] jpg, int frameId) {
         if (jpg == null || jpg.length == 0) return;
         statRecvFrames++;
         // 新帧覆盖尚未开始解码的旧帧，不排队、不无限累积
         synchronized (frameLock) {
             pendingFrame = jpg;
+            pendingFrameId = frameId;
         }
         startDecodeIfIdle();
     }
 
     private final Object frameLock = new Object();
     private byte[] pendingFrame;   // 最新待解码 JPEG
+    private int pendingFrameId = 0;
 
     /** 只有一个解码任务在跑；跑完自动取最新缓存帧继续。 */
     private void startDecodeIfIdle() {
@@ -425,9 +440,12 @@ public class RemoteSession extends android.app.Activity {
         try {
             while (running()) {
                 byte[] data;
+                int fid;
                 synchronized (frameLock) {
                     data = pendingFrame;
+                    fid = pendingFrameId;
                     pendingFrame = null;        // 取出，解码期间新帧会重新填进来
+                    pendingFrameId = 0;
                 }
                 if (data == null) break;        // 没有待解码帧，退出（新帧会再唤醒）
                 long t0 = System.currentTimeMillis();
@@ -451,7 +469,7 @@ public class RemoteSession extends android.app.Activity {
                     if (bmp != null) {
                         statDecodeCost = System.currentTimeMillis() - t0;
                         statDecodeFrames++;
-                        handToDisplay(bmp);
+                        handToDisplay(bmp, fid);
                         handed = true;
                     }
                 } catch (Throwable ignored) {
@@ -530,6 +548,25 @@ public class RemoteSession extends android.app.Activity {
         }
     };
 
+    private volatile int statLastShownFrameId = 0;
+    private long lastAckSentAt = 0;
+    private int lastAckFrameId = 0;
+
+    /** E：每秒最多回传一次「真正显示的最新帧序号」，不逐帧刷 JSON。 */
+    private void maybeSendFrameAck(int fid) {
+        if (fid <= 0) return;
+        long now = System.currentTimeMillis();
+        if (fid == lastAckFrameId && now - lastAckSentAt < 1000) return;
+        if (now - lastAckSentAt < 1000) return;
+        lastAckSentAt = now;
+        lastAckFrameId = fid;
+        try {
+            JSONObject o = new JSONObject();
+            o.put("n", fid);
+            signal.sendTagRaw(o, "vack");
+        } catch (Throwable ignored) {}
+    }
+
     private long created = 0;
     private long lastRecvDiagAt = 0;
 
@@ -554,12 +591,13 @@ public class RemoteSession extends android.app.Activity {
      * D2：解码线程把结果交给显示，绝不为每个过期帧都 post 一次。
      * 只有一个待显示槽；主线程取最新的一帧显示，其余及时回收。
      */
-    private void handToDisplay(Bitmap bmp) {
+    private void handToDisplay(Bitmap bmp, int frameId) {
         synchronized (displayLock) {
             if (pendingShow != null && pendingShow != bmp && !pendingShow.isRecycled()) {
                 pendingShow.recycle();   // 还没显示就被更新帧替换，直接回收
             }
             pendingShow = bmp;
+            pendingShowFrameId = frameId;
         }
         if (!displayPosted.compareAndSet(false, true)) return;   // 已经排了显示任务
         runOnUiThread(this::drainDisplay);
@@ -567,14 +605,18 @@ public class RemoteSession extends android.app.Activity {
 
     private final Object displayLock = new Object();
     private Bitmap pendingShow;
+    private int pendingShowFrameId = 0;
     private final java.util.concurrent.atomic.AtomicBoolean displayPosted =
             new java.util.concurrent.atomic.AtomicBoolean(false);
 
     private void drainDisplay() {
         Bitmap bmp;
+        int fid;
         synchronized (displayLock) {
             bmp = pendingShow;
+            fid = pendingShowFrameId;
             pendingShow = null;
+            pendingShowFrameId = 0;
         }
         displayPosted.set(false);
         if (bmp == null) return;
@@ -593,6 +635,9 @@ public class RemoteSession extends android.app.Activity {
         if (tip != null && tip.getText().length() > 0) setTip("");
         lastFrameAt = System.currentTimeMillis();
         statShowFrames++;
+        statLastShownFrameId = fid;
+        // E：真正 setImageBitmap 之后回传最新显示帧序号（节流：每秒最多一次）
+        maybeSendFrameAck(fid);
         lastShownBmpW = bmp.getWidth();
         lastShownBmpH = bmp.getHeight();
         // A3：布局完成后打一次显示尺寸诊断，定位「缩小到左上角」是哪一层出错

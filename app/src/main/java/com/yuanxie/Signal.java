@@ -16,6 +16,14 @@ public class Signal {
         void onClosed(String why);
     }
 
+    /** E：网络 Ping RTT 回调（与帧显示确认 RTT 分开） */
+    public interface PingListener {
+        void onRtt(long rttMs);
+    }
+
+    private volatile PingListener pingListener;
+    public void setPingListener(PingListener l) { this.pingListener = l; }
+
     /**
      * 二进制包的接收方。画面和三种声音都在这里分开。
      *
@@ -69,11 +77,49 @@ public class Signal {
         return base + "/" + room + "?role=" + myRole;
     }
 
+    private final java.util.concurrent.atomic.AtomicLong pingSeq =
+            new java.util.concurrent.atomic.AtomicLong(0);
+    private volatile long pingSentAt = 0;
+
+    /** E：收到 pong 时算 RTT 并回调。 */
+    private void handlePong(JSONObject o) {
+        if (!"pong".equals(o.optString("tag", ""))) return;
+        long t = o.optLong("t", 0);
+        if (t <= 0 || pingSentAt == 0) return;
+        long rtt = System.currentTimeMillis() - t;
+        pingSentAt = 0;
+        PingListener l = pingListener;
+        if (l != null && rtt >= 0 && rtt < 30000) {
+            try { l.onRtt(rtt); } catch (Throwable ignored) {}
+        }
+    }
+
+    /** E：每秒发一次轻量 ping（文本 JSON，不占用视频通道）。 */
+    private void startPingLoop() {
+        Thread t = new Thread(() -> {
+            while (running) {
+                try { Thread.sleep(1000); } catch (InterruptedException e) { return; }
+                if (!running || !connected()) continue;
+                if (pingSentAt != 0) continue;   // 上一个 pong 还没回，跳过
+                try {
+                    JSONObject o = new JSONObject();
+                    o.put("tag", "ping");
+                    o.put("t", System.currentTimeMillis());
+                    pingSentAt = o.getLong("t");
+                    send(o);
+                } catch (Throwable ignored) { pingSentAt = 0; }
+            }
+        }, "yx-ping");
+        t.setDaemon(true);
+        t.start();
+    }
+
     public void start() {
         // 直连模式：完全不经过中继，两台手机点对点
         if (direct) {
             running = true;
             startDirect();
+            startPingLoop();
             return;
         }
         if (relayBase.isEmpty() || !relayBase.startsWith("ws")) {
@@ -84,6 +130,7 @@ public class Signal {
         connect();
         startWatchdog();
         pingPeer();
+        startPingLoop();
     }
 
     // ---------- 直连模式 ----------
@@ -139,6 +186,7 @@ public class Signal {
                         try {
                             JSONObject o = new JSONObject(s);
                             detectEnd(o);
+                            handlePong(o);
                             if (listener != null) listener.onMessage(o);
                         } catch (Throwable ignored) {}
                     }
@@ -267,6 +315,7 @@ public class Signal {
                 try {
                     JSONObject o = new JSONObject(text);
                     detectEnd(o);
+                    handlePong(o);
                     if (listener != null) listener.onMessage(o);
                 } catch (Exception ignored) {}
             }
@@ -559,6 +608,17 @@ public class Signal {
             o.put("tag", tag);
             o.put("role", myRole);
             send(o);
+        } catch (Exception ignored) {}
+    }
+
+    /** E：直接发一条带 tag 的 JSON（pong/vack 用，不叠加 role）。 */
+    public void sendTagRaw(JSONObject o) { send(o); }
+
+    public void sendTagRaw(JSONObject o, String tag) {
+        try {
+            JSONObject c = new JSONObject(o.toString());
+            c.put("tag", tag);
+            send(c);
         } catch (Exception ignored) {}
     }
 

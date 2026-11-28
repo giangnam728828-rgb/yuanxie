@@ -84,20 +84,22 @@ public class ShareService extends Service {
      * 收到 250ms（最差 4 帧/秒），响应立刻跟手很多；
      * 静止画面像素完全不变，不会因为缩短它而多花流量。
      */
-    private static final long FORCE_FRAME_MS = 250;
+    // A4：静止画面低频兜底刷新（2.5 秒一次），不再每 250ms 重复发相同 JPEG。
+    // 真正的内容变化由 print() 指纹立即触发；重连/同步由外部请求立即补帧。
+    private static final long FORCE_FRAME_MS = 2500;
 
     /**
      * 画质分档：从清楚到省流量。
      * 网络好的时候用高清，卡了就自动往下退，不用手动调。
      */
-    private static final int[] QUALITY_LONG   = { 1080, 810, 720, 540, 432 };
-    private static final int[] QUALITY_JPEG   = {   70,  60,  55,  45,  35 };
-    /**
-     * 画面在动的时候用的质量下限。
-     * 快速滚动/放动画时人眼顾不上细节，把质量压下来换帧率，观感反而更顺。
-     * 静止画面（看字、看文档）仍然用满质量，所以不会糊。
-     */
-    private static final int MOTION_JPEG_MIN  = 42;
+    // A1：四档画质（长边, JPEG 质量, 目标帧率上限 fps）
+    //   0 清晰 1920/q82/8-10   1 均衡 1600/q78/10-12
+    //   2 流畅 1280/q74/12-15  3 省流  960/q70/10-12
+    // 默认「均衡」：文字清晰度优先，不再从 720 起步。
+    private static final int[] QUALITY_LONG   = { 1920, 1600, 1280, 960 };
+    private static final int[] QUALITY_JPEG   = {   82,   78,   74,  70 };
+    private static final int[] TIER_FPS_MAX   = {   10,   12,   15,  12 };
+    private static final int[] TIER_FPS_MIN   = {    8,   10,   12,  10 };
 
     /** 自适应帧率区间：网络好时快，差了自动降。 */
     private static final long MIN_INTERVAL_MS = 100;    // C2：最快约 10 帧/秒（上限，不是固定值）
@@ -111,14 +113,13 @@ public class ShareService extends Service {
      */
     private static final long MAX_INTERVAL_MS = 125;    // C2：拥塞时最低约 8 帧/秒
 
-    /** 单帧字节上限，超过就降画质重压。中继对单条 WebSocket 消息有大小限制。 */
-    /**
-     * 单帧上限。原来 400KB 太大：手机上行往往只有几百 KB/s，
-     * 一帧 400KB 要发一两秒，画面必然卡。再压到 128KB ——
-     * 大陆上行走跨境链路时单帧越小，传完越快，画面越跟手；
-     * 配合「默认从 720p 起步」，首帧不会一上来就把发送队列堵死。
-     */
-    private static final int MAX_FRAME_BYTES = 128 * 1024;
+    // A3：不再用固定 128KB「画质陷阱」。
+    // Cloudflare WebSocket 的实际单消息上限远大于 128KB，128KB 只是本项目自己设的。
+    // 可接受帧大小按「最近真实发送速度 × 目标传输时长(约300ms)」动态计算，
+    // 另设绝对安全上限防止异常大图占用过多内存。
+    private static final int ABS_MAX_FRAME_BYTES = 900 * 1024;   // 绝对安全上限
+    private static final long TARGET_TRANSFER_MS = 300;          // 单帧目标传输时长
+    private volatile int statMaxFrameBytes = 220 * 1024;         // 当前动态上限（诊断）
 
     // ============ C 阶段：唯一的 JPEG 发送控制器 ============
     // 删掉了原来相互矛盾的 bytesPerSecond / MAX_BYTES_PER_SECOND /
@@ -129,6 +130,23 @@ public class ShareService extends Service {
     private static final long QUEUE_CONGESTED_BYTES = 160 * 1024;
     /** 排队时间阈值（C3）：预计等待超过 250ms 就停止发新帧 */
     private static final long QUEUE_DELAY_MS = 250;
+    // ============ E：帧显示确认 + 独立 Ping RTT ============
+    /** 递增帧序号（FrameId） */
+    private final java.util.concurrent.atomic.AtomicInteger frameSeq =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    /** FrameId -> 发出时刻（只留最近少量） */
+    private final java.util.LinkedHashMap<Integer, Long> sentAt = new java.util.LinkedHashMap<Integer, Long>() {
+        @Override protected boolean removeEldestEntry(java.util.Map.Entry<Integer, Long> e) {
+            return size() > 200;
+        }
+    };
+    /** 最近一次「发出→显示确认」RTT，-1=未知 */
+    public volatile long statAckRttMs = -1;
+    public volatile long statAckCount = 0;
+    public volatile int statLastAckSeq = 0;
+    /** 独立 Ping RTT（中继层 PONG），-1=未知 */
+    public volatile long statPingRttMs = -1;
+
     /** 估算网络速度用的采样窗口 */
     private long speedAt = 0;
     private long speedBytes = 0;
@@ -183,6 +201,9 @@ public class ShareService extends Service {
                 + " · 网速" + (estBps < 0 ? "?" : estBps * 8 / 1000 + "kbps")
                 + " · 发送接受" + framesSent
                 + " · 路径" + path
+                + "\nPingRTT" + (statPingRttMs < 0 ? "?" : statPingRttMs + "ms")
+                + " 显示确认RTT" + (statAckRttMs < 0 ? "?" : statAckRttMs + "ms")
+                + " 已确认帧" + statLastAckSeq
                 + "\n画质 " + QUALITY_LONG[Math.min(qualityLevel, QUALITY_LONG.length - 1)]
                 + "/q" + qualityJpeg() + " · 间隔" + currentInterval + "ms"
                 + " · 丢弃" + statDrop + " · 重建" + statRebuild
@@ -209,7 +230,7 @@ public class ShareService extends Service {
      * 用户看到的就是「刚连上时狂卡、要等好一会才顺」。从 720p 起步，
      * 单帧小得多、传得快，观感立刻跟手；链路好时 upgrade() 会再慢慢升回 1080p。
      */
-    private static final int START_QUALITY_LEVEL = 3;   // C2：从 540p 稳定档起步
+    private static final int START_QUALITY_LEVEL = 1;   // A1/G：默认「均衡」1600/q78
     private volatile int qualityLevel = START_QUALITY_LEVEL;
     /** 需要按新画质重建虚拟屏幕（由抓帧循环执行，避免并发抢资源） */
     private volatile boolean needRebuild = false;
@@ -226,7 +247,7 @@ public class ShareService extends Service {
     /** 实际 ImageReader 的行跨度诊断（B2） */
     private volatile int statRowStride = 0, statPixelStride = 0, statRowPadding = 0;
 
-    private volatile long currentInterval = 110;   // C2：起始约 9 FPS
+    private volatile long currentInterval = 90;    // A1/G：均衡档约 11 FPS 起步
     private long windowStart = 0;
     private int windowBytes = 0;
 
@@ -339,12 +360,14 @@ public class ShareService extends Service {
         // 谁先连上用谁，都连上时优先直连。
         out = new Signal(this, room, "host", RelayConfig.base(this), hostListener(false));
         out.setSink(hostSink());
+        out.setPingListener(rtt -> statPingRttMs = rtt);
         out.start();
 
         if (directPort > 0) {
             // relayBase 传空：Signal 走直连时根本不看它
             alt = new Signal(this, room, "host", "", hostListener(true));
             alt.setSink(hostSink());
+            alt.setPingListener(rtt -> statPingRttMs = rtt);
             alt.useDirectListen(directPort, directCode);
             alt.start();
         }
@@ -740,6 +763,14 @@ public class ShareService extends Service {
             h.addCategory(Intent.CATEGORY_HOME);
             h.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             startActivity(h);
+        } else if ("resync".equals(tag)) {
+            // A4：接收端重连/同步请求，立即补发最新完整帧（跳过静止低频等待）
+            lastSentAt = 0;
+        } else if ("vack".equals(tag)) {
+            // E：接收端真正 setImageBitmap 后回传的最新显示帧序号
+            onFrameAck(obj.optInt("n", 0));
+        } else if ("pingRtt".equals(tag)) {
+            statPingRttMs = obj.optLong("rtt", -1);
         }
     }
 
@@ -815,23 +846,29 @@ public class ShareService extends Service {
                 if (bmp != null && !sendable) statSkip++;
                 if (sendable) {
                     int q = qualityJpeg();
+                    // A2：动态画面只允许极小幅、缓慢调整，绝不从 78 掉到 42。
+                    // 拥塞优先降帧率，质量细节交给 degradeOnce() 的小步调整。
                     int d = lastDiffBits;
-                    if (d > 20)      q = Math.max(MOTION_JPEG_MIN, q - 20);
-                    else if (d > 8)  q = Math.max(MOTION_JPEG_MIN + 6, q - 8);
+                    if (d > 28) q = Math.max(68, q - 2);
                     long encAt = System.currentTimeMillis();
                     byte[] jpg = encode(bmp, q);
                     long encCost = System.currentTimeMillis() - encAt;
-                    // 单帧超限逐级降质重压（最多 5 档，不会无限压同一帧）
+                    // A3：按动态上限重压，最多 2 次小步降质（不再压到 25）
+                    int limit = dynamicMaxFrameBytes();
                     int guard = 0;
-                    while (jpg != null && jpg.length > MAX_FRAME_BYTES && q > 25 && guard++ < 5) {
-                        q = Math.max(25, q - 12);
+                    while (jpg != null && jpg.length > limit && q > 68 && guard++ < 2) {
+                        q = Math.max(68, q - 5);
                         jpg = encode(bmp, q);
                     }
-                    if (jpg != null && jpg.length > MAX_FRAME_BYTES) {
+                    if (jpg != null && jpg.length > ABS_MAX_FRAME_BYTES) {
+                        // 只有超过绝对安全上限才丢弃，并交给自适应控制器降档
                         statDrop++;
                         degradeOnce();
                     } else if (jpg != null) {
-                        byte[] framed = Frames.video(realW, realH, jpg);
+                        int seq = frameSeq.incrementAndGet();
+                        long sentMs = System.currentTimeMillis();
+                        byte[] framed = Frames.video(realW, realH, seq, sentMs, jpg);
+                        synchronized (sentAt) { sentAt.put(seq, sentMs); }
                         // C4：视频走 sendVideoBytes（直连为最新帧优先）
                         boolean accepted = link.sendVideoBytes(framed);
                         if (accepted) {
@@ -854,6 +891,32 @@ public class ShareService extends Service {
                 try { Thread.sleep(sleep); } catch (InterruptedException e) { return; }
             }
         }
+    }
+
+    /** E：处理显示确认，计算「发出→显示」RTT（含网络+解码+显示，不等于纯网络 RTT）。 */
+    private void onFrameAck(int seq) {
+        if (seq <= 0) return;
+        statAckCount++;
+        statLastAckSeq = seq;
+        Long t0;
+        synchronized (sentAt) { t0 = sentAt.get(seq); }
+        if (t0 == null) return;
+        long rtt = System.currentTimeMillis() - t0;
+        if (rtt < 0 || rtt > 30000) return;
+        statAckRttMs = statAckRttMs < 0 ? rtt : (statAckRttMs * 3 + rtt) / 4;
+    }
+
+    /** A3：按真实发送速度动态计算可接受帧大小（目标传输时长 300ms）。 */
+    private int dynamicMaxFrameBytes() {
+        int cap = 220 * 1024;                 // 未知网速时的保守起点
+        if (estBps > 0) {
+            long v = estBps * TARGET_TRANSFER_MS / 1000L;
+            if (v < 60 * 1024) v = 60 * 1024;
+            if (v > ABS_MAX_FRAME_BYTES) v = ABS_MAX_FRAME_BYTES;
+            cap = (int) v;
+        }
+        statMaxFrameBytes = cap;
+        return cap;
     }
 
     /** 记一次成功发送：只更新吞吐估算和编码统计，绝不因单次成功就提速。 */
@@ -893,6 +956,10 @@ public class ShareService extends Service {
     }
 
     private int qualityLong() { return QUALITY_LONG[Math.min(qualityLevel, QUALITY_LONG.length - 1)]; }
+
+    /** G：当前档位允许的最小/最大帧间隔（毫秒）。档位 0 清晰=8-10fps，1 均衡=10-12fps，2 流畅=12-15fps */
+    private long tierMinInterval() { return 1000L / TIER_FPS_MAX[Math.min(qualityLevel, TIER_FPS_MAX.length - 1)]; }
+    private long tierMaxInterval() { return 1000L / TIER_FPS_MIN[Math.min(qualityLevel, TIER_FPS_MIN.length - 1)]; }
     private int qualityJpeg() {
         int q = QUALITY_JPEG[Math.min(qualityLevel, QUALITY_JPEG.length - 1)] + jpegBias;
         return Math.max(28, Math.min(92, q));
@@ -903,18 +970,23 @@ public class ShareService extends Service {
      *  caller 拥塞时调用，一次只动一个旋钮。
      */
     private void degradeOnce() {
-        if (currentInterval < MAX_INTERVAL_MS) {
-            currentInterval = Math.min(MAX_INTERVAL_MS, currentInterval + 15);
+        long maxItv = tierMaxInterval();
+        // ① 拥塞先降到本档位允许的较低 FPS（帧率是可恢复的第一旋钮）
+        if (currentInterval < maxItv) {
+            currentInterval = Math.min(maxItv, currentInterval + 12);
             linkHealthy = false;
             return;
         }
-        if (jpegBias > -20) {
-            jpegBias = Math.max(-20, jpegBias - 6);
+        // ② 再小幅降质量（下限 -12，不再把文字压糊）
+        if (jpegBias > -12) {
+            jpegBias = Math.max(-12, jpegBias - 4);
             linkHealthy = false;
             return;
         }
+        // ③ 长时间无法恢复才降档位（1920→1600→1280→960，最低 960 不是极低档）
         if (qualityLevel < QUALITY_LONG.length - 1) {
             qualityLevel++;
+            currentInterval = tierMinInterval();
             needRebuild = true;
             linkHealthy = false;
         }
@@ -940,15 +1012,13 @@ public class ShareService extends Service {
         if (++goodStreak < 40) return;   // 恢复比降级慢得多（迟滞）
         goodStreak = 0;
         // 恢复顺序与降级相反：先质量、再帧率、最后分辨率
-        if (jpegBias < 0) { jpegBias = Math.min(0, jpegBias + 6); return; }
-        if (currentInterval > MIN_INTERVAL_MS) {
-            currentInterval = Math.max(MIN_INTERVAL_MS, currentInterval - 15);
+        // 恢复顺序：先质量、再帧率、最后档位（G：先恢复清晰度）
+        if (jpegBias < 0) { jpegBias = Math.min(0, jpegBias + 4); return; }
+        if (currentInterval > tierMinInterval()) {
+            currentInterval = Math.max(tierMinInterval(), currentInterval - 10);
             return;
         }
-        if (qualityLevel > START_QUALITY_LEVEL) {
-            qualityLevel--;
-            needRebuild = true;
-        }
+        if (qualityLevel > 0) { qualityLevel--; needRebuild = true; }
     }
 
     private int goodStreak = 0;
@@ -1115,28 +1185,30 @@ public class ShareService extends Service {
         // 放宽判据不会让静止画面白跑流量，只会让真实的细微改动立刻发出去。
         int diffBits = Long.bitCount(p ^ prev);
         lastDiffBits = diffBits;
-        return diffBits > 1;
+        // 32x32 采样下，轻微抗锯齿噪声 bitCount 很小；>3 才认为真有内容变化
+        return diffBits > 3;
     }
 
-    /** 从位图抽样算出 64 位指纹，代表整屏的粗略内容。 */
+    /**
+     * A4：32x32 轻量区域采样指纹（1024 点），能发现小按钮/文字/光标/菜单变化。
+     * 用两个 long 分别累积，返回它们的异或混合；差异阈值在 shouldSend 用 bitCount 判断。
+     * 只采像素、不做 JPEG 压缩，所以不受压缩噪声影响，不会因噪声反复重发。
+     */
     private long print(Bitmap bmp) {
         try {
             int bw = bmp.getWidth(), bh = bmp.getHeight();
             if (bw <= 0 || bh <= 0) return 0;
-            long h = 1125899906842597L;
-            // 固定网格抽样 16x16 = 256 个点，均匀覆盖整屏。
-            // 原来是 8x8（64 点）—— 太稀了：屏幕上一个小按钮亮起、
-            // 光标闪一下、弹个小提示，很可能一个采样点都没打中，
-            // 于是这一帧被判成「没变化」直接丢掉，对方只能等定时补帧才看得到。
-            // 这就是「点了半天没反应」的手感来源。
-            for (int gy = 0; gy < 16; gy++) {
-                int y = (bh - 1) * gy / 15;
-                for (int gx = 0; gx < 16; gx++) {
-                    int x = (bw - 1) * gx / 15;
-                    h = h * 31 + bmp.getPixel(x, y);
+            long a = 0x9E3779B97F4A7C15L, b = 0xC2B2AE3D27D4EB4FL;
+            for (int gy = 0; gy < 32; gy++) {
+                int y = (bh - 1) * gy / 31;
+                for (int gx = 0; gx < 32; gx++) {
+                    int x = (bw - 1) * gx / 31;
+                    int rgb = bmp.getPixel(x, y);
+                    a = (a << 5) - a + rgb;
+                    b = (b << 7) + b ^ (rgb * 2654435761L);
                 }
             }
-            return h;
+            return a ^ Long.rotateLeft(b, 21);
         } catch (Throwable t) {
             return 0;
         }

@@ -23,9 +23,18 @@ public final class Frames {
 
     private Frames() {}
 
-    /** 一帧画面。 */
+    /** 一帧画面（兼容旧版，不带序号）。 */
     public static byte[] video(int realW, int realH, byte[] jpg) {
         return frame("{\"M\":[" + realW + "," + realH + "],\"A\":0,\"K\":" + KIND_FRAME + "}", jpg);
+    }
+
+    /**
+     * E：带帧序号的画面。旧版本收到多出的 N 字段不受影响；
+     * 新版本接收端显示后回传 N，发送端据此算「发出→显示确认」RTT。
+     */
+    public static byte[] video(int realW, int realH, int seq, long tsMs, byte[] jpg) {
+        return frame("{\"M\":[" + realW + "," + realH + "],\"A\":0,\"K\":" + KIND_FRAME
+                + ",\"N\":" + seq + ",\"T\":" + tsMs + "}", jpg);
     }
 
     /**
