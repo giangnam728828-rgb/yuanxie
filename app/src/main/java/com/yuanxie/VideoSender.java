@@ -1,138 +1,278 @@
 package com.yuanxie;
 
 import java.util.ArrayDeque;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 视频发送调度器（JPEG 和 H.264 共用）。
  *
- * 为什么必须有它：
- * 以前抓帧线程直接往网络里塞帧，网络一慢帧就全堆在 OkHttp 的发送缓冲里，
- * 排队的帧越来越旧，对方看到的画面就越来越滞后 —— 「越用越卡、延迟越积越高」
- * 的根因就是这个。现在所有视频数据都先经过这里：
- *
- *  - 队列有硬上限（约 1~2 帧），超出就丢，绝不无限堆积
- *  - JPEG 丢的是旧帧，只保留最新的一帧，恢复后直接发新画面
- *  - H.264 不能随便丢：P 帧依赖前面的参考帧，丢一帧后面全花。
- *    所以一旦丢帧就清空队列、标记需要重新同步，由上层立刻补关键帧 + SPS/PPS，
- *    从新的关键帧重新开始
- *  - 发送按目标码率节流（pace），上行不会被塞满，音频和控制消息就不会被视频堵住
- *  - 音频/控制消息完全不经过这个队列，天然优先
- *
- * 队列满、发送失败、底层队列堆积都算拥塞信号，会回调给上层去降档。
+ * v6.0 队列所有权规则：
+ *  - producer 只能操作 waiting；发送线程原子地把一帧移入 inFlight
+ *  - inFlight 不再被 producer 淘汰，避免「peek 后被挤掉、却仍然发送」的竞态
+ *  - 字节统计只在真实入队/出队/发送结束时变化一次，分别统计 waiting/inFlight
+ *  - 排队时间按「应用层字节 + inFlight + 底层队列」和实测速率估算，超限直接丢弃
+ *  - 拥塞时 H.264 立刻回到 WAIT_CONFIG，JPEG 保留最新帧
+ *  - SPS/PPS 单独存放，不参与普通视频帧的淘汰
  */
 public final class VideoSender {
 
-    /** 真正把数据发出去的通道（中继 WebSocket 或直连 TCP）。 */
     public interface Transport {
+        /** 真正把数据写出去。true 只代表进了底层发送队列，不代表远端已收到。 */
         boolean send(byte[] packet);
 
-        /** 底层还有多少字节没发出去；拿不到返回 -1。 */
+        /** 底层待发字节；拿不到返回 -1（未连接/未知），不能当作 0。 */
         long queuedBytes();
+
+        /** TCP socket 待发字节；拿不到返回 -1。 */
+        default long socketQueuedBytes() { return -1L; }
 
         boolean connected();
     }
 
-    /** 发送过程中的事件回调，都在发送线程上调用。 */
     public interface Listener {
-        /** H.264 丢帧后需要立刻要一个关键帧，并重发 SPS/PPS。 */
         void onNeedKeyFrame();
-
-        /** 发生拥塞（队列满 / 发送失败 / 底层堆积），上层应当降档。 */
         void onCongestion();
     }
 
-    /** 队列上限：最多 2 帧、最多 320KB。大约就是一两帧画面，再多就一定过期了。 */
+    public enum SyncState { WAIT_CONFIG, WAIT_IDR, STREAMING }
+
+    /** waiting 队列最多帧数；inFlight 另算，不计入这里。 */
     private static final int MAX_FRAMES = 2;
-    private static final long MAX_BYTES = 320 * 1024;
+    /** 与 VideoEncoder.MAX_UNIT_BYTES 对齐；普通帧上限和队列上限一致。 */
+    private static final int MAX_BYTES = 512 * 1024;
+    /** 单帧最大字节（JPEG 实际会更小；H.264 关键帧允许接近 512KB）。 */
+    private static final int MAX_FRAME_BYTES = 512 * 1024;
+    /** 应用层排队目标：100ms 内；超过 180ms 抑制新帧；超过 400ms 硬退积压。 */
+    private static final long TARGET_QUEUE_DELAY_MS = 100L;
+    private static final long SUPPRESS_QUEUE_DELAY_MS = 180L;
+    private static final long HARD_BACKOFF_DELAY_MS = 400L;
+    /** 帧在应用层最多活 500ms，再旧就直接丢，不送给对方。 */
+    private static final long MAX_FRAME_AGE_MS = 500L;
+
+    private static final int MIN_RATE = 64 * 1024;
+    private static final int MAX_RATE = 8 * 1024 * 1024;
 
     private static final class Frame {
         final byte[] packet;
         final boolean key;
+        final boolean config;
         final int seq;
-        Frame(byte[] p, boolean k, int s) { packet = p; key = k; seq = s; }
+        final long createdNs;
+        Frame(byte[] packet, boolean key, boolean config, int seq) {
+            this.packet = packet;
+            this.key = key;
+            this.config = config;
+            this.seq = seq;
+            this.createdNs = System.nanoTime();
+        }
     }
 
     private final Transport transport;
     private final Listener listener;
     private final Object lock = new Object();
-    private final ArrayDeque<Frame> queue = new ArrayDeque<>();
+    private final ArrayDeque<Frame> waiting = new ArrayDeque<>();
+    /** 发送线程独占的帧；producer 不得淘汰它。 */
+    private Frame inFlight;
 
     private volatile boolean running;
     private Thread thread;
-    private long queuedBytes;
+
+    /** waiting 字节数（含普通包与关键帧，不含配置包）。 */
+    private long waitingBytes;
+    /** inFlight 字节数。 */
+    private long inFlightBytes;
+    /** 待发配置包单独存放，不参与普通帧淘汰。 */
+    private Frame pendingConfig;
 
     private volatile boolean h264;
-    /** 目标码率（字节/秒），发送节流用；JPEG 模式下就是 bytesPerSecond */
-    private volatile int targetBytesPerSec = 320 * 1024;
+    private volatile SyncState syncState = SyncState.WAIT_CONFIG;
 
-    private long lastSendNanos;
-    private long windowStart;
+    private volatile int targetBytesPerSec = 320 * 1024;
+    private volatile long measuredBytesPerSec = 0;
+    private volatile long feedbackRttMs = 0;
+
+    private long refillNanos;
+    private double tokens;
+    private static final double MAX_BURST_MS = 100.0;
+
+    private long windowStartMs;
     private long windowBytes;
     private volatile long instantBps;
     private volatile long lastSendAtMs;
     private volatile long lastDropAtMs;
 
-    // 统计
-    private long sentFrames;
-    private long sentBytes;
-    private long droppedFrames;
+    private volatile long sentFrames;
+    private volatile long sentBytes;
+    private volatile long droppedFrames;
+    private volatile long droppedStale;
+    private volatile long droppedConfig;
     private volatile int lastOfferedSeq;
     private volatile int lastSentSeq;
 
+    private final AtomicBoolean inSync = new AtomicBoolean(false);
+
     public VideoSender(Transport t, Listener l) {
-        this.transport = t;
-        this.listener = l;
+        transport = t;
+        listener = l;
+        refillNanos = System.nanoTime();
     }
 
     public void start() {
         if (running) return;
         running = true;
-        windowStart = System.currentTimeMillis();
+        windowStartMs = System.currentTimeMillis();
         thread = new Thread(this::loop, "yx-video-send");
         thread.setDaemon(true);
         thread.start();
     }
 
-    public void setH264(boolean v) { h264 = v; }
+    public void setH264(boolean v) {
+        h264 = v;
+        resetSync("mode change");
+    }
+
+    public boolean isH264() { return h264; }
 
     public void setTargetBytesPerSec(int v) {
-        targetBytesPerSec = Math.max(64 * 1024, Math.min(8 * 1024 * 1024, v));
+        targetBytesPerSec = clampRate(v);
     }
 
     public int targetBytesPerSec() { return targetBytesPerSec; }
 
-    /**
-     * 投递一帧。
-     *
-     * @return true 表示进了队列等待发送；false 表示被丢弃（拥塞或没连上）
-     */
+    /** 由上层用真实发送吞吐回填；<=0 表示未知，退回到目标码率。 */
+    public void setMeasuredBytesPerSec(long v) {
+        measuredBytesPerSec = v > 0 ? v : 0;
+    }
+
+    public long measuredBytesPerSec() { return measuredBytesPerSec; }
+
+    /** 显示确认往返耗时（毫秒）。RTT 明显变差时发送速率自动下调。 */
+    public void setFeedbackRttMs(long v) {
+        feedbackRttMs = v >= 0 ? v : 0;
+    }
+
+    private static int clampRate(long v) {
+        if (v < MIN_RATE) return MIN_RATE;
+        if (v > MAX_RATE) return MAX_RATE;
+        return (int) v;
+    }
+
+    private int effectiveRate() {
+        int rate = targetBytesPerSec;
+        long measured = measuredBytesPerSec;
+        if (measured > 0 && measured < rate) rate = clampRate(measured);
+        if (feedbackRttMs > 250) rate = clampRate(rate * 3L / 4L);
+        else if (feedbackRttMs > 150) rate = clampRate(rate * 9L / 10L);
+        return clampRate(rate);
+    }
+
+    /** 投递一帧普通视频数据。 */
     public boolean offer(byte[] packet, boolean keyFrame, int seq) {
         if (packet == null || packet.length == 0) return false;
-        lastOfferedSeq = seq;
-        if (!transport.connected()) {
-            // 没连上就直接丢：攒着只会让对方连上后被一堆旧画面淹。
-            // 这不是拥塞，所以不记丢帧数，否则「没人看」也会被当成网络差而降画质。
+        if (packet.length > MAX_FRAME_BYTES) {
+            droppedFrames++;
+            lastDropAtMs = System.currentTimeMillis();
+            if (h264) needSync("oversized frame");
+            notifyCongestion();
             return false;
         }
+        lastOfferedSeq = seq;
+        if (!transport.connected()) {
+            // 没连上直接丢；这不叫拥塞，不触发降档
+            return false;
+        }
+
         boolean dropped = false;
+        boolean changedState = false;
         synchronized (lock) {
-            while (queue.size() >= MAX_FRAMES || queuedBytes + packet.length > MAX_BYTES) {
-                Frame old = queue.pollFirst();
+            if (h264) {
+                if (syncState == SyncState.WAIT_CONFIG) {
+                    // 配置还没准备好，不发送任何普通帧（包括 IDR）
+                    return false;
+                }
+                if (syncState == SyncState.WAIT_IDR && !keyFrame) {
+                    // 只等关键帧；P 帧进来也没法独立解码
+                    return false;
+                }
+            }
+
+            while (!waiting.isEmpty()
+                    && (waiting.size() >= MAX_FRAMES || waitingBytes + packet.length > MAX_BYTES)) {
+                Frame old = waiting.pollFirst();
                 if (old == null) break;
-                queuedBytes -= old.packet.length;
+                waitingBytes -= old.packet.length;
                 droppedFrames++;
                 dropped = true;
             }
-            queue.addLast(new Frame(packet, keyFrame, seq));
-            queuedBytes += packet.length;
-            lock.notifyAll();
+            if (waitingBytes + packet.length > MAX_BYTES) {
+                // 单个大帧超过整个队列预算：不允许绕过上限直接入队
+                droppedFrames++;
+                dropped = true;
+                if (h264 && !keyFrame) {
+                    syncState = SyncState.WAIT_CONFIG;
+                    changedState = true;
+                }
+            } else {
+                waiting.addLast(new Frame(packet, keyFrame, false, seq));
+                waitingBytes += packet.length;
+                if (h264 && keyFrame && syncState == SyncState.WAIT_IDR) {
+                    // 新 IDR 到达：清掉旧参考链残留（配置包保留）
+                    waiting.clear();
+                    waitingBytes = 0;
+                    waiting.addLast(new Frame(packet, keyFrame, false, seq));
+                    waitingBytes += packet.length;
+                    syncState = SyncState.STREAMING;
+                    changedState = true;
+                }
+                lock.notifyAll();
+            }
         }
+        if (changedState && h264) needSync("queue reset");
         if (dropped) {
-            // H.264 丢了任意一帧，后面的 P 帧就解不出来了：立刻要关键帧
-            if (h264) needSync();
+            if (h264) needSync("frame dropped");
             notifyCongestion();
         }
+        return !dropped;
+    }
+
+    /** 投递编码器配置（SPS/PPS）。单独存放，不能被普通帧淘汰。 */
+    public boolean offerConfig(byte[] packet) {
+        if (packet == null || packet.length == 0 || packet.length > MAX_FRAME_BYTES) return false;
+        synchronized (lock) {
+            if (pendingConfig != null) droppedConfig++;
+            pendingConfig = new Frame(packet, false, true, 0);
+            if (h264 && syncState == SyncState.WAIT_CONFIG) {
+                syncState = SyncState.WAIT_IDR;
+            }
+            lock.notifyAll();
+        }
         return true;
+    }
+
+    /** 配置已经准备好（编码回调拿到 SPS/PPS）：WAIT_CONFIG → WAIT_IDR。 */
+    public void markConfigReady() {
+        synchronized (lock) {
+            if (h264 && syncState == SyncState.WAIT_CONFIG) syncState = SyncState.WAIT_IDR;
+        }
+    }
+
+    public SyncState syncState() { return syncState; }
+
+    public void resetSync(String why) {
+        synchronized (lock) {
+            syncState = SyncState.WAIT_CONFIG;
+            clearWaitingLocked();
+        }
+        needSync(why);
+    }
+
+    private void clearWaitingLocked() {
+        int n = waiting.size();
+        if (n > 0) {
+            droppedFrames += n;
+            waiting.clear();
+            waitingBytes = 0;
+        }
     }
 
     private void loop() {
@@ -141,48 +281,98 @@ public final class VideoSender {
         while (running) {
             Frame f;
             synchronized (lock) {
-                while (running && queue.isEmpty()) {
+                while (running && pendingConfig == null && waiting.isEmpty()) {
                     try { lock.wait(150); } catch (InterruptedException e) { return; }
                 }
                 if (!running) return;
-                f = queue.peekFirst();
+                if (pendingConfig != null) {
+                    f = pendingConfig;
+                    pendingConfig = null;
+                } else {
+                    f = waiting.pollFirst();
+                    if (f != null) waitingBytes -= f.packet.length;
+                }
+                if (f != null) {
+                    inFlight = f;
+                    inFlightBytes = f.packet.length;
+                }
             }
             if (f == null) continue;
 
-            if (!transport.connected()) {
-                // 连接没了：清空队列，H.264 标记需要重新同步
-                dropAllAndSync();
-                continue;
-            }
-
-            // 按目标码率节流，别把上行塞满
-            pace(f.packet.length);
-
-            boolean ok;
+            boolean ok = false;
             try {
-                ok = transport.send(f.packet);
+                if (!transport.connected()) {
+                    dropInFlight("disconnected", true);
+                    continue;
+                }
+
+                long ageMs = (System.nanoTime() - f.createdNs) / 1_000_000L;
+                if (!f.config && ageMs > MAX_FRAME_AGE_MS) {
+                    dropInFlight("stale", true);
+                    continue;
+                }
+
+                long delay = estimatedQueueDelayMs();
+                if (!f.config && delay > HARD_BACKOFF_DELAY_MS) {
+                    // 硬退积压：清掉 waiting，只保留最新配置；从关键帧重新开始
+                    dropInFlight("queue backpressure", true);
+                    synchronized (lock) { clearWaitingLocked(); }
+                    continue;
+                }
+
+                if (h264 && !f.config && syncState == SyncState.WAIT_CONFIG) {
+                    dropInFlight("waiting config", true);
+                    continue;
+                }
+
+                pace(f.packet.length);
+
+                // pace 结束后状态可能已变（断线、重置），再确认一次
+                if (!transport.connected()) {
+                    dropInFlight("disconnected after pace", true);
+                    continue;
+                }
+                synchronized (lock) {
+                    if (h264 && !f.config && syncState == SyncState.WAIT_CONFIG) {
+                        // 状态在等待期间被重置，这一帧不能发
+                    } else {
+                        ok = transport.send(f.packet);
+                    }
+                }
             } catch (Throwable t) {
                 ok = false;
+            } finally {
+                synchronized (lock) {
+                    if (inFlight == f) {
+                        inFlight = null;
+                        inFlightBytes = 0;
+                    }
+                }
             }
 
-            synchronized (lock) {
-                if (!queue.isEmpty() && queue.peekFirst() == f) queue.pollFirst();
-                queuedBytes -= f.packet.length;
-                if (queuedBytes < 0) queuedBytes = 0;
-            }
-
+            long completedNs = System.nanoTime();
             if (ok) {
                 sentFrames++;
                 sentBytes += f.packet.length;
                 secondBytes += f.packet.length;
-                lastSentSeq = f.seq;
                 lastSendAtMs = System.currentTimeMillis();
+                if (!f.config) {
+                    lastSentSeq = f.seq;
+                }
+                synchronized (lock) {
+                    if (h264) {
+                        if (f.config) syncState = SyncState.WAIT_IDR;
+                        else if (f.key) syncState = SyncState.STREAMING;
+                    }
+                }
             } else {
                 droppedFrames++;
                 lastDropAtMs = System.currentTimeMillis();
-                if (h264) needSync();
+                if (h264) needSync("send failed");
                 notifyCongestion();
             }
+            // 记录实际发送完成时刻，令牌桶按这个时刻补充
+            refillNanos = completedNs;
 
             long now = System.currentTimeMillis();
             if (now - lastSecond >= 1000) {
@@ -193,47 +383,110 @@ public final class VideoSender {
         }
     }
 
-    /** 简单匀速节流：发一帧就睡够这帧「理论传输时间」，避免瞬时把带宽打满。 */
-    private void pace(int bytes) {
-        int rate = targetBytesPerSec;
-        if (rate <= 0) return;
-        long now = System.nanoTime();
-        long costNanos = (long) (bytes * 1_000_000_000.0 / rate);
-        long due = lastSendNanos + costNanos;
-        if (lastSendNanos > 0 && now < due) {
-            long sleepMs = (due - now) / 1_000_000L;
-            if (sleepMs > 0) {
-                try { Thread.sleep(Math.min(sleepMs, 120)); } catch (InterruptedException ignored) {}
-            }
-        }
-        lastSendNanos = Math.max(now, due);
-    }
-
-    private void dropAllAndSync() {
+    private void dropInFlight(String why, boolean sync) {
         synchronized (lock) {
-            if (!queue.isEmpty()) {
-                droppedFrames += queue.size();
-                queue.clear();
-                queuedBytes = 0;
+            if (inFlight != null) {
+                droppedFrames++;
+                if ("stale".equals(why)) droppedStale++;
+                inFlight = null;
+                inFlightBytes = 0;
             }
         }
         lastDropAtMs = System.currentTimeMillis();
-        if (h264) needSync();
+        if (sync && h264) needSync(why);
+        notifyCongestion();
     }
 
-    private final java.util.concurrent.atomic.AtomicBoolean inSync =
-            new java.util.concurrent.atomic.AtomicBoolean(false);
-
     /**
-     * 请求重新同步（关键帧 + 配置）。
-     *
-     * 带重入保护：监听者收到通知后可能会立刻补发 SPS/PPS、又触发一次丢帧，
-     * 没有这个标记就会无限递归下去。
+     * 单调时钟令牌桶。速率每次循环都重新读取，rate 变化立即生效。
+     * 循环 sleep 直到令牌足够，绝不因为单次 sleep 上限而提前发送。
      */
-    private void needSync() {
+    private void pace(int bytes) {
+        int rate = effectiveRate();
+        if (rate <= 0) return;
+        double maxTokens = rate * MAX_BURST_MS / 1000.0;
+        while (running) {
+            long now = System.nanoTime();
+            long dt = now - refillNanos;
+            if (dt > 0) {
+                tokens += dt * (double) rate / 1_000_000_000.0;
+                if (tokens > maxTokens) tokens = maxTokens;
+                refillNanos = now;
+            }
+            if (tokens >= bytes) {
+                tokens -= bytes;
+                return;
+            }
+            long needNs = (long) ((bytes - tokens) * 1_000_000_000.0 / rate);
+            long sleepMs = needNs / 1_000_000L;
+            try {
+                Thread.sleep(Math.max(1, Math.min(sleepMs, 50)));
+            } catch (InterruptedException e) {
+                return;
+            }
+        }
+    }
+
+    /** estimatedQueueDelay = queuedBytes / measuredBytesPerSecond。 */
+    public long estimatedQueueDelayMs() {
+        long bytes = queuedBytes();
+        long lower = transport.queuedBytes();
+        if (lower > 0) bytes += lower;
+        long socket = transport.socketQueuedBytes();
+        if (socket > 0) bytes += socket;
+        long rate = effectiveRate();
+        if (rate <= 0) rate = MIN_RATE;
+        return bytes * 1000L / rate;
+    }
+
+    /** waiting + inFlight，底层队列未知时按 0 计（上层可单独读 transport）。 */
+    public long queuedBytes() {
+        synchronized (lock) { return waitingBytes + inFlightBytes; }
+    }
+
+    public long waitingBytes() {
+        synchronized (lock) { return waitingBytes; }
+    }
+
+    public long inFlightBytes() {
+        synchronized (lock) { return inFlightBytes; }
+    }
+
+    public int queuedFrames() {
+        synchronized (lock) { return waiting.size() + (inFlight == null ? 0 : 1); }
+    }
+
+    public boolean congested() {
+        long d = estimatedQueueDelayMs();
+        return d >= SUPPRESS_QUEUE_DELAY_MS;
+    }
+
+    public boolean shouldSuppressNewFrames() {
+        return queuedFrames() >= MAX_FRAMES || congested();
+    }
+
+    public long droppedFrames() { return droppedFrames; }
+    public long droppedStaleFrames() { return droppedStale; }
+    public long sentFrames() { return sentFrames; }
+    public long sentBytes() { return sentBytes; }
+    public long instantBps() { return instantBps; }
+    public long lastSendAtMs() { return lastSendAtMs; }
+    public long lastDropAtMs() { return lastDropAtMs; }
+    public int lastSentSeq() { return lastSentSeq; }
+    public int lastOfferedSeq() { return lastOfferedSeq; }
+
+    /** 队列有东西、但超过 1.5 秒没发出去 —— 链路卡住了。 */
+    public boolean stalled() {
+        return queuedFrames() > 0 && lastSendAtMs > 0
+                && System.currentTimeMillis() - lastSendAtMs > 1500;
+    }
+
+    private void needSync(String why) {
+        synchronized (lock) {
+            if (h264) syncState = SyncState.WAIT_CONFIG;
+        }
         Listener l = listener;
-        if (l == null) return;
-        if (!inSync.compareAndSet(false, true)) return;
+        if (l == null || !inSync.compareAndSet(false, true)) return;
         try {
             l.onNeedKeyFrame();
         } catch (Throwable ignored) {
@@ -249,41 +502,15 @@ public final class VideoSender {
         }
     }
 
-    public long queuedBytes() {
-        synchronized (lock) { return queuedBytes; }
-    }
-
-    public int queuedFrames() {
-        synchronized (lock) { return queue.size(); }
-    }
-
-    public long droppedFrames() { return droppedFrames; }
-
-    public long sentFrames() { return sentFrames; }
-
-    public long sentBytes() { return sentBytes; }
-
-    public long instantBps() { return instantBps; }
-
-    public long lastSendAtMs() { return lastSendAtMs; }
-
-    public long lastDropAtMs() { return lastDropAtMs; }
-
-    public int lastSentSeq() { return lastSentSeq; }
-
-    public int lastOfferedSeq() { return lastOfferedSeq; }
-
-    /** 队列里有东西、但已经 1.5 秒没发出去 —— 链路卡住了。 */
-    public boolean stalled() {
-        return queuedFrames() > 0 && lastSendAtMs > 0
-                && System.currentTimeMillis() - lastSendAtMs > 1500;
-    }
-
     public void stop() {
         running = false;
         synchronized (lock) {
-            queue.clear();
-            queuedBytes = 0;
+            clearWaitingLocked();
+            if (inFlight != null) {
+                inFlight = null;
+                inFlightBytes = 0;
+            }
+            pendingConfig = null;
             lock.notifyAll();
         }
         Thread t = thread;
