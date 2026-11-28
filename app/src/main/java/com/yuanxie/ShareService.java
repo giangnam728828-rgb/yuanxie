@@ -260,8 +260,10 @@ public class ShareService extends Service {
     private volatile boolean guestH264 = false;
     /** 丢帧/换编码器之后，还没等到关键帧：这期间不往网络送 P 帧 */
     private volatile boolean waitingKeyframe = true;
-    /** SPS/PPS 这一轮是否已经发过（解码器必须先收到它） */
-    private volatile boolean configSent = false;
+    /** 关键帧请求节流：避免丢帧风暴时反复重建编码器/重复请求 */
+    private volatile long lastKeyframeRequestAt = 0;
+    /** 最近一次送进 sender 的 H.264 序号，用来发现编码回调的序号缺口 */
+    private volatile int lastH264Seq = 0;
 
     /** 视频帧序号：JPEG 和 H.264 共用一个计数器，接收端靠它发现丢帧 */
     private final java.util.concurrent.atomic.AtomicInteger seqCounter =
@@ -873,7 +875,7 @@ public class ShareService extends Service {
                 // 新连接：对方还没声明支持 H.264，关键帧/配置都要重新来一遍
                 guestH264 = false;
                 waitingKeyframe = true;
-                configSent = false;
+                if (sender != null) sender.resetSync("transport reopened");
                 sendVideoMode();
                 // 请对方重新声明解码能力：对面可能在我们之前就进房间了，
                 // 它的 videoCap 只在它自己建连时发一次，不重新问就永远收不到。
@@ -1473,8 +1475,8 @@ public class ShareService extends Service {
         encoderSurface = enc.inputSurface();
         h264Mode = true;
         waitingKeyframe = true;
-        configSent = false;
         lastCsd = null;
+        if (sender != null) sender.resetSync("h264 enable");
         applyDisplay(encW, encH,
                 Math.max(1, (int) (dm.densityDpi * scale)), encoderSurface);
         // JPEG 的 ImageReader 这时已经不再被 VirtualDisplay 使用，可以关掉省内存
@@ -1503,30 +1505,43 @@ public class ShareService extends Service {
 
             @Override public void onFrame(byte[] data, boolean keyFrame, long ptsUs) {
                 if (!h264Mode || data == null || data.length == 0) return;
+                VideoSender snd = sender;
+                if (snd == null || !snd.isH264()) return;
                 if (data.length > VideoEncoder.MAX_UNIT_BYTES) {
                     // 单包太大，中继/直连都不适合发：请求降码率并等下一个关键帧
                     statDrop++;
                     waitingKeyframe = true;
+                    snd.resetSync("oversized encoded frame");
                     degradeH264();
-                    requestKeyFrameAndConfig();
+                    requestKeyFrameAndConfig("oversized encoded frame");
                     return;
+                }
+                VideoSender.SyncState state = snd.syncState();
+                if (state == VideoSender.SyncState.WAIT_CONFIG) {
+                    statKeyframeWait++;
+                    return;
+                }
+                if (state == VideoSender.SyncState.WAIT_IDR && !keyFrame) {
+                    statKeyframeWait++;
+                    return;   // 旧参考链里的 P 帧不能独立解码
                 }
                 if (waitingKeyframe && !keyFrame) {
                     statKeyframeWait++;
-                    return;   // 还没拿到关键帧：P 帧送过去也解不出来，不发
+                    return;
                 }
-                if (keyFrame) waitingKeyframe = false;
                 int seq = seqCounter.incrementAndGet();
                 statLastSeq = seq;
-                byte[] pkt = Frames.h264(realW, realH, seq, System.currentTimeMillis(),
+                byte[] pkt = Frames.h264(realW, realH, seq, System.currentTimeMillis(), ptsUs,
                         keyFrame, false, data);
-                noteSeq(seq);
-                VideoSender snd = sender;
-                if (snd != null && snd.offer(pkt, keyFrame, seq)) {
+                if (snd.offer(pkt, keyFrame, seq)) {
+                    lastH264Seq = seq;
+                    if (keyFrame) waitingKeyframe = false;
+                    noteSeq(seq);
                     statH264Frames++;
                 } else {
                     statDrop++;
                     waitingKeyframe = true;
+                    if (h264Mode) requestKeyFrameAndConfig("offer rejected");
                 }
             }
 
@@ -1537,26 +1552,40 @@ public class ShareService extends Service {
         };
     }
 
-    /** 发编码器配置（SPS/PPS）。解码器必须先收到它。 */
+    /** 发编码器配置（SPS/PPS）。独立通道，不能被普通帧队列淘汰。 */
     private void sendVideoConfig(byte[] csd) {
         if (csd == null || csd.length == 0) return;
         // 配置包不占新的帧序号：它不是一个可显示帧，接收端按 C=1 单独处理
         int seq = seqCounter.get();
-        byte[] pkt = Frames.h264(realW, realH, seq, System.currentTimeMillis(), true, true, csd);
+        byte[] pkt = Frames.h264(realW, realH, seq, System.currentTimeMillis(), 0L,
+                true, true, csd);
         VideoSender snd = sender;
-        if (snd != null) snd.offer(pkt, true, seq);
-        configSent = true;
-        statConfigSent++;
+        if (snd != null && snd.offerConfig(pkt)) statConfigSent++;
     }
 
     /** 请求立刻补关键帧，并把 SPS/PPS 再发一遍（丢帧/重连后必须）。 */
     private void requestKeyFrameAndConfig() {
+        requestKeyFrameAndConfig("requested");
+    }
+
+    /**
+     * 合并短时间内的重复请求：丢帧风暴里每个 P 帧都会触发一次，
+     * 不去重就会不断重建编码器，反而永远拿不到稳定的新 IDR。
+     */
+    private void requestKeyFrameAndConfig(String why) {
+        if (!h264Mode) return;
+        long now = System.currentTimeMillis();
+        if (now - lastKeyframeRequestAt < 500L) return;
+        lastKeyframeRequestAt = now;
+        waitingKeyframe = true;
+        VideoSender snd = sender;
+        if (snd != null) snd.resetSync(why);
         VideoEncoder enc = encoder;
         if (enc != null) {
             try { enc.requestKeyFrame(); } catch (Throwable ignored) {}
         }
         byte[] csd = lastCsd;
-        if (csd != null && h264Mode) sendVideoConfig(csd);
+        if (csd != null) sendVideoConfig(csd);
     }
 
     /** 告诉对方当前的视频模式（H.264 或 JPEG）。 */
@@ -1584,7 +1613,7 @@ public class ShareService extends Service {
         if (!h264Mode) return;
         h264Mode = false;
         waitingKeyframe = true;
-        configSent = false;
+        lastKeyframeRequestAt = 0;
         guestH264 = false;
         VideoEncoder enc = encoder;
         encoder = null;
@@ -1631,7 +1660,7 @@ public class ShareService extends Service {
         encoderSurface = enc.inputSurface();
         statEncoderRebuild++;
         waitingKeyframe = true;
-        configSent = false;
+        lastKeyframeRequestAt = 0;
         // 新 Surface 先挂上去，再停旧编码器，避免中间有一段时间没有画面源
         applyDisplay(encW, encH, Math.max(1, (int) (dm.densityDpi * scale)), encoderSurface);
         if (old != null) { try { old.stop(); } catch (Throwable ignored) {} }
@@ -1660,7 +1689,7 @@ public class ShareService extends Service {
         }
         lastCsd = null;
         waitingKeyframe = true;
-        configSent = false;
+        lastKeyframeRequestAt = 0;
     }
 
     // ================= 自适应码率与画质（F） =================

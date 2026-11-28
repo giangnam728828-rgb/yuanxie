@@ -107,6 +107,7 @@ public final class VideoSender {
     private volatile long droppedStale;
     private volatile long droppedConfig;
     private volatile int lastOfferedSeq;
+    private volatile int lastAcceptedSeq;
     private volatile int lastSentSeq;
 
     private final AtomicBoolean inSync = new AtomicBoolean(false);
@@ -177,62 +178,68 @@ public final class VideoSender {
             return false;
         }
         lastOfferedSeq = seq;
-        if (!transport.connected()) {
-            // 没连上直接丢；这不叫拥塞，不触发降档
-            return false;
-        }
+        if (!transport.connected()) return false;
 
         boolean dropped = false;
-        boolean changedState = false;
+        boolean startStreaming = false;
         synchronized (lock) {
             if (h264) {
-                if (syncState == SyncState.WAIT_CONFIG) {
-                    // 配置还没准备好，不发送任何普通帧（包括 IDR）
-                    return false;
-                }
-                if (syncState == SyncState.WAIT_IDR && !keyFrame) {
-                    // 只等关键帧；P 帧进来也没法独立解码
-                    return false;
-                }
-            }
-
-            while (!waiting.isEmpty()
-                    && (waiting.size() >= MAX_FRAMES || waitingBytes + packet.length > MAX_BYTES)) {
-                Frame old = waiting.pollFirst();
-                if (old == null) break;
-                waitingBytes -= old.packet.length;
-                droppedFrames++;
-                dropped = true;
-            }
-            if (waitingBytes + packet.length > MAX_BYTES) {
-                // 单个大帧超过整个队列预算：不允许绕过上限直接入队
-                droppedFrames++;
-                dropped = true;
-                if (h264 && !keyFrame) {
+                if (syncState == SyncState.WAIT_CONFIG) return false;
+                if (syncState == SyncState.WAIT_IDR && !keyFrame) return false;
+                if (syncState == SyncState.STREAMING && !keyFrame && lastAcceptedSeq > 0
+                        && seq != lastAcceptedSeq + 1) {
+                    droppedFrames++;
+                    lastDropAtMs = System.currentTimeMillis();
+                    clearWaitingLocked();
                     syncState = SyncState.WAIT_CONFIG;
-                    changedState = true;
+                    dropped = true;
                 }
-            } else {
-                waiting.addLast(new Frame(packet, keyFrame, false, seq));
-                waitingBytes += packet.length;
-                if (h264 && keyFrame && syncState == SyncState.WAIT_IDR) {
-                    // 新 IDR 到达：清掉旧参考链残留（配置包保留）
-                    waiting.clear();
-                    waitingBytes = 0;
+            }
+            if (!dropped && shouldSuppressNewFrames()) {
+                droppedFrames++;
+                lastDropAtMs = System.currentTimeMillis();
+                dropped = true;
+            }
+            if (!dropped) {
+                while (!waiting.isEmpty()
+                        && (waiting.size() >= MAX_FRAMES
+                        || waitingBytes + packet.length > MAX_BYTES)) {
+                    Frame old = waiting.pollFirst();
+                    if (old == null) break;
+                    waitingBytes -= old.packet.length;
+                    droppedFrames++;
+                    dropped = true;
+                }
+                if (waitingBytes + packet.length > MAX_BYTES) {
+                    droppedFrames++;
+                    dropped = true;
+                } else {
                     waiting.addLast(new Frame(packet, keyFrame, false, seq));
                     waitingBytes += packet.length;
-                    syncState = SyncState.STREAMING;
-                    changedState = true;
+                    lastAcceptedSeq = seq;
+                    if (h264 && keyFrame && syncState == SyncState.WAIT_IDR) {
+                        // 新 IDR 到达：清掉旧参考链残留（配置包保留在单独通道）。
+                        clearWaitingLocked();
+                        waiting.addLast(new Frame(packet, keyFrame, false, seq));
+                        waitingBytes += packet.length;
+                        syncState = SyncState.STREAMING;
+                        startStreaming = true;
+                    }
+                    lock.notifyAll();
                 }
-                lock.notifyAll();
+            }
+            if (dropped && h264) {
+                syncState = SyncState.WAIT_CONFIG;
             }
         }
-        if (changedState && h264) needSync("queue reset");
         if (dropped) {
+            lastDropAtMs = System.currentTimeMillis();
             if (h264) needSync("frame dropped");
             notifyCongestion();
+            return false;
         }
-        return !dropped;
+        if (startStreaming && h264) markConfigReady();
+        return true;
     }
 
     /** 投递编码器配置（SPS/PPS）。单独存放，不能被普通帧淘汰。 */
@@ -258,11 +265,17 @@ public final class VideoSender {
 
     public SyncState syncState() { return syncState; }
 
-    public void resetSync(String why) {
+    /** 只清状态，不触发 onNeedKeyFrame；供 needSync 内部复用，避免递归。 */
+    public void forceWaitConfig() {
         synchronized (lock) {
             syncState = SyncState.WAIT_CONFIG;
             clearWaitingLocked();
+            lastAcceptedSeq = 0;
         }
+    }
+
+    public void resetSync(String why) {
+        forceWaitConfig();
         needSync(why);
     }
 
