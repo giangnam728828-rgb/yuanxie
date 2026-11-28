@@ -58,18 +58,27 @@ public final class Frames {
      * @param realH   对方屏幕真实高度
      * @param seq     帧序号，从 1 开始连续递增；解码端靠它发现丢包
      * @param tsMs    编码完成的时刻（发送端本地时钟，毫秒）
+     * @param ptsUs   编码器实际输出的 presentationTimeUs；不能假定所有档位都是 30fps
      * @param keyFrame 是否关键帧（IDR）。恢复时必须从关键帧开始
      * @param config  是否是编码器配置数据（SPS/PPS）。必须是解码器启动前第一包
      * @param data    Annex-B 格式的 H.264 数据
      */
-    public static byte[] h264(int realW, int realH, int seq, long tsMs,
+    public static byte[] h264(int realW, int realH, int seq, long tsMs, long ptsUs,
                               boolean keyFrame, boolean config, byte[] data) {
         return frame("{\"K\":" + KIND_H264
                 + ",\"M\":[" + realW + "," + realH + "]"
                 + ",\"N\":" + seq
                 + ",\"T\":" + tsMs
+                + ",\"P\":" + ptsUs
                 + ",\"I\":" + (keyFrame ? 1 : 0)
                 + ",\"C\":" + (config ? 1 : 0) + "}", data);
+    }
+
+    /** 旧调用方的兼容入口：没有 PTS 语义，按 0 传递。 */
+    @Deprecated
+    public static byte[] h264(int realW, int realH, int seq, long tsMs,
+                              boolean keyFrame, boolean config, byte[] data) {
+        return h264(realW, realH, seq, tsMs, 0L, keyFrame, config, data);
     }
 
     /**
