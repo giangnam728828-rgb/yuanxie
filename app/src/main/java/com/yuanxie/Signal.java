@@ -74,6 +74,7 @@ public class Signal {
         if (direct) {
             running = true;
             startDirect();
+            startPingLoop();
             return;
         }
         if (relayBase.isEmpty() || !relayBase.startsWith("ws")) {
@@ -84,6 +85,24 @@ public class Signal {
         connect();
         startWatchdog();
         pingPeer();
+        startPingLoop();
+    }
+
+    /** 定期 ping/pong 测 RTT；路径选择必须看实测值，不能只看"是否连上"。 */
+    private void startPingLoop() {
+        Thread t = new Thread(() -> {
+            while (running) {
+                try { Thread.sleep(3000); } catch (InterruptedException e) { return; }
+                if (!running || !connected()) continue;
+                try {
+                    JSONObject p = new JSONObject();
+                    p.put("ts", System.currentTimeMillis());
+                    sendTag("ping", p);
+                } catch (Throwable ignored) {}
+            }
+        }, "yx-signal-ping");
+        t.setDaemon(true);
+        t.start();
     }
 
     // ---------- 直连模式 ----------
@@ -114,6 +133,32 @@ public class Signal {
     }
 
     public boolean isDirect() { return direct; }
+
+    public long lastRttMs() { return lastRttMs; }
+
+    public long failedSends() {
+        DirectLink d = link;
+        return failedSends.get() + (d == null ? 0 : d.failedSends());
+    }
+
+    public long rejectedBytes() {
+        DirectLink d = link;
+        return rejectedBytes.get() + (d == null ? 0 : d.rejectedBytes());
+    }
+
+    private static boolean isTouchEvent(JSONObject o) {
+        String tag = o.optString("tag", o.optString("t", ""));
+        if (!("cmd".equals(tag) || "tapScreen".equals(tag))) return false;
+        return o.has("type") && o.optString("type", "").startsWith("touch");
+    }
+
+    private long pendingTextBytes() {
+        long bytes = 0;
+        for (String s : pending) {
+            if (s != null) bytes += s.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+        }
+        return bytes;
+    }
 
     /**
      * 直连的收发走 DirectLink，但对上层完全透明：
@@ -505,8 +550,26 @@ public class Signal {
         }
     }
 
-    /** 某些环境会把头部当成独立消息发来，这里兜一下。 */
+    /** 某些环境会把头部当成独立消息发来，这里兜一下；同时处理 ping/pong。 */
     private void detectEnd(JSONObject o) {
+        String tag = o.optString("tag", o.optString("t", ""));
+        if ("ping".equals(tag)) {
+            long ts = o.optLong("ts", 0);
+            try {
+                JSONObject p = new JSONObject();
+                p.put("ts", ts);
+                sendTag("pong", p);
+            } catch (Throwable ignored) {}
+            return;
+        }
+        if ("pong".equals(tag)) {
+            long ts = o.optLong("ts", 0);
+            if (ts > 0) {
+                long rtt = System.currentTimeMillis() - ts;
+                if (rtt >= 0 && rtt < 60_000) lastRttMs = rtt;
+            }
+            return;
+        }
         RemoteSession rs = RemoteSession.get();
         if (rs != null && o.has("M")) rs.setMeta(o);
     }
@@ -524,6 +587,12 @@ public class Signal {
     private volatile String closingReason = "";
     /** 上次补网络细节的时间，避免每次重连都做一遍 DNS */
     private volatile long lastHintAt = 0;
+    /** 最近的发送统计：路径选择只看实测值，不看"理论连接类型"。 */
+    private final java.util.concurrent.atomic.AtomicLong failedSends =
+            new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong rejectedBytes =
+            new java.util.concurrent.atomic.AtomicLong();
+    private volatile long lastRttMs = -1;
     private final java.util.concurrent.atomic.AtomicBoolean reconnecting =
             new java.util.concurrent.atomic.AtomicBoolean(false);
 
@@ -544,21 +613,35 @@ public class Signal {
 
     public void send(JSONObject o) {
         String s = o.toString();
+        boolean touch = isTouchEvent(o);
         DirectLink d = link;
         if (d != null) {
-            if (!d.sendText(s) && pending.size() < PENDING_MAX) pending.add(s);
+            if (!d.sendText(s)) {
+                noteSendFailure(s.length());
+                // 触控事件只对当下有效：断线后重放旧手势会让远端手指"卡住再动一下"。
+                if (!touch && pending.size() < PENDING_MAX) pending.add(s);
+            }
             return;
         }
         okhttp3.WebSocket w = ws;
         if (w == null) {
-            if (pending.size() < PENDING_MAX) pending.add(s);
+            if (!touch && pending.size() < PENDING_MAX) pending.add(s);
             return;
         }
         try {
-            if (!w.send(s) && pending.size() < PENDING_MAX) pending.add(s);
+            if (!w.send(s)) {
+                noteSendFailure(s.length());
+                if (!touch && pending.size() < PENDING_MAX) pending.add(s);
+            }
         } catch (Exception e) {
-            if (pending.size() < PENDING_MAX) pending.add(s);
+            noteSendFailure(s.length());
+            if (!touch && pending.size() < PENDING_MAX) pending.add(s);
         }
+    }
+
+    private void noteSendFailure(long bytes) {
+        failedSends.incrementAndGet();
+        rejectedBytes.addAndGet(Math.max(0, bytes));
     }
 
     public void sendTag(String tag, JSONObject payload) {
@@ -582,8 +665,11 @@ public class Signal {
         okhttp3.WebSocket w = ws;
         if (w == null || data == null || data.length == 0) return false;
         try {
-            return w.send(okio.ByteString.of(data));
+            boolean ok = w.send(okio.ByteString.of(data));
+            if (!ok) noteSendFailure(data.length);
+            return ok;
         } catch (Exception e) {
+            noteSendFailure(data == null ? 0 : data.length);
             return false;
         }
     }
@@ -610,36 +696,23 @@ public class Signal {
         }
     }
 
-    private java.lang.reflect.Method queueSizeMethod;
-    private boolean queueSizeBroken = false;
-
     /**
-     * WebSocket 里还没真正写出去的字节数 —— 这是**真正的拥塞信号**。
-     *
-     * OkHttp 的发送队列上限高达 16MB，如果上行跟不上，帧会在内存里越堆越多，
-     * 对方看到的画面就越来越滞后（「越用越卡」就是这么来的）。
-     * 只有读到这个数字，发送端才知道「我发得太快了」。
-     *
-     * 反射失败时返回 0（当作不堵），保证功能不受影响。
+     * 底层传输待发字节数。-1 表示未连接或状态未知；调用方不得把 -1 当 0。
+     * 直连用 DirectLink 的有界队列，中继直接读 OkHttp 公开的 queueSize()。
      */
     public long queuedBytes() {
+        long pendingBytes = pendingTextBytes();
         DirectLink d = link;
-        if (d != null) return d.queuedBytes();
-        if (queueSizeBroken) return 0;
+        if (d != null) {
+            if (!d.connected()) return -1L;
+            return pendingBytes + d.queuedBytes();
+        }
+        okhttp3.WebSocket w = ws;
+        if (w == null || connectedAt <= 0) return -1L;
         try {
-            okhttp3.WebSocket w = ws;
-            if (w == null) return 0;
-            if (queueSizeMethod == null) {
-                java.lang.reflect.Method m = w.getClass().getMethod("queueSize");
-                m.setAccessible(true);
-                queueSizeMethod = m;
-            }
-            Object v = queueSizeMethod.invoke(w);
-            return v instanceof Long ? (Long) v : 0L;
+            return pendingBytes + w.queueSize();
         } catch (Throwable t) {
-            queueSizeBroken = true;
-            queueSizeMethod = null;
-            return 0;
+            return -1L;
         }
     }
 

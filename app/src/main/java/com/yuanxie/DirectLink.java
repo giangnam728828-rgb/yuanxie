@@ -70,8 +70,31 @@ public class DirectLink {
     private volatile boolean running;
     private volatile boolean opened;
 
-    private final LinkedBlockingQueue<byte[]> queue = new LinkedBlockingQueue<>();
+    private static final class Item {
+        final byte[] data;
+        final long enqueuedAtMs;
+        final boolean video;
+        Item(byte[] data, boolean video) {
+            this.data = data;
+            this.enqueuedAtMs = System.currentTimeMillis();
+            this.video = video;
+        }
+    }
+
+    /** 每条连接一份队列，换连接时整体替换，旧写线程不会拿到新连接的包。 */
+    private volatile LinkedBlockingQueue<Item> queue = new LinkedBlockingQueue<>();
+    /** 保护「连接身份 + 队列 + 预留字节」的一致性：检查容量和入队必须是原子的。 */
+    private final Object gate = new Object();
+    /** 已预留的字节（等待 + 在途），入队时 +，真正写完或丢弃时 -。 */
     private final AtomicLong queued = new AtomicLong();
+    /** 写线程正在写 socket 的字节；仍计入 queued，不参与生产者淘汰。 */
+    private final AtomicLong inFlightBytes = new AtomicLong();
+    private final AtomicLong failedSends = new AtomicLong();
+    private final AtomicLong rejectedBytes = new AtomicLong();
+    private final AtomicLong droppedBytes = new AtomicLong();
+    private final AtomicLong droppedVideoBytes = new AtomicLong();
+    private final AtomicLong queuedWaitTotalMs = new AtomicLong();
+    private final AtomicLong queuedWaitSamples = new AtomicLong();
     private final AtomicBoolean notified = new AtomicBoolean(false);
 
     public DirectLink(boolean host, String addr, int port, String code, Callback cb) {
@@ -148,18 +171,23 @@ public class DirectLink {
 
     private void prepare(Socket s) throws IOException {
         s.setTcpNoDelay(true);
-        sock = s;
-        in = s.getInputStream();
-        out = s.getOutputStream();
-        Thread r = new Thread(this::readLoop, "yx-direct-r");
+        LinkedBlockingQueue<Item> q = new LinkedBlockingQueue<>();
+        OutputStream o = s.getOutputStream();
+        synchronized (gate) {
+            sock = s;
+            in = s.getInputStream();
+            out = o;
+            queue = q;
+        }
+        Thread r = new Thread(() -> readLoop(s), "yx-direct-r");
         r.setDaemon(true);
         r.start();
-        Thread w = new Thread(this::writeLoop, "yx-direct-w");
+        Thread w = new Thread(() -> writeLoop(s, q, o), "yx-direct-w");
         w.setDaemon(true);
         w.start();
     }
 
-    private void readLoop() {
+    private void readLoop(Socket s) {
         byte[] head = new byte[5];
         try {
             while (running) {
@@ -199,24 +227,45 @@ public class DirectLink {
                 }
             }
         } catch (Throwable t) {
-            if (running) finish(why(t), host);
+            if (running) finish(s, why(t), host);
         }
     }
 
-    private void writeLoop() {
+    private void writeLoop(Socket s, LinkedBlockingQueue<Item> q, OutputStream mine) {
         try {
             while (running) {
-                byte[] p = queue.take();
+                Item item = q.take();
                 OutputStream o = out;
-                if (o == null) break;
-                o.write(p);
-                o.flush();
-                queued.addAndGet(-p.length);
+                // 连接已经换掉或关闭：这条队列里的包不再属于任何活连接，直接丢弃记账。
+                if (o == null || o != mine) {
+                    queued.addAndGet(-item.data.length);
+                    if (item.data.length > 0) {
+                        droppedBytes.addAndGet(item.data.length);
+                        if (item.video) droppedVideoBytes.addAndGet(item.data.length);
+                    }
+                    break;
+                }
+                long wait = System.currentTimeMillis() - item.enqueuedAtMs;
+                if (wait > 0) {
+                    queuedWaitTotalMs.addAndGet(wait);
+                    queuedWaitSamples.incrementAndGet();
+                }
+                inFlightBytes.addAndGet(item.data.length);
+                try {
+                    o.write(item.data);
+                    o.flush();
+                } catch (Throwable t) {
+                    failedSends.incrementAndGet();
+                    throw t;
+                } finally {
+                    inFlightBytes.addAndGet(-item.data.length);
+                    queued.addAndGet(-item.data.length);
+                }
             }
         } catch (InterruptedException ignored) {
             // 正常退出
         } catch (Throwable t) {
-            if (running) finish("网络断开了", host);
+            if (running) finish(s, "网络断开了", host);
         }
     }
 
@@ -244,27 +293,72 @@ public class DirectLink {
     }
 
     private boolean writeRaw(int type, byte[] payload) {
-        if (!running || out == null) return false;
         int n = payload == null ? 0 : payload.length;
-        long pending = queued.get();
-        if (pending + n > MAX_QUEUE_BYTES) return false;
-        byte[] pkt = new byte[5 + n];
-        pkt[0] = (byte) type;
-        pkt[1] = (byte) (n >>> 24);
-        pkt[2] = (byte) (n >>> 16);
-        pkt[3] = (byte) (n >>> 8);
-        pkt[4] = (byte) n;
-        if (n > 0) System.arraycopy(payload, 0, pkt, 5, n);
-        queued.addAndGet(pkt.length);
-        if (!queue.offer(pkt)) {
-            queued.addAndGet(-pkt.length);
-            return false;
+        int total = 5 + n;
+        byte[] pkt;
+        synchronized (gate) {
+            if (!running || out == null) return false;
+            // 容量检查和字节预留必须和入队在同一把锁里完成：
+            // 否则两条线程同时通过检查，队列就会超出上限。
+            if (!reserve(total)) {
+                rejectedBytes.addAndGet(total);
+                return false;
+            }
+            pkt = new byte[total];
+            pkt[0] = (byte) type;
+            pkt[1] = (byte) (n >>> 24);
+            pkt[2] = (byte) (n >>> 16);
+            pkt[3] = (byte) (n >>> 8);
+            pkt[4] = (byte) n;
+            if (n > 0) System.arraycopy(payload, 0, pkt, 5, n);
+            if (!queue.offer(new Item(pkt, type == T_BIN))) {
+                queued.addAndGet(-total);
+                rejectedBytes.addAndGet(total);
+                return false;
+            }
         }
         return true;
     }
 
+    private boolean reserve(int total) {
+        // 检查+预留必须一次成功：CAS 失败只说明别的线程刚好也在占字节，重试即可。
+        while (true) {
+            long cur = queued.get();
+            if (cur + total > MAX_QUEUE_BYTES) return false;
+            if (queued.compareAndSet(cur, cur + total)) return true;
+        }
+    }
+
     public long queuedBytes() {
         return queued.get();
+    }
+
+    /** 正在写 socket、尚未写完的字节。仍计入 {@link #queuedBytes()}。 */
+    public long inFlightBytes() {
+        return inFlightBytes.get();
+    }
+
+    public long failedSends() {
+        return failedSends.get();
+    }
+
+    public long rejectedBytes() {
+        return rejectedBytes.get();
+    }
+
+    /** 断开/换连接时被清掉的字节，其中视频部分单独统计。 */
+    public long droppedBytes() {
+        return droppedBytes.get();
+    }
+
+    public long droppedVideoBytes() {
+        return droppedVideoBytes.get();
+    }
+
+    /** 平均排队等待时间（毫秒）；没有样本返回 -1。 */
+    public long averageQueuedWaitMs() {
+        long n = queuedWaitSamples.get();
+        return n <= 0 ? -1 : queuedWaitTotalMs.get() / n;
     }
 
     public boolean connected() {
@@ -279,16 +373,44 @@ public class DirectLink {
      *                      对方再连回来就行，不用重新授权录屏。
      */
     private void finish(String why, boolean keepListening) {
-        Socket s = sock;
-        sock = null;
-        out = null;
-        in = null;
-        opened = false;
+        finish(null, why, keepListening);
+    }
+
+    /**
+     * @param from 出错的那条连接。传 null 表示「当前连接」；
+     *             旧连接的线程晚到报错时不能关掉已经建立的新连接。
+     */
+    private void finish(Socket from, String why, boolean keepListening) {
+        Socket s;
+        LinkedBlockingQueue<Item> old;
+        synchronized (gate) {
+            if (from != null && sock != from && sock != null) return;
+            s = sock;
+            sock = null;
+            out = null;
+            in = null;
+            opened = false;
+            old = queue;
+            queue = new LinkedBlockingQueue<>();
+        }
         try { if (s != null) s.close(); } catch (Throwable ignored) {}
-        queue.clear();
-        queued.set(0);
-        // 叫醒还堵在 take() 上的写线程，让它看到 out==null 后自己退出
-        queue.offer(new byte[0]);
+        // 只清掉还在等待的包，并把它们的字节从 queued 里扣掉；
+        // 已经交给写线程的包由它自己写完/失败后在 finally 里扣，避免重复扣成负数。
+        List<Item> left = new ArrayList<>();
+        old.drainTo(left);
+        long dropped = 0;
+        long droppedVideo = 0;
+        for (Item it : left) {
+            dropped += it.data.length;
+            if (it.video) droppedVideo += it.data.length;
+        }
+        if (dropped > 0) {
+            queued.addAndGet(-dropped);
+            droppedBytes.addAndGet(dropped);
+            droppedVideoBytes.addAndGet(droppedVideo);
+        }
+        // 叫醒还堵在 take() 上的写线程，让它看到 out 已经不是自己的后退出
+        old.offer(new Item(new byte[0], false));
         if (notified.compareAndSet(false, true) && cb != null) {
             cb.onClosed(why == null ? "已断开" : why);
         }

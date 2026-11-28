@@ -865,13 +865,94 @@ public class ShareService extends Service {
     /** 直连通道（协助方直接连进来时用）；没开直连时为 null */
     private volatile Signal alt;
 
-    /** 当前真正可用的通道：优先直连（延迟只剩运营商那一段），其次中继。 */
+    // ---- 路径选择：默认偏向直连，但必须用实测证据纠正，不能"连上就永远用" ----
+    private volatile boolean preferDirect = true;
+    private long lastPathSwitchAt = 0;
+    private long pathCandidateSince = 0;
+    private boolean pathCandidateDirect = false;
+    private long relayFailSeen = 0;
+    private long directFailSeen = 0;
+
+    /** 当前真正可用的通道：优先选中的路径；选中的断了才回落到另一条。 */
     private Signal active() {
-        Signal b = alt;
-        if (b != null && b.connected()) return b;
-        Signal a = out;
-        if (a != null && a.connected()) return a;
+        Signal d = alt;
+        Signal r = out;
+        boolean dUp = d != null && d.connected();
+        boolean rUp = r != null && r.connected();
+        if (preferDirect) {
+            if (dUp) return d;
+            if (rUp) return r;
+            return null;
+        }
+        if (rUp) return r;
+        if (dUp) return d;
         return null;
+    }
+
+    /**
+     * 每秒给两条路径打分。只有备用路径连续 3 秒都明显更好、且距上次切换
+     * 至少 5 秒，才允许切换 —— 避免网络抖一下就来回跳，画面反复花屏。
+     */
+    private void evaluatePath(Signal direct, Signal relay) {
+        long now = System.currentTimeMillis();
+        if (direct == null || relay == null || !direct.connected() || !relay.connected()) {
+            pathCandidateSince = 0;
+            return;
+        }
+        long df = direct.failedSends();
+        long rf = relay.failedSends();
+        long dDelta = Math.max(0, df - directFailSeen);
+        long rDelta = Math.max(0, rf - relayFailSeen);
+        directFailSeen = df;
+        relayFailSeen = rf;
+
+        long ds = pathScore(direct, dDelta);
+        long rs = pathScore(relay, rDelta);
+        boolean alternativeBetter = preferDirect ? rs + 150 < ds : ds + 150 < rs;
+        boolean alternativeIsDirect = !preferDirect;
+        if (!alternativeBetter) {
+            pathCandidateSince = 0;
+            return;
+        }
+        if (pathCandidateSince == 0 || pathCandidateDirect != alternativeIsDirect) {
+            pathCandidateSince = now;
+            pathCandidateDirect = alternativeIsDirect;
+            return;
+        }
+        if (now - pathCandidateSince < 3000) return;
+        if (now - lastPathSwitchAt < 5000) return;
+        switchPath(alternativeIsDirect, "score direct=" + ds + " relay=" + rs);
+    }
+
+    /** RTT + 排队时延 + 最近发送失败，都是可观测值；数值越小越好。 */
+    private long pathScore(Signal s, long failedDelta) {
+        if (s == null || !s.connected()) return Long.MAX_VALUE;
+        long rtt = s.lastRttMs();
+        if (rtt <= 0) rtt = 200;          // 还没测到 RTT 时不当作最优路径
+        long queued = s.queuedBytes();
+        if (queued < 0) queued = 0;
+        VideoSender snd = sender;
+        long bps = snd == null ? 0 : snd.instantBps();
+        if (bps < 16 * 1024) bps = 16 * 1024;
+        long queueDelay = Math.min(4000, queued * 1000 / bps);
+        long failPenalty = Math.min(900, failedDelta * 150);
+        return rtt + queueDelay + failPenalty;
+    }
+
+    private void switchPath(boolean toDirect, String why) {
+        if (preferDirect == toDirect) return;
+        preferDirect = toDirect;
+        lastPathSwitchAt = System.currentTimeMillis();
+        pathCandidateSince = 0;
+        // 旧路径上的手势和视频参考链都失效了，必须释放/重建。
+        try { ControlService.releaseAll("path switch"); } catch (Throwable ignored) {}
+        waitingKeyframe = true;
+        lastKeyframeRequestAt = 0;
+        VideoSender snd = sender;
+        if (snd != null) snd.resetSync("path switch");
+        sendVideoMode();
+        android.util.Log.i("yuanxie", "传输路径切换：" + (toDirect ? "直连" : "中继")
+                + "（" + why + "）");
     }
 
     /**
@@ -885,6 +966,12 @@ public class ShareService extends Service {
                 guestH264 = false;
                 waitingKeyframe = true;
                 if (sender != null) sender.resetSync("transport reopened");
+                // 新直连刚建立时，如果中继已经在跑，先别立刻切过去：
+                // 等 RTT/队列实测证据，由 evaluatePath() 决定，避免抖动切换。
+                if (directSide) {
+                    Signal relay = out;
+                    if (relay != null && relay.connected()) preferDirect = false;
+                }
                 sendVideoMode();
                 // 请对方重新声明解码能力：对面可能在我们之前就进房间了，
                 // 它的 videoCap 只在它自己建连时发一次，不重新问就永远收不到。
@@ -1729,6 +1816,8 @@ public class ShareService extends Service {
         long dropped = snd.droppedFrames();
         long delta = dropped - adaptDroppedSeen;
         adaptDroppedSeen = dropped;
+        // 先评估路径：一条连上了但很慢的直连，比健康的中继更糟。
+        evaluatePath(alt, out);
         Signal link = active();
         long linkQueue = link == null ? -1 : link.queuedBytes();
         boolean congested = delta > 0 || snd.stalled()
