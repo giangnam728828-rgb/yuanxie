@@ -47,6 +47,9 @@ public class ControlService extends AccessibilityService {
     private float pendingX, pendingY;
     private boolean hasPending, pendingUp, busy, live, forceEnd, first;
     private long gestureStartAt, lastEventAt;
+    /** 上一段还在派发时收到新的 DOWN：等旧手势释放后再开始，避免丢 DOWN。 */
+    private JSONObject pendingDown;
+    private boolean pendingDownApp;
 
     private final Runnable safetyRelease = () -> enqueueRelease("idle timeout");
     private final Runnable maxAgeRelease = () -> enqueueRelease("gesture timeout");
@@ -178,20 +181,20 @@ public class ControlService extends AccessibilityService {
         main.removeCallbacks(safetyRelease);
         main.removeCallbacks(maxAgeRelease);
 
+        boolean startDown = false;
         synchronized (lock) {
             if ("touchDown".equals(type)) {
-                endCurrentLocked("new down");
-                activeId = id;
-                live = true;
-                first = true;
-                stroke = null;
-                busy = false;
-                forceEnd = false;
-                hasPending = true;
-                pendingUp = false;
-                pendingX = lastX = x;
-                pendingY = lastY = y;
-                gestureStartAt = lastEventAt = now;
+                // 上一段（含首段）还在派发时不要覆盖状态，先请求释放，回调后再开始，保证 DOWN 不丢。
+                if (live && busy) {
+                    pendingDown = cmd;
+                    pendingDownApp = appSpace;
+                    forceEnd = true;
+                    hasPending = false;
+                    pendingUp = false;
+                } else {
+                    startDownLocked(cmd, id, x, y, now);
+                    startDown = true;
+                }
             } else if ("touchMove".equals(type)) {
                 if (!live || (activeId != null && !activeId.equals(id))) return;
                 pendingX = x;
@@ -206,6 +209,7 @@ public class ControlService extends AccessibilityService {
                 pendingUp = true;
                 lastEventAt = now;
             } else if ("touchCancel".equals(type)) {
+                pendingDown = null;
                 endCurrentLocked("cancel");
                 return;
             } else {
@@ -213,16 +217,33 @@ public class ControlService extends AccessibilityService {
             }
         }
 
-        if ("touchDown".equals(type)) {
+        if ("touchDown".equals(type) || startDown) {
             main.postDelayed(maxAgeRelease, MAX_GESTURE_MS);
         }
         main.postDelayed(safetyRelease, IDLE_RELEASE_MS);
         dispatcher.execute(this::pump);
     }
 
+    private void startDownLocked(JSONObject cmd, String id, float x, float y, long now) {
+        activeId = id;
+        live = true;
+        first = true;
+        stroke = null;
+        busy = false;
+        forceEnd = false;
+        hasPending = true;
+        pendingUp = false;
+        pendingX = lastX = x;
+        pendingY = lastY = y;
+        gestureStartAt = lastEventAt = now;
+        pendingDown = null;
+    }
+
     private void endCurrentLocked(String why) {
-        if (live && stroke != null && busy) {
+        if (live && busy) {
             forceEnd = true;
+            hasPending = false;
+            pendingUp = false;
             return;
         }
         if (live && stroke != null && !busy) {
@@ -236,6 +257,7 @@ public class ControlService extends AccessibilityService {
         forceEnd = false;
         hasPending = false;
         pendingUp = false;
+        pendingDown = null;
         main.removeCallbacks(safetyRelease);
         main.removeCallbacks(maxAgeRelease);
     }
@@ -251,12 +273,13 @@ public class ControlService extends AccessibilityService {
                 busy = true;
                 forceEnd = false;
                 up = true;
-                sx = sy = 0;
+                sx = lastX;
+                sy = lastY;
                 ex = lastX;
                 ey = lastY;
                 prev = stroke;
             } else {
-                if (!hasPending || stroke == null && !first) return;
+                if (!hasPending || (stroke == null && !first)) return;
                 sx = first ? pendingX : lastX;
                 sy = first ? pendingY : lastY;
                 ex = pendingX;
@@ -270,12 +293,7 @@ public class ControlService extends AccessibilityService {
                 busy = true;
             }
         }
-        if (forceEndGlobal()) return;
         dispatchSegment(prev, sx, sy, ex, ey, begin, up);
-    }
-
-    private boolean forceEndGlobal() {
-        synchronized (lock) { return !live && stroke == null; }
     }
 
     private void dispatchSegment(GestureDescription.StrokeDescription prev,
@@ -319,6 +337,8 @@ public class ControlService extends AccessibilityService {
     private void onSegmentDone(GestureDescription.StrokeDescription next,
                                float x, float y, boolean willContinue, boolean ok) {
         boolean again = false;
+        JSONObject queuedDown = null;
+        boolean queuedDownApp = false;
         synchronized (lock) {
             busy = false;
             if (!ok || !live) {
@@ -327,27 +347,41 @@ public class ControlService extends AccessibilityService {
                 live = false;
                 forceEnd = false;
                 hasPending = false;
-                return;
+                pendingUp = false;
+                queuedDown = pendingDown;
+                queuedDownApp = pendingDownApp;
+                pendingDown = null;
+            } else {
+                stroke = next;
+                lastX = x;
+                lastY = y;
+                if (!willContinue) {
+                    activeId = null;
+                    stroke = null;
+                    live = false;
+                    forceEnd = false;
+                    hasPending = false;
+                    pendingUp = false;
+                    queuedDown = pendingDown;
+                    queuedDownApp = pendingDownApp;
+                    pendingDown = null;
+                } else if (forceEnd) {
+                    forceEnd = false;
+                    hasPending = true;
+                    pendingX = x;
+                    pendingY = y;
+                    pendingUp = true;
+                    again = true;
+                } else {
+                    again = hasPending;
+                }
             }
-            stroke = next;
-            lastX = x;
-            lastY = y;
-            if (!willContinue) {
-                activeId = null;
-                stroke = null;
-                live = false;
-                forceEnd = false;
-                hasPending = false;
-                return;
-            }
-            if (forceEnd) {
-                forceEnd = false;
-                hasPending = true;
-                pendingX = x;
-                pendingY = y;
-                pendingUp = true;
-            }
-            again = hasPending;
+        }
+        if (queuedDown != null) {
+            final JSONObject d = queuedDown;
+            final boolean app = queuedDownApp;
+            dispatcher.execute(() -> handleLive(d, app));
+            return;
         }
         if (again) dispatcher.execute(this::pump);
     }
