@@ -68,6 +68,13 @@ public class RemoteSession extends android.app.Activity {
     private float lastX, lastY;
 
     private static final float SWIPE_THRESHOLD = 24f;
+    private static final long MOVE_INTERVAL_MS = 33L; // ~30Hz
+    private String activeGestureId = "";
+    private int gestureSeq = 0;
+    private float pendingMoveX, pendingMoveY;
+    private boolean pendingMove;
+    private long lastMoveSentAt;
+    private final Runnable moveFlush = this::flushPendingMove;
     private long lastFrameAt = 0;
     /** 播对方手机里播放的声音（视频/音乐） */
     private AudioPlay player;
@@ -420,6 +427,11 @@ public class RemoteSession extends android.app.Activity {
                 }
             }
             @Override public void onClosed(String why) {
+                // 断线：丢弃通道上尚未发出的 MOVE 插槽；默认不重放旧手势，
+                // 重连后由新的 touchDown 生成新的 gestureId。
+                ui.removeCallbacks(moveFlush);
+                pendingMove = false;
+                activeGestureId = "";
                 runOnUiThread(() -> { if (tip != null) setTip(why); });
             }
         });
@@ -743,29 +755,82 @@ public class RemoteSession extends android.app.Activity {
                 downY = lastY = e.getY();
                 downT = System.currentTimeMillis();
                 dragging = false;
+                beginGesture(e.getX(), e.getY());
                 return true;
 
             case MotionEvent.ACTION_MOVE: {
                 if (Math.hypot(e.getX() - downX, e.getY() - downY) > SWIPE_THRESHOLD) dragging = true;
                 lastX = e.getX();
                 lastY = e.getY();
+                queueMove(e.getX(), e.getY());
                 return true;
             }
 
-            case MotionEvent.ACTION_UP: {
-                long held = System.currentTimeMillis() - downT;
-                if (dragging) {
-                    send("swipe", downX, downY, e.getX(), e.getY(), Math.min(held, 600));
-                } else if (held > 550) {
-                    send("long", e.getX(), e.getY(), 0, 0, Math.min(held, 1500));
-                } else {
-                    send("tap", e.getX(), e.getY(), 0, 0, 0);
-                }
+            case MotionEvent.ACTION_UP:
+                // 保证最后一个坐标先处理，再结束手势，不能只靠 ACTION_UP
+                ui.removeCallbacks(moveFlush);
+                pendingMove = false;
+                sendTouch("touchUp", e.getX(), e.getY());
+                activeGestureId = "";
                 dragging = false;
                 return true;
-            }
+
+            case MotionEvent.ACTION_CANCEL:
+                ui.removeCallbacks(moveFlush);
+                pendingMove = false;
+                sendTouch("touchCancel", lastX, lastY);
+                activeGestureId = "";
+                dragging = false;
+                return true;
         }
         return false;
+    }
+
+    private void beginGesture(float x, float y) {
+        ui.removeCallbacks(moveFlush);
+        pendingMove = false;
+        activeGestureId = "g" + Long.toHexString(System.nanoTime());
+        gestureSeq = 0;
+        lastMoveSentAt = 0;
+        sendTouch("touchDown", x, y);
+    }
+
+    /** MOVE 只保留一个待发槽位，30Hz 节流；DOWN/UP/CANCEL 走独立路径不合并。 */
+    private void queueMove(float x, float y) {
+        if (activeGestureId.isEmpty()) return;
+        pendingMoveX = x;
+        pendingMoveY = y;
+        pendingMove = true;
+        long now = System.currentTimeMillis();
+        long wait = lastMoveSentAt == 0 ? 0 : MOVE_INTERVAL_MS - (now - lastMoveSentAt);
+        if (wait <= 0) {
+            flushPendingMove();
+        } else {
+            ui.removeCallbacks(moveFlush);
+            ui.postDelayed(moveFlush, wait);
+        }
+    }
+
+    private void flushPendingMove() {
+        if (!pendingMove || activeGestureId.isEmpty()) return;
+        pendingMove = false;
+        lastMoveSentAt = System.currentTimeMillis();
+        sendTouch("touchMove", pendingMoveX, pendingMoveY);
+    }
+
+    private void sendTouch(String type, float x, float y) {
+        try {
+            float[] a = norm(x, y);
+            if (a == null) return;
+            JSONObject o = new JSONObject();
+            o.put("type", type);
+            o.put("gestureId", activeGestureId);
+            o.put("sequence", gestureSeq++);
+            o.put("x", a[0]);
+            o.put("y", a[1]);
+            o.put("coordinateSpace", lastIsAppFrame ? "app" : "screen");
+            signal.sendTag(lastIsAppFrame ? "tapScreen" : "cmd", o);
+        } catch (Exception ignored) {}
     }
 
     private void send(String type, float x1, float y1, float x2, float y2, long ms) {
@@ -822,6 +887,8 @@ public class RemoteSession extends android.app.Activity {
     @Override protected void onDestroy() {
         if (current == this) current = null;
         ui.removeCallbacksAndMessages(null);
+        pendingMove = false;
+        activeGestureId = "";
         if (signal != null) {
             try { signal.sendTag("bye", new JSONObject()); } catch (Throwable ignored) {}
             signal.stop();

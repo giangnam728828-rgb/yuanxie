@@ -906,6 +906,8 @@ public class ShareService extends Service {
             @Override public void onMessage(JSONObject obj) { hostMessage(obj); }
 
             @Override public void onClosed(String why) {
+                // 通道断开：释放远端正在进行的连续手势，避免手指卡在屏幕上。
+                try { ControlService.releaseAll("transport closed"); } catch (Throwable ignored) {}
                 // 一条断了但另一条还活着，就别报错打扰用户
                 if (active() != null) return;
                 MainActivity ui = MainActivity.current;
@@ -930,9 +932,11 @@ public class ShareService extends Service {
             } catch (Throwable ignored) {}
         } else if ("cmd".equals(tag)) {
             ControlService.run(ShareService.this, obj);
+            if (obj.optString("type", "").startsWith("touch")) return;
             TouchOverlay.dot(ShareService.this, obj.optDouble("x", 0), obj.optDouble("y", 0));
         } else if ("tapScreen".equals(tag) || "swipeScreen".equals(tag)) {
             ControlService.runScreenSpace(ShareService.this, obj, tag.startsWith("swipe"));
+            if (obj.optString("type", "").startsWith("touch")) return;
             TouchOverlay.dot(ShareService.this, obj.optDouble("x", 0), obj.optDouble("y", 0));
         } else if ("back".equals(tag)) {
             ControlService.pressBack();
