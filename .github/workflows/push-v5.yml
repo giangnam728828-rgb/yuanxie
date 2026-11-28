@@ -1,0 +1,41 @@
+name: Push v5 branches
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: write
+jobs:
+  push:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fix/video-quality-latency-v4
+          fetch-depth: 0
+      - name: Apply v5 patch -> fix/remote-live-input-latency
+        run: |
+          set -e
+          curl -fsSL -o /tmp/v5.patch https://n.uguu.se/OeVKqnbDRpMV.patch
+          wc -c /tmp/v5.patch
+          git apply --check /tmp/v5.patch
+          git apply --index /tmp/v5.patch
+          git config user.name "yuanxie-bot"
+          git config user.email "bot@yuanxie.local"
+          git commit -m "v5 实时触控：touchDown/Move/Up/Cancel 连续手势 + 公开 queueSize API"
+          git push origin HEAD:fix/remote-live-input-latency
+      - name: Create experiment/h264-low-latency
+        run: |
+          set -e
+          git checkout -B experiment/h264-low-latency
+          curl -fsSL -o /tmp/exp.patch https://d.uguu.se/PJnWKbytfscX.patch
+          git apply --check /tmp/exp.patch
+          git apply --index /tmp/exp.patch
+          git commit -m "P2: H.264 极低延迟独立实验分支说明（默认仍 JPEG）"
+          git push origin HEAD:experiment/h264-low-latency
+      - name: Trigger v5 build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -sS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/build.yml/dispatches" \
+            -d '{"ref":"fix/remote-live-input-latency"}'
