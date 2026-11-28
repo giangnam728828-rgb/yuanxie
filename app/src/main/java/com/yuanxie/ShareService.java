@@ -158,6 +158,11 @@ public class ShareService extends Service {
     private static final int AUDIO_CHANNELS = AudioShare.CHANNELS;
     private boolean audioOn = true;
     private AudioShare audio;
+    /**
+     * 声音走有界队列：超时或太旧就丢，绝不补发。
+     * 声音一旦积压就会越拖越久，还会把视频挤在后面，只能靠"丢掉"来止血。
+     */
+    private volatile AudioSender audioSender;
 
     /** 麦克风：让对方听到我说话（语音通话的一半） */
     private MicCapture mic;
@@ -200,7 +205,8 @@ public class ShareService extends Service {
             sb.append(" · seq").append(statLastSeq);
             if (ackRttMs >= 0) sb.append(" · 显示往返").append(ackRttMs).append("ms");
             sb.append("\n音频 ").append(micOn ? "麦开" : "麦关")
-              .append(" · 通道 ").append(active() == null ? "未连接" : "已连接");
+              .append(" · 通道 ").append(active() == null ? "未连接" : "已连接")
+              .append(audioStatSuffix());
             return sb.toString();
         }
         sb.append("模式 JPEG")
@@ -217,7 +223,20 @@ public class ShareService extends Service {
           .append(" · 预算").append(bytesPerSecond / 1024).append("KB/s")
           .append(" · 画质").append(jpegBias);
         if (ackRttMs >= 0) sb.append(" · 显示往返").append(ackRttMs).append("ms");
+        sb.append(audioStatSuffix());
         return sb.toString();
+    }
+
+    /**
+     * 声音队列的状态。声音开/关的延迟对比就靠这几个数字：
+     * 队列长期非空或丢包持续增加，说明声音正在拖住链路。
+     */
+    private String audioStatSuffix() {
+        AudioSender s = audioSender;
+        if (s == null) return audioOn ? " · 声音 未启动" : " · 声音 关";
+        return " · 声音 队列" + s.queuedPackets()
+                + " 丢" + s.droppedFullPackets() + "/" + s.droppedStalePackets()
+                + " 败" + s.failedPackets();
     }
 
     /** 诊断：每 2 秒往 logcat 打一行真实运行数据，卡顿时凭这个定位 */
@@ -495,6 +514,14 @@ public class ShareService extends Service {
         adapt.setDaemon(true);
         adapt.start();
 
+        // 声音和麦克风共用一条有界队列：满了丢最旧的，过期的直接不发。
+        // 先建队列再启动采集，否则开头几包会被丢掉。
+        audioSender = new AudioSender(pkt -> {
+            Signal link = active();
+            return link != null && link.sendBytes(pkt);
+        });
+        audioSender.start();
+
         // 抓取系统正在播放的声音，交给对方听。
         // 不支持或失败都只是没声音，绝不影响画面。
         audioOn = intent.getBooleanExtra(EXTRA_AUDIO, true);
@@ -525,9 +552,9 @@ public class ShareService extends Service {
             micOn = true;
             mic = new MicCapture(this, pcm -> {
                 try {
-                    Signal link = active();
-                    if (alive.get() && micOn && link != null) {
-                        link.sendBytes(Frames.audio(Frames.KIND_HOST_MIC,
+                    AudioSender s = audioSender;
+                    if (alive.get() && micOn && s != null) {
+                        s.offer(Frames.audio(Frames.KIND_HOST_MIC,
                                 MicCapture.RATE, MicCapture.CHANNELS, pcm));
                     }
                 } catch (Throwable ignored) {}
@@ -577,6 +604,9 @@ public class ShareService extends Service {
         RUNNING = false;
         teardownVideo();
         if (audio != null) { audio.stop(); audio = null; }
+        AudioSender as = audioSender;
+        audioSender = null;
+        if (as != null) as.stop();
         stopMic();
         if (voiceIn != null) { voiceIn.stop(); voiceIn = null; }
         // 两条通道都通知一声，避免对方停在旧画面上等
@@ -844,12 +874,12 @@ public class ShareService extends Service {
         } catch (Throwable ignored) {}
     }
 
-    /** 声音包比画面小得多，优先发，避免被画面大包堵住导致声音断续。 */
+    /** 声音包比画面小得多，走独立的有界队列；积压只会丢，不会补发。 */
     private void sendAudio(byte[] pcm) {
         try {
-            Signal link = active();
-            if (!alive.get() || link == null) return;
-            link.sendBytes(withAudio(pcm));
+            AudioSender s = audioSender;
+            if (!alive.get() || s == null) return;
+            s.offer(withAudio(pcm));
         } catch (Throwable ignored) {}
     }
 
@@ -1348,6 +1378,13 @@ public class ShareService extends Service {
                     diagBytes / diagFrames / 1024));
         } else {
             android.util.Log.i("yuanxie", "画面 2 秒内一帧都没发出去（画面静止或被背压挡住）");
+        }
+        AudioSender as = audioSender;
+        if (as != null) {
+            android.util.Log.i("yuanxie", String.format(java.util.Locale.US,
+                    "声音 队列=%d 已发=%d 丢满=%d 丢旧=%d 失败=%d",
+                    as.queuedPackets(), as.sentPackets(),
+                    as.droppedFullPackets(), as.droppedStalePackets(), as.failedPackets()));
         }
         diagAt = now;
         diagFrames = 0;
@@ -1901,6 +1938,9 @@ public class ShareService extends Service {
         teardownVideo();
         if (MainActivity.liveService == this) MainActivity.liveService = null;
         if (audio != null) { audio.stop(); audio = null; }
+        AudioSender as = audioSender;
+        audioSender = null;
+        if (as != null) as.stop();
         // 麦克风必须停：服务退了还在录，用户不知道的时候最危险
         stopMic();
         if (voiceIn != null) { voiceIn.stop(); voiceIn = null; }
