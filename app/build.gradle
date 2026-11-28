@@ -82,4 +82,8 @@ dependencies {
     implementation 'androidx.core:core:1.12.0'
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
     implementation 'org.json:json:20240303'
+
+    // 纯 JVM 单元测试：VideoSender / AudioSender / Frames 都不依赖 Android 类，
+    // 队列竞态、限速、丢帧恢复这些「最容易写错又最难在真机上复现」的部分靠它们兜住。
+    testImplementation 'junit:junit:4.13.2'
 }
