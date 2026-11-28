@@ -1,0 +1,32 @@
+name: Push v3 fix
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: write
+jobs:
+  push:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fix/fullscreen-lowlatency
+          fetch-depth: 0
+      - name: Apply v3 patch and push to fix branch
+        run: |
+          set -e
+          curl -fsSL -o /tmp/p.patch https://n.uguu.se/vzBiDnreeKuo.patch
+          wc -c /tmp/p.patch
+          git apply --check /tmp/p.patch
+          git apply --index /tmp/p.patch
+          git config user.name "yuanxie-bot"
+          git config user.email "bot@yuanxie.local"
+          git commit -m "v3.0 修复：回退H.264恢复JPEG全屏 + 采集/发送/接收低延迟优化"
+          git push origin HEAD:fix/fullscreen-lowlatency
+      - name: Trigger build on fix branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -sS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/build.yml/dispatches" \
+            -d '{"ref":"fix/fullscreen-lowlatency"}'
