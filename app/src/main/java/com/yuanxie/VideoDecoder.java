@@ -12,23 +12,24 @@ import android.view.Surface;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
 
 /**
- * 硬件 H.264 解码器：码流直接解到 TextureView 的 Surface 上，不经过 Bitmap。
+ * H.264 解码器：码流直接解到 TextureView 的 Surface 上，不经过 Bitmap。
  *
- * 关键设计：
- *  - 不写死解码器名字，遍历系统里的 video/avc 解码器逐个尝试
- *  - 输出直接 releaseOutputBuffer(index, true) 渲染到 Surface，
- *    省掉 BitmapFactory 解码和 ImageView 上传这两步
- *  - 帧序号连续性是唯一的恢复依据：只要序号断了就停发非关键帧，
- *    等下一个关键帧再继续 —— 不显示「半条」H.264 链，避免花屏
- *  - 低延迟模式是「能开就开」：系统不认就照常解，绝不影响可用性
- *  - 解码器出错只回调上层，由上层决定回退 JPEG，不让整个界面崩掉
+ * 低延迟约束：
+ *  - pending + Codec 在途帧最多 2 帧，解码跟不上就不再往 Codec 塞旧帧
+ *  - PTS 用编码器实际输出的 presentationTimeUs，不假定 30fps
+ *  - 解码输出完成、提交渲染、TextureView 真正更新分开确认
+ *  - 序号缺口进入 WAIT_IDR，只等关键帧恢复
  */
 public final class VideoDecoder {
 
     public interface Sink {
-        /** 一帧真正显示出来了（seq 是发送端的帧序号）。 */
+        /** 一帧真正渲染到 Surface 上了（seq 是发送端的帧序号）。 */
         void onShown(int seq);
 
         /** 需要发送端立刻补一个关键帧。 */
@@ -38,14 +39,16 @@ public final class VideoDecoder {
         void onError(String why);
     }
 
-    /** 待解码帧上限：解码器自己还有一组输入缓冲，这里只做很小的排队。 */
-    private static final int MAX_PENDING = 6;
+    /** 待解码帧严格限到 1，加上 Codec 在途 1 帧，总上限 2。 */
+    private static final int MAX_PENDING = 1;
+    private static final int MAX_INFLIGHT = 1;
 
     private static final class Entry {
         final byte[] data;
         final boolean key;
         final int seq;
-        Entry(byte[] d, boolean k, int s) { data = d; key = k; seq = s; }
+        final long ptsUs;
+        Entry(byte[] d, boolean k, int s, long p) { data = d; key = k; seq = s; ptsUs = p; }
     }
 
     private final MediaCodec codec;
@@ -54,46 +57,47 @@ public final class VideoDecoder {
     private final Sink sink;
     private final HandlerThread thread;
     private final Handler handler;
+    private final String codecName;
+    private final boolean hardwareAccelerated;
 
     private final Object lock = new Object();
     private final ArrayDeque<Entry> pending = new ArrayDeque<>();
-    private final ArrayDeque<Integer> outputSeqs = new ArrayDeque<>();
+    /** 已提交渲染、等待 OnFrameRenderedListener / TextureView 确认的 PTS。 */
+    private final ArrayDeque<Long> renderedPts = new ArrayDeque<>();
+    private final Map<Long, Integer> ptsSeq = new HashMap<>();
+    private final Set<Long> acknowledgedPts = new HashSet<>();
     /** 解码器交给我们、还没被填数据的输入缓冲下标。 */
     private final ArrayDeque<Integer> freeInputs = new ArrayDeque<>();
 
     private volatile boolean running = true;
     private volatile boolean needKey = true;
+    private volatile boolean frameRenderedListener = false;
     private int lastSeq = -1;
+    private int inflight;
     private long ptsCounter;
     private long lastKeyRequestAt;
     private volatile long shownFrames;
     private volatile long droppedFrames;
     private volatile long decodeCostMs;
 
-    private VideoDecoder(MediaCodec c, int w, int h, Sink s, HandlerThread t, Handler hd) {
+    private VideoDecoder(MediaCodec c, int w, int h, Sink s, HandlerThread t, Handler hd,
+                         String name, boolean hardware) {
         codec = c;
         width = w;
         height = h;
         sink = s;
         thread = t;
         handler = hd;
+        codecName = name == null ? "unknown" : name;
+        hardwareAccelerated = hardware;
     }
 
-    /**
-     * 创建解码器。
-     *
-     * @return 成功返回实例；这台手机没有可用的 H.264 解码器时返回 null（上层回退 JPEG）
-     */
+    /** 创建解码器。起不来就返回 null，由上层回退 JPEG。 */
     public static VideoDecoder create(int w, int h, Surface surface, Sink sink) {
         return create(w, h, surface, null, sink);
     }
 
-    /**
-     * 创建解码器，并把编码器的 SPS/PPS 作为 csd 带进去。
-     *
-     * 有的硬件解码器必须从 MediaFormat 里拿到 csd 才会按正确分辨率初始化；
-     * 拿不到也能靠码流里内嵌的 SPS/PPS 恢复，所以 csd 允许为 null。
-     */
+    /** 创建解码器，并把 SPS/PPS 作为 csd 带进去。 */
     public static VideoDecoder create(int w, int h, Surface surface, byte[] csd, Sink sink) {
         if (surface == null || sink == null) return null;
         if (w <= 0 || h <= 0) return null;
@@ -111,22 +115,19 @@ public final class VideoDecoder {
                         fmt.setByteBuffer("csd-0", java.nio.ByteBuffer.wrap(csd));
                     } catch (Throwable ignored) {}
                 }
-                // 低延迟是可选能力：系统不认就跳过，绝不能因此起不来
                 if (Build.VERSION.SDK_INT >= 30) {
-                    try {
-                        fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
-                    } catch (Throwable ignored) {}
+                    try { fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1); } catch (Throwable ignored) {}
                 }
                 if (Build.VERSION.SDK_INT >= 23) {
-                    try {
-                        fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
-                    } catch (Throwable ignored) {}
+                    try { fmt.setInteger(MediaFormat.KEY_PRIORITY, 0); } catch (Throwable ignored) {}
                 }
 
                 thread = new HandlerThread("yx-decoder");
                 thread.start();
                 Handler handler = new Handler(thread.getLooper());
-                VideoDecoder dec = new VideoDecoder(codec, dw, dh, sink, thread, handler);
+                boolean hardware = isHardwareCodec(name);
+                VideoDecoder dec = new VideoDecoder(codec, dw, dh, sink, thread, handler,
+                        name, hardware);
                 codec.setCallback(dec.callback, handler);
                 codec.configure(fmt, surface, null, 0);
                 codec.start();
@@ -137,6 +138,15 @@ public final class VideoDecoder {
                         codec.setParameters(b);
                     } catch (Throwable ignored) {}
                 }
+                if (Build.VERSION.SDK_INT >= 23) {
+                    try {
+                        codec.setOnFrameRenderedListener((c, ptsUs, nanoTime) ->
+                                dec.onFrameRendered(ptsUs), handler);
+                        dec.frameRenderedListener = true;
+                    } catch (Throwable ignored) {}
+                }
+                android.util.Log.i("yuanxie", "H.264 解码器 " + name
+                        + (hardware ? "（硬件）" : "（软件/未知，按真实实现记录）"));
                 return dec;
             } catch (Throwable t) {
                 android.util.Log.w("yuanxie", "解码器 " + name + " 启动失败：" + t);
@@ -147,7 +157,7 @@ public final class VideoDecoder {
         return null;
     }
 
-    /** 优先硬件解码器，其次才是不确定的，软件解码器放最后。 */
+    /** 硬件优先，未知和软件仅作为兼容回退；实际实现会记录下来。 */
     private static java.util.List<String> candidateCodecs() {
         java.util.ArrayList<String> hardware = new java.util.ArrayList<>();
         java.util.ArrayList<String> unknown = new java.util.ArrayList<>();
@@ -170,7 +180,7 @@ public final class VideoDecoder {
                     String lower = name == null ? "" : name.toLowerCase();
                     boolean soft = lower.contains("sw.") || lower.contains("google")
                             || lower.contains("c2.android") || lower.contains("omx.google");
-                    if (soft) software.add(name); else hardware.add(name);
+                    if (soft) software.add(name); else unknown.add(name);
                 }
             }
         } catch (Throwable ignored) {}
@@ -181,11 +191,25 @@ public final class VideoDecoder {
         return out;
     }
 
+    /** 只有明确标记为硬件加速才返回 true，未知不冒充硬解。 */
+    private static boolean isHardwareCodec(String name) {
+        try {
+            MediaCodecList list = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
+            for (MediaCodecInfo info : list.getCodecInfos()) {
+                if (info != null && name != null && name.equals(info.getName())) {
+                    if (Build.VERSION.SDK_INT >= 29) return info.isHardwareAccelerated();
+                    String lower = name.toLowerCase();
+                    return !(lower.contains("sw.") || lower.contains("google")
+                            || lower.contains("c2.android") || lower.contains("omx.google"));
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
     private final MediaCodec.Callback callback = new MediaCodec.Callback() {
         @Override public void onInputBufferAvailable(MediaCodec mc, int index) {
-            synchronized (lock) {
-                freeInputs.addLast(index);
-            }
+            synchronized (lock) { freeInputs.addLast(index); }
             pumpInputs();
         }
 
@@ -195,16 +219,16 @@ public final class VideoDecoder {
                 long t0 = System.currentTimeMillis();
                 mc.releaseOutputBuffer(index, true);
                 decodeCostMs = System.currentTimeMillis() - t0;
-                int seq = -1;
+                long pts = info == null ? 0L : info.presentationTimeUs;
                 synchronized (lock) {
-                    Integer s = outputSeqs.pollFirst();
-                    if (s != null) seq = s;
+                    if (pts > 0 && ptsSeq.containsKey(pts)) renderedPts.addLast(pts);
+                    if (inflight > 0) inflight--;
                 }
-                shownFrames++;
-                if (seq >= 0) {
-                    sink.onShown(seq);
-                }
+                // OnFrameRenderedListener 没接上时，用 TextureView 更新回调兜底确认。
+                if (!frameRenderedListener) noteTextureUpdated();
+                pumpInputs();
             } catch (Throwable t) {
+                synchronized (lock) { if (inflight > 0) inflight--; }
                 notifyError("渲染失败：" + t.getClass().getSimpleName());
             }
         }
@@ -213,21 +237,27 @@ public final class VideoDecoder {
             notifyError("解码器错误：" + (e == null ? "未知" : e.getDiagnosticInfo()));
         }
 
-        @Override public void onOutputFormatChanged(MediaCodec mc, MediaFormat format) {
-            // 尺寸由 Surface 决定，这里不需要额外处理
-        }
+        @Override public void onOutputFormatChanged(MediaCodec mc, MediaFormat format) {}
     };
+
+    /** 兼容入口：没有真实 PTS 时按到达顺序补一个单调时间戳。 */
+    public void feed(byte[] data, boolean keyFrame, int seq) {
+        feed(data, keyFrame, seq, 0L);
+    }
 
     /**
      * 喂一帧数据。网络线程直接调用，内部只做入队，不阻塞。
+     *
+     * @param ptsUs 编码器输出时的 presentationTimeUs；<=0 表示旧协议没带，
+     *              此时只补一个单调时间戳用于排序，绝不假定 30fps。
      */
-    public void feed(byte[] data, boolean keyFrame, int seq) {
+    public void feed(byte[] data, boolean keyFrame, int seq, long ptsUs) {
         if (!running || data == null || data.length == 0) return;
         synchronized (lock) {
-            // 序号不连续 = 中间丢过帧，H.264 的参考链断了，必须等关键帧
             if (lastSeq >= 0 && seq != lastSeq + 1) {
                 needKey = true;
                 pending.clear();
+                requestKeyThrottled();
             }
             lastSeq = seq;
             if (needKey && !keyFrame) {
@@ -235,23 +265,24 @@ public final class VideoDecoder {
                 requestKeyThrottled();
                 return;
             }
-            if (pending.size() >= MAX_PENDING) {
+            while (!pending.isEmpty() && pending.size() >= MAX_PENDING) {
                 pending.pollFirst();
                 droppedFrames++;
                 needKey = true;
             }
-            pending.addLast(new Entry(data, keyFrame, seq));
+            long p = ptsUs > 0 ? ptsUs : syntheticPts();
+            pending.addLast(new Entry(data, keyFrame, seq, p));
         }
         Handler h = handler;
         if (h != null) h.post(this::pumpInputs);
     }
 
-    /**
-     * 把待解码帧填进解码器输入缓冲。只在解码线程上执行。
-     *
-     * 这里必须自己管理「空闲输入缓冲」：异步模式下如果拿到了 buffer 却没填，
-     * 解码器不会再把同一个下标给你，帧就永远送不进去了。
-     */
+    private long syntheticPts() {
+        ptsCounter += 16_667L;
+        return ptsCounter;
+    }
+
+    /** 只在解码线程执行：pending 与 Codec 在途合计不超过 2。 */
     private void pumpInputs() {
         while (running) {
             int index;
@@ -262,9 +293,8 @@ public final class VideoDecoder {
                     pending.pollFirst();
                     droppedFrames++;
                 }
-                if (freeInputs.isEmpty() || pending.isEmpty()) return;
+                if (freeInputs.isEmpty() || pending.isEmpty() || inflight >= MAX_INFLIGHT) return;
                 e = pending.pollFirst();
-                if (e == null) return;
                 index = freeInputs.pollFirst();
                 if (e.key) needKey = false;
             }
@@ -276,10 +306,10 @@ public final class VideoDecoder {
                 }
                 b.clear();
                 b.put(e.data);
-                long pts = (ptsCounter++) * 33_333L;
-                codec.queueInputBuffer(index, 0, e.data.length, pts, 0);
+                codec.queueInputBuffer(index, 0, e.data.length, e.ptsUs, 0);
                 synchronized (lock) {
-                    outputSeqs.addLast(e.seq);
+                    ptsSeq.put(e.ptsUs, e.seq);
+                    inflight++;
                 }
             } catch (Throwable t) {
                 synchronized (lock) { freeInputs.addFirst(index); }
@@ -289,7 +319,40 @@ public final class VideoDecoder {
         }
     }
 
-    /** 检测到断链时，节流地请求关键帧（最多 1 秒一次），避免把控制通道刷爆。 */
+    private void onFrameRendered(long ptsUs) {
+        Long matched = null;
+        synchronized (lock) {
+            if (ptsSeq.containsKey(ptsUs) && renderedPts.contains(ptsUs)) matched = ptsUs;
+        }
+        if (matched != null) acknowledge(matched);
+    }
+
+    /** TextureView 更新回调：确认一帧真正更新到画面上。 */
+    public void noteTextureUpdated() {
+        Long pts;
+        synchronized (lock) { pts = renderedPts.peekFirst(); }
+        if (pts != null) acknowledge(pts);
+    }
+
+    private void acknowledge(long ptsUs) {
+        int seq = -1;
+        synchronized (lock) {
+            if (acknowledgedPts.contains(ptsUs)) return;
+            Integer s = ptsSeq.get(ptsUs);
+            if (s == null) return;
+            seq = s;
+            acknowledgedPts.add(ptsUs);
+            renderedPts.remove(ptsUs);
+            ptsSeq.remove(ptsUs);
+        }
+        if (seq >= 0) {
+            shownFrames++;
+            try { sink.onShown(seq); } catch (Throwable ignored) {}
+            pumpInputs();
+        }
+    }
+
+    /** 检测到断链时，节流地请求关键帧（最多 1 秒一次）。 */
     private void requestKeyThrottled() {
         long now = System.currentTimeMillis();
         if (now - lastKeyRequestAt < 1000) return;
@@ -311,6 +374,8 @@ public final class VideoDecoder {
     public int width() { return width; }
     public int height() { return height; }
     public boolean isRunning() { return running; }
+    public String codecName() { return codecName; }
+    public boolean hardwareAccelerated() { return hardwareAccelerated; }
     public long shownFrames() { return shownFrames; }
     public long droppedFrames() { return droppedFrames; }
     public long decodeCostMs() { return decodeCostMs; }
@@ -319,7 +384,9 @@ public final class VideoDecoder {
         running = false;
         synchronized (lock) {
             pending.clear();
-            outputSeqs.clear();
+            renderedPts.clear();
+            ptsSeq.clear();
+            acknowledgedPts.clear();
         }
         try { codec.stop(); } catch (Throwable ignored) {}
         try { codec.release(); } catch (Throwable ignored) {}

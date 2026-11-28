@@ -167,7 +167,10 @@ public class RemoteSession extends android.app.Activity {
                 return true;
             }
 
-            @Override public void onSurfaceTextureUpdated(SurfaceTexture st) {}
+            @Override public void onSurfaceTextureUpdated(SurfaceTexture st) {
+                VideoDecoder d = h264;
+                if (d != null) d.noteTextureUpdated();
+            }
         });
         texture.setVisibility(android.view.View.GONE);
         texture.setOnTouchListener(this::onTouch);
@@ -527,6 +530,7 @@ public class RemoteSession extends android.app.Activity {
         boolean config = meta != null && meta.optInt("C", 0) == 1;
         boolean key = meta != null && meta.optInt("I", 0) == 1;
         int seq = meta == null ? 0 : meta.optInt("N", 0);
+        long ptsUs = meta == null ? 0L : meta.optLong("P", 0L);
         if (config) {
             // SPS/PPS 只用来初始化解码器：留着等创建时塞进 MediaFormat。
             // 不把它当普通帧喂进去 —— 有些解码器收到「只有参数集、没有图像」的包会报错。
@@ -541,7 +545,7 @@ public class RemoteSession extends android.app.Activity {
         ensureDecoder();
         VideoDecoder d = h264;
         if (d != null && d.isRunning()) {
-            d.feed(payload, key, seq);
+            d.feed(payload, key, seq, ptsUs);
         } else {
             notifyFallback();
         }

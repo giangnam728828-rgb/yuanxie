@@ -1489,7 +1489,9 @@ public class ShareService extends Service {
             sender.setTargetBytesPerSec(encBitrate / 8);
         }
         sendVideoMode();
-        android.util.Log.i("yuanxie", "切到 H.264：" + enc.codecName() + " " + encW + "x" + encH
+        android.util.Log.i("yuanxie", "切到 H.264：" + enc.codecName()
+                + (enc.isHardwareAccelerated() ? "（硬件加速）" : "（非硬件，当前模式应回退 JPEG）")
+                + " " + encW + "x" + encH
                 + " " + encFps + "fps " + (encBitrate / 1000) + "kbps"
                 + (enc.acceptedParams().isEmpty() ? "" : " [" + enc.acceptedParams() + "]"));
     }
@@ -1714,6 +1716,7 @@ public class ShareService extends Service {
     private void adaptTick() {
         VideoSender snd = sender;
         if (snd == null) return;
+        snd.setMeasuredBytesPerSec(snd.instantBps());
         long dropped = snd.droppedFrames();
         long delta = dropped - adaptDroppedSeen;
         adaptDroppedSeen = dropped;
@@ -1799,6 +1802,8 @@ public class ShareService extends Service {
         long rtt = System.currentTimeMillis() - sentAt;
         if (rtt < 0 || rtt > 30000) return;
         ackRttMs = ackRttMs < 0 ? rtt : (ackRttMs * 3 + rtt) / 4;
+        VideoSender snd = sender;
+        if (snd != null) snd.setFeedbackRttMs(ackRttMs);
     }
 
     @Override public void onDestroy() {
