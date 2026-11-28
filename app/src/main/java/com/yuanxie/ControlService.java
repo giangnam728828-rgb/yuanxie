@@ -313,17 +313,19 @@ public class ControlService extends AccessibilityService {
             } else {
                 next = prev.continueStroke(path, 0, SEGMENT_MS, !up);
             }
+            final GestureDescription.StrokeDescription seg = next;
+            final float fx = ex, fy = ey;
             final boolean willContinue = !up;
-            boolean ok = dispatchGesture(new GestureDescription.Builder().addStroke(next).build(),
+            boolean ok = dispatchGesture(new GestureDescription.Builder().addStroke(seg).build(),
                     new GestureResultCallback() {
                         @Override public void onCompleted(GestureDescription d) {
-                            onSegmentDone(next, ex, ey, willContinue, true);
+                            onSegmentDone(seg, fx, fy, willContinue, true);
                         }
                         @Override public void onCancelled(GestureDescription d) {
-                            onSegmentDone(next, ex, ey, willContinue, false);
+                            onSegmentDone(seg, fx, fy, willContinue, false);
                         }
                     }, null);
-            if (!ok) onSegmentDone(next, ex, ey, willContinue, false);
+            if (!ok) onSegmentDone(seg, fx, fy, willContinue, false);
         } catch (Throwable t) {
             synchronized (lock) {
                 busy = false;
