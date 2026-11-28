@@ -172,6 +172,8 @@ public class RemoteSession extends android.app.Activity {
 
         // H.264 画面直接渲染到这块 TextureView 上，两种画面同一套坐标换算
         texture = new TextureView(this);
+        // 变换没有覆盖的区域必须透出根布局的黑色背景，否则会露出系统默认底色
+        texture.setOpaque(false);
         texture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override public void onSurfaceTextureAvailable(SurfaceTexture st, int w, int h) {
                 applyDecoderSurfaceSize(st);
@@ -716,9 +718,12 @@ public class RemoteSession extends android.app.Activity {
         contentRect.set(r.left, r.top, r.right, r.bottom);
 
         if (usingH264 && texture.isAvailable() && contentW > 0 && contentH > 0) {
-            RectF src = new RectF(0f, 0f, contentW, contentH);
-            displayMatrix.reset();
-            displayMatrix.setRectToRect(src, contentRect, Matrix.ScaleToFit.FILL);
+            // B2：TextureView 的变换矩阵方向是 View→Buffer（Camera2 官方方式：
+            // setRectToRect(viewRect, bufferRect, FILL)），不是 buffer→view。
+            // 内容矩形与触控 norm() 用的是同一份 contentRect，显示与触控严格对应。
+            DisplayGeometry.Mat9 m = DisplayGeometry.displayMatrix(
+                    vw, vh, contentW, contentH);
+            displayMatrix.setValues(m.v);
             texture.setTransform(displayMatrix);
         } else {
             displayMatrix.reset();
