@@ -100,7 +100,7 @@ public class ShareService extends Service {
     private static final int MOTION_JPEG_MIN  = 42;
 
     /** 自适应帧率区间：网络好时快，差了自动降。 */
-    private static final long MIN_INTERVAL_MS = 42;     // 最快约 24 帧/秒，观感更顺
+    private static final long MIN_INTERVAL_MS = 100;    // C2：最快约 10 帧/秒（上限，不是固定值）
     /**
      * 最慢帧间隔。
      *
@@ -109,7 +109,7 @@ public class ShareService extends Service {
      * 150ms（约 7 帧/秒）是人还能接受的底线，再卡也不该比这更慢；
      * 真扛不住应该去降画质，而不是把画面冻住。
      */
-    private static final long MAX_INTERVAL_MS = 150;
+    private static final long MAX_INTERVAL_MS = 125;    // C2：拥塞时最低约 8 帧/秒
 
     /** 单帧字节上限，超过就降画质重压。中继对单条 WebSocket 消息有大小限制。 */
     /**
@@ -120,28 +120,21 @@ public class ShareService extends Service {
      */
     private static final int MAX_FRAME_BYTES = 128 * 1024;
 
-    /** 带宽上限：起始按 1.2MB/s 放开，扛不住会自动往下降档 */
-    /**
-     * 每秒字节配额（真正的「画质/帧率总闸」）。
-     * 原来初始 1200KB/s、上限 2400KB/s，远超手机实际上行，
-     * 超出的部分不会消失，而是堆进发送队列 —— 表现就是延迟越来越大、画面越来越卡。
-     * 现在从保守值起步，靠实测反馈慢慢往上探。
-     */
-    private int bytesPerSecond = 1200 * 1024;
+    // ============ C 阶段：唯一的 JPEG 发送控制器 ============
+    // 删掉了原来相互矛盾的 bytesPerSecond / MAX_BYTES_PER_SECOND /
+    // MIN_BYTES_PER_SECOND / budgetMiss / speedUp 那套「本地接受就提速」的伪预算。
+    // 现在只信一个真实信号：底层待发队列 + 估算排队时间。
 
-    /**
-     * 发送队列里堆到这么多字节，就认定链路已经跟不上。
-     * 大约相当于一两帧，超了就说明「我发得比网快」。
-     */
-    private static final long QUEUE_CONGESTED_BYTES = 320 * 1024;
-    /**
-     * 码率上限。不是「一定要用这么多」，而是「最多允许涨到这么多」：
-     * 从 900KB/s 起步，链路好就慢慢往上探，一旦发现发不动立刻退回来。
-     */
-    private static final int MAX_BYTES_PER_SECOND = 4500 * 1024;
-    private static final int MIN_BYTES_PER_SECOND = 400 * 1024;
-    /** 连续几帧因为额度不够被丢，就认为链路撑不住，主动降码率 */
-    private int budgetMiss = 0;
+    /** 队列字节硬上限：超过就不再塞新的旧帧（约 2 帧） */
+    private static final long QUEUE_CONGESTED_BYTES = 160 * 1024;
+    /** 排队时间阈值（C3）：预计等待超过 250ms 就停止发新帧 */
+    private static final long QUEUE_DELAY_MS = 250;
+    /** 估算网络速度用的采样窗口 */
+    private long speedAt = 0;
+    private long speedBytes = 0;
+    private volatile long estBps = -1;   // -1 = 未知，不允许当作 0 或正常
+    private volatile long statQueueDelayMs = -1;
+    private volatile boolean linkHealthy = false;  // 连续稳定才置真
 
     /**
      * JPEG 质量微调偏置（0 ~ -20）。
@@ -170,20 +163,30 @@ public class ShareService extends Service {
     public volatile long statRebuild = 0;    // 重建虚拟屏次数
     public volatile long statCostMs = 0;     // 上一帧总耗时
     public volatile long statQueuedKb = 0;   // 待发队列
-    public volatile long statDrop = 0;       // 因超单帧上限被丢弃
+    public volatile long statDrop = 0;       // 因超单帧上限/拥塞被丢弃
     public volatile long statSkip = 0;       // 画面没变化被跳过
+    public volatile long statJpegFrames = 0; // JPEG 编码帧数
+    public volatile long statJpegBytes = 0;  // JPEG 字节累计
+    public volatile long statJpegCost = 0;   // JPEG 编码耗时累计
 
-    /** 一行可读的运行状态，直接画在界面上 */
+    /** E 阶段：多行可读的运行状态，直接画在界面上。测不到的指标标「?」不冒充 0。 */
     public String statLine() {
-        return "抓帧 成功" + statCapOk + " 空" + statCapNull + " 异常" + statCapFail
-                + " · 重建" + statRebuild
-                + " · 发帧" + framesSent
-                + " · 弃" + statDrop + " 跳" + statSkip
-                + " · 间隔" + currentInterval + "ms"
-                + " · 耗时" + statCostMs + "ms"
-                + " · 队列" + statQueuedKb + "KB"
-                + " · 预算" + (bytesPerSecond / 1024) + "KB/s"
-                + " · 画质" + jpegBias;
+        String path = "?";
+        Signal l = active();
+        if (l != null) path = l.isDirect() ? "直连" : "中继";
+        long qb = l == null ? -1 : l.queuedBytes();
+        return "采集 " + statCapOk + "帧 跳" + statSkip
+                + " · JPEG 均" + (statJpegFrames > 0 ? statJpegBytes / statJpegFrames / 1024 : "?") + "KB"
+                + " 编码" + (statJpegFrames > 0 ? statJpegCost / statJpegFrames : "?") + "ms"
+                + "\n队列 " + (qb < 0 ? "?" : qb / 1024 + "KB")
+                + " 等待" + (statQueueDelayMs < 0 ? "?" : statQueueDelayMs + "ms")
+                + " · 网速" + (estBps < 0 ? "?" : estBps * 8 / 1000 + "kbps")
+                + " · 发送接受" + framesSent
+                + " · 路径" + path
+                + "\n画质 " + QUALITY_LONG[Math.min(qualityLevel, QUALITY_LONG.length - 1)]
+                + "/q" + qualityJpeg() + " · 间隔" + currentInterval + "ms"
+                + " · 丢弃" + statDrop + " · 重建" + statRebuild
+                + " · 链接" + (linkHealthy ? "稳" : "保守");
     }
 
     /** 诊断：每 2 秒往 logcat 打一行真实运行数据，卡顿时凭这个定位 */
@@ -206,7 +209,7 @@ public class ShareService extends Service {
      * 用户看到的就是「刚连上时狂卡、要等好一会才顺」。从 720p 起步，
      * 单帧小得多、传得快，观感立刻跟手；链路好时 upgrade() 会再慢慢升回 1080p。
      */
-    private static final int START_QUALITY_LEVEL = 2;
+    private static final int START_QUALITY_LEVEL = 3;   // C2：从 540p 稳定档起步
     private volatile int qualityLevel = START_QUALITY_LEVEL;
     /** 需要按新画质重建虚拟屏幕（由抓帧循环执行，避免并发抢资源） */
     private volatile boolean needRebuild = false;
@@ -214,11 +217,16 @@ public class ShareService extends Service {
     /** 复用的位图，避免每帧都分配/回收 8MB 的内存（这是卡顿的主因） */
     private Bitmap reuseRaw;
     private ByteArrayOutputStream reuseBos;
-    /** 最近一帧的位图（可能是复用块本身，也可能是裁剪出来的新块） */
+    /** 最近一帧的位图（复用块，不再每帧新建） */
     private Bitmap lastCropped;
     private int reuseRawW = 0;
+    /** 行填充时复用的裁剪目标位图 + 像素数组（B2：消除每帧 createBitmap） */
+    private Bitmap reuseCropped;
+    private int[] capturePixels;
+    /** 实际 ImageReader 的行跨度诊断（B2） */
+    private volatile int statRowStride = 0, statPixelStride = 0, statRowPadding = 0;
 
-    private volatile long currentInterval = MIN_INTERVAL_MS;
+    private volatile long currentInterval = 110;   // C2：起始约 9 FPS
     private long windowStart = 0;
     private int windowBytes = 0;
 
@@ -284,13 +292,10 @@ public class ShareService extends Service {
         DisplayMetrics dm = new DisplayMetrics();
         wm.getDefaultDisplay().getRealMetrics(dm);
 
-        realW = dm.widthPixels;
-        realH = dm.heightPixels;
-        int longSide = Math.max(dm.widthPixels, dm.heightPixels);
-        double scale = (double) qualityLong() / longSide;
-        w = Math.max(2, (int) (dm.widthPixels * scale) & ~1);   // 偶数，编码器友好
-        h = Math.max(2, (int) (dm.heightPixels * scale) & ~1);
-        dpi = (int) (dm.densityDpi * scale);
+        // B1：用统一尺寸计算方法，采集宽 16 对齐、高偶数，realW/realH 保留真实尺寸
+        int[] cap = computeCaptureSize(qualityLong());
+        w = cap[0]; h = cap[1]; dpi = cap[2];
+        realW = cap[3]; realH = cap[4];
 
         projectionCallback = new MediaProjection.Callback() {
             @Override public void onStop() {
@@ -305,7 +310,8 @@ public class ShareService extends Service {
             // 注册失败只是收不到系统收回授权的回调，画面本身还能用
         }
 
-        createDisplay();
+        // B4：VirtualDisplay/ImageReader 的创建全部交给采集线程，串行处理
+        displayReady = false;
 
         // 旋转/折叠屏变化时重建，否则抓帧会一直失败
         try {
@@ -317,7 +323,8 @@ public class ShareService extends Service {
                     @Override public void onDisplayRemoved(int id) {}
                     @Override public void onDisplayChanged(int id) {
                         if (id == android.view.Display.DEFAULT_DISPLAY) {
-                            new Thread(ShareService.this::rebuildDisplay).start();
+                            // B4：只通知采集线程，绝不在显示回调线程里重建采集资源
+                            needRebuild = true;
                         }
                     }
                 };
@@ -460,6 +467,28 @@ public class ShareService extends Service {
         stopSelf();
     }
 
+    /** B4：采集资源是否已初始化（只由采集线程读写） */
+    private volatile boolean displayReady = false;
+
+    /**
+     * B1：统一采集尺寸计算。
+     * 采集宽度向下对齐 16（消除行填充），高度保持偶数，
+     * realW/realH 始终保存真实屏幕尺寸，绝不覆盖成缩放尺寸。
+     * 返回 {w, h, dpi, realW, realH}。
+     */
+    private int[] computeCaptureSize(int targetLong) {
+        WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+        DisplayMetrics dm = new DisplayMetrics();
+        wm.getDefaultDisplay().getRealMetrics(dm);
+        int rw = dm.widthPixels, rh = dm.heightPixels;
+        int longSide = Math.max(1, Math.max(rw, rh));
+        double scale = (double) targetLong / longSide;
+        int nw = Math.max(16, (int) (rw * scale) & ~15);   // 宽 16 对齐
+        int nh = Math.max(2, (int) (rh * scale) & ~1);      // 高偶数
+        int ndpi = Math.max(1, (int) (dm.densityDpi * scale));
+        return new int[]{nw, nh, ndpi, rw, rh};
+    }
+
     private void createDisplay() {
         try {
             // maxImages 用 2 而不是 3：
@@ -489,25 +518,8 @@ public class ShareService extends Service {
     private synchronized void rebuildDisplay() {
         if (!alive.get()) return;
         try {
-            DisplayMetrics dm = new DisplayMetrics();
-            WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-            wm.getDefaultDisplay().getRealMetrics(dm);
-            int longSide = Math.max(dm.widthPixels, dm.heightPixels);
-            if (longSide <= 0) return;
-            double scale = (double) qualityLong() / longSide;
-            // 采集宽度对齐到 16 的倍数。
-            //
-            // 为什么：ImageReader 给的 RGBA 行跨度（rowStride）通常是 64 字节对齐的，
-            // 所以宽度不是 16 的倍数时就有行填充（rowPadding != 0）。
-            // 一旦有填充，每帧都要 Bitmap.createBitmap(原图, 0, 0, w, h) 裁一次 ——
-            // 那是**每帧一次全图分配 + 全图拷贝**（约 2MB），十几帧/秒就是几十 MB 的内存抖动，
-            // GC 一跑画面就顿。
-            // 宽度对齐后 w*4 正好是 64 的倍数，rowPadding 变成 0，这条拷贝路径就消失了。
-            // 代价只是画面边缘最多多/少几个像素，肉眼看不出来。
-            int nw = Math.max(2, (int) (dm.widthPixels * scale)) & ~15;
-            if (nw < 16) nw = 16;
-            int nh = Math.max(2, (int) (dm.heightPixels * scale)) & ~1;
-            int ndpi = Math.max(1, (int) (dm.densityDpi * scale));
+            int[] cap = computeCaptureSize(qualityLong());
+            int nw = cap[0], nh = cap[1], ndpi = cap[2];
 
             long now = System.currentTimeMillis();
             if (now - lastRebuildAt < 400) return;
@@ -530,8 +542,7 @@ public class ShareService extends Service {
             ImageReader old = reader;
             reader = nr;
             w = nw; h = nh; dpi = ndpi;
-            realW = dm.widthPixels;
-            realH = dm.heightPixels;
+            realW = cap[3]; realH = cap[4];
 
             if (old != null) { try { old.close(); } catch (Throwable ignored) {} }
         } catch (Throwable t) {
@@ -750,76 +761,88 @@ public class ShareService extends Service {
         };
     }
 
+    /**
+     * JPEG 采集发送主循环（C 阶段重写）。
+     *
+     * 核心原则：
+     *  - sendBytes() 返回 true 只代表本地传输层接受，绝不当作「网络顺了」去提速
+     *  - 队列字节 + 估算排队时间双控，超过 250ms 就停发旧帧
+     *  - 队列状态未知（反射失败）时按保守策略，绝不自动提速
+     *  - 静止界面不持续发重复帧；有变化时优先及时发新画面
+     */
     private void loop() {
         while (alive.get()) {
             long t0 = System.currentTimeMillis();
             try {
-                // 上一帧如果是裁剪出来的临时块，这里回收掉
-                recycleTemp();
+                if (!displayReady) {
+                    createDisplay();
+                    displayReady = true;
+                    needRebuild = false;
+                }
                 if (needRebuild) {
                     needRebuild = false;
                     rebuildDisplay();
                 }
-                // 背压：看 WebSocket 里到底还有多少字节没发出去。
-                // 这是唯一真实的拥塞信号 —— 队列堆着就说明发得比网快，
-                // 此时必须停下来等它排空，否则延迟只会越积越大。
-                long queued = active() == null ? 0 : active().queuedBytes();
-                statQueuedKb = queued / 1024;
-                if (queued > QUEUE_CONGESTED_BYTES) {
-                    // 不抓帧、不编码，直接等队列排空：宁可少几帧，也不要画面慢半拍
-                    onCongestion(queued);
-                } else {
-                    Bitmap bmp = captureBitmap();
-                    boolean sendable = bmp != null && shouldSend(bmp);
-                    if (bmp != null && !sendable) statSkip++;
-                    if (sendable) {
-                        int q = qualityJpeg();
-                        // 画面在快速移动时降一点质量：这时人眼来不及看细节，
-                        // 把省下的字节换成帧率，观感明显更顺；静止看字时仍然是满质量。
-                        int d = lastDiffBits;
-                        if (d > 20)      q = Math.max(MOTION_JPEG_MIN, q - 20);
-                        else if (d > 8)  q = Math.max(MOTION_JPEG_MIN + 6, q - 8);
 
-                        byte[] jpg = encode(bmp, q);
-                        // 太大就降画质重压（最多退两级，避免反复压同一帧）
-                        for (int i = 0; i < 1 && jpg != null && jpg.length > MAX_FRAME_BYTES && q > 25; i++) {
-                            q = Math.max(25, q - 15);
-                            jpg = encode(bmp, q);
-                        }
-                        if (jpg != null) {
-                            byte[] framed = withMeta(jpg);
-                            // 这里以前还有一道 withinBudget() 闸门，已经删除。
-                            //
-                            // 原因（真机实测数据）：抓帧成功 35 次，却只发出 10 帧，
-                            // 另外 25 帧全被这道闸门丢掉了；同时预算已经跌到最低 400KB/s、
-                            // 画质降到 -24（降档的极限档）。
-                            // 它形成的是死亡螺旋：
-                            //   超预算丢帧 -> 触发降档 -> 预算跌到最低 -> 更不可能通过
-                            //   -> 永远丢帧
-                            // 而恢复需要「连续 25 次成功发送」，在一直丢帧的情况下永远不成立。
-                            //
-                            // 更要命的是：这道闸门用的是「我自己设的预算」，不是真实链路状况。
-                            // 现在已经有 queuedBytes() 这个真实信号了，就该只信它。
-                            if (framed.length <= MAX_FRAME_BYTES) {
-                                // send() 返回 false 表示发送队列满了——这是真实的拥塞信号，
-                                // 以前把返回值丢掉，等于对着拥塞装看不见
-                                Signal link = active();
-                                if (link == null) {
-                                    slowDown();
-                                } else if (link.sendBytes(framed)) {
-                                    diag(framed.length, System.currentTimeMillis() - t0);
-                                    framesSent++;
-                                    if (framesSent % 30 == 0) updateNotification();
-                                    lastSentAt = System.currentTimeMillis();
-                                    budgetMiss = 0;
-                                    speedUp();
-                                } else {
-                                    slowDown();
-                                }
-                            } else {
-                                statDrop++;
-                                slowDown();
-                            }
+                Signal link = active();
+                if (link == null) {
+                    // 没连上不抓帧，省电，也不会误判拥塞
+                    try { Thread.sleep(currentInterval); } catch (InterruptedException e) { return; }
+                    continue;
+                }
+
+                // C3：队列字节 + 估算排队时间双控
+                long qb = link.queuedBytes();
+                boolean known = qb >= 0 && link.queueStateReliable();
+                statQueuedKb = known ? qb / 1024 : -1;
+                long delayMs = -1;
+                if (known) {
+                    if (estBps > 0) delayMs = qb * 1000L / estBps;
+                    else delayMs = qb > 0 ? QUEUE_DELAY_MS + 1 : 0;  // 有队列但没速度估算=保守
+                }
+                statQueueDelayMs = delayMs;
+                boolean congested = !known || qb > QUEUE_CONGESTED_BYTES || delayMs > QUEUE_DELAY_MS;
+
+                if (congested) {
+                    // 停止抓帧/发新帧，等队列排空。宁可少几帧，不要旧画面越堆越多。
+                    onCongestion();
+                    try { Thread.sleep(Math.min(40, currentInterval)); } catch (InterruptedException e) { return; }
+                    continue;
+                }
+
+                Bitmap bmp = captureBitmap();
+                boolean sendable = bmp != null && shouldSend(bmp);
+                if (bmp != null && !sendable) statSkip++;
+                if (sendable) {
+                    int q = qualityJpeg();
+                    int d = lastDiffBits;
+                    if (d > 20)      q = Math.max(MOTION_JPEG_MIN, q - 20);
+                    else if (d > 8)  q = Math.max(MOTION_JPEG_MIN + 6, q - 8);
+                    long encAt = System.currentTimeMillis();
+                    byte[] jpg = encode(bmp, q);
+                    long encCost = System.currentTimeMillis() - encAt;
+                    // 单帧超限逐级降质重压（最多 5 档，不会无限压同一帧）
+                    int guard = 0;
+                    while (jpg != null && jpg.length > MAX_FRAME_BYTES && q > 25 && guard++ < 5) {
+                        q = Math.max(25, q - 12);
+                        jpg = encode(bmp, q);
+                    }
+                    if (jpg != null && jpg.length > MAX_FRAME_BYTES) {
+                        statDrop++;
+                        degradeOnce();
+                    } else if (jpg != null) {
+                        byte[] framed = Frames.video(realW, realH, jpg);
+                        // C4：视频走 sendVideoBytes（直连为最新帧优先）
+                        boolean accepted = link.sendVideoBytes(framed);
+                        if (accepted) {
+                            noteSent(framed.length, encCost);
+                            framesSent++;
+                            lastSentAt = System.currentTimeMillis();
+                            if (framesSent % 30 == 0) updateNotification();
+                            recoverIfStable();   // C1：只有连续稳定才恢复，且恢复很慢
+                        } else {
+                            // 本地接受失败 = 拥塞信号，降档
+                            onCongestion();
                         }
                     }
                 }
@@ -833,11 +856,26 @@ public class ShareService extends Service {
         }
     }
 
-    /** 回收上一帧临时创建的裁剪块（复用块要留着）。 */
+    /** 记一次成功发送：只更新吞吐估算和编码统计，绝不因单次成功就提速。 */
+    private void noteSent(int bytes, long encCost) {
+        statJpegFrames++;
+        statJpegBytes += bytes;
+        statJpegCost += encCost;
+        long now = System.currentTimeMillis();
+        if (speedAt == 0) { speedAt = now; speedBytes = 0; return; }
+        speedBytes += bytes;
+        long dt = now - speedAt;
+        if (dt >= 1000) {
+            estBps = speedBytes * 1000L / dt;
+            speedAt = now;
+            speedBytes = 0;
+        }
+        diag(bytes, encCost);
+    }
+
+    /** B2：所有裁剪块都已复用，不再每帧回收；这里只清引用。 */
     private void recycleTemp() {
-        Bitmap c = lastCropped;
         lastCropped = null;
-        if (c != null && c != reuseRaw && !c.isRecycled()) c.recycle();
     }
 
     /** 把当前帧压成 JPEG。 */
@@ -861,139 +899,88 @@ public class ShareService extends Service {
     }
 
     /**
-     * 网络扛不住时降档。
-     *
-     * 顺序很关键：**先降画质，最后才降帧率**。
-     * 画质掉一点人眼很快就适应，帧率掉一半立刻就觉得卡。
-     *
-     * 以前这里是反的（先 +90ms 帧间隔），而且降的步子（90）远大于升的步子（14），
-     * 形成「棘轮效应」：几次抖动就把帧间隔顶到 1 秒，之后要几十秒才能爬回来。
-     * 这就是用户说的「越用越卡」。现在降和升都是 6 / 12 的小步，完全对称。
+     * C5：唯一的降档入口。顺序 = 先降帧率(不必重建) → 再降 JPEG 质量 → 最后才降分辨率。
+     *  caller 拥塞时调用，一次只动一个旋钮。
      */
-    private void degrade() {
-        // ① 最便宜的一档：只压 JPEG 质量
+    private void degradeOnce() {
+        if (currentInterval < MAX_INTERVAL_MS) {
+            currentInterval = Math.min(MAX_INTERVAL_MS, currentInterval + 15);
+            linkHealthy = false;
+            return;
+        }
         if (jpegBias > -20) {
             jpegBias = Math.max(-20, jpegBias - 6);
+            linkHealthy = false;
             return;
         }
-        // ② 再小幅放慢帧率（步长很小，且只到 150ms 为止）
-        if (currentInterval < MAX_INTERVAL_MS) {
-            currentInterval = Math.min(MAX_INTERVAL_MS, currentInterval + 12);
-            return;
-        }
-        // ③ 实在撑不住，才降分辨率 —— 这个动作最重，所以放在最后
         if (qualityLevel < QUALITY_LONG.length - 1) {
             qualityLevel++;
             needRebuild = true;
+            linkHealthy = false;
         }
     }
 
+    /** 持续拥塞时连续降档（队列一直高）。 */
+    private void onCongestion() {
+        goodStreak = 0;
+        linkHealthy = false;
+        degradeOnce();
+    }
+
     /**
-     * 网络变好时往回升。顺序和 degrade 正好相反：先把帧率拉满，
-     * 再恢复画质。和 degrade 对称，避免只能降不能升。
+     * C1/C3：只有在连续多次成功发送、且排队时间低、队列状态可读时，
+     * 才非常缓慢地恢复一档；绝不因为一次 sendBytes 返回 true 就提速。
      */
-    private void upgrade() {
-        // 和 degrade 严格镜像对称，每一步都能原路退回，
-        // 不会出现「降得下去、升不回来」。
+    private void recoverIfStable() {
+        if (!linkHealthy) {
+            // 先要求一段稳定期才进入可恢复状态
+            if (++goodStreak >= 20) { goodStreak = 0; linkHealthy = true; }
+            return;
+        }
+        if (++goodStreak < 40) return;   // 恢复比降级慢得多（迟滞）
+        goodStreak = 0;
+        // 恢复顺序与降级相反：先质量、再帧率、最后分辨率
+        if (jpegBias < 0) { jpegBias = Math.min(0, jpegBias + 6); return; }
         if (currentInterval > MIN_INTERVAL_MS) {
-            currentInterval = Math.max(MIN_INTERVAL_MS, currentInterval - 12);
+            currentInterval = Math.max(MIN_INTERVAL_MS, currentInterval - 15);
             return;
         }
-        if (jpegBias < 0) {
-            jpegBias = Math.min(0, jpegBias + 6);
-            return;
-        }
-        if (qualityLevel > 0) {
+        if (qualityLevel > START_QUALITY_LEVEL) {
             qualityLevel--;
             needRebuild = true;
-            return;
         }
-        bytesPerSecond = Math.min(MAX_BYTES_PER_SECOND, bytesPerSecond * 11 / 10);
     }
 
     private int goodStreak = 0;
     /** 上一帧的抽样差异位数（0~64），越大说明画面动得越厉害 */
     private int lastDiffBits = 0;
 
-    private void speedUp() {
-        currentInterval = Math.max(MIN_INTERVAL_MS, currentInterval - 10);
-        // 连续顺畅 25 帧就往上探一档（原来要 40 帧，恢复太慢）
-        if (++goodStreak >= 25) {
-            goodStreak = 0;
-            upgrade();
-        }
-    }
-
-    private void slowDown() {
-        goodStreak = 0;
-        degrade();
-    }
-
-    /**
-     * 发送队列堆积：真实带宽不够了。
-     *
-     * 注意这里动的是 bytesPerSecond（真实配额），而不是画质偏置 ——
-     * 队列堆积说明「总量」超了，单纯降画质不解决问题。
-     * 以前没有这个信号，只能靠自己的预算自说自话，
-     * 结果上行跟不上时帧全堆在内存里，画面越来越滞后。
-     */
-    private void onCongestion(long queued) {
-        // 真实队列堆积 = 真的发不出去，这时候降档才有意义。
-        goodStreak = 0;
-        jpegBias = Math.max(-20, jpegBias - 6);
-    }
-
-    /** 每 2 秒往 logcat 打一行真实数据，卡顿时直接看这个 */
-    private void diag(long sentBytes, long costMs) {
+    /** E：每 2 秒一行 logcat，测不到的标 ? */
+    private void diag(long sentBytes, long encCost) {
         diagFrames++;
         diagBytes += sentBytes;
-        diagCostSum += costMs;
-        if (costMs > diagCostMax) diagCostMax = costMs;
+        diagCostSum += encCost;
+        if (encCost > diagCostMax) diagCostMax = encCost;
         long now = System.currentTimeMillis();
-        if (diagAt == 0) { diagAt = now; diagFrames = 0; diagBytes = 0; return; }
+        if (diagAt == 0) { diagAt = now; diagFrames = 0; diagBytes = 0; diagCostSum = 0; diagCostMax = 0; return; }
         if (now - diagAt < 2000) return;
         long dt = now - diagAt;
-        if (diagFrames > 0) {
-            android.util.Log.i("yuanxie", String.format(
-                    java.util.Locale.US,
-                    "画面 帧率=%.1f/s 间隔=%dms 耗时=均%d最大%dms 画质偏置=%d 预算=%dKB/s 队列=%dKB 帧均=%dKB",
-                    diagFrames * 1000.0 / dt, currentInterval,
-                    diagCostSum / diagFrames, diagCostMax, jpegBias,
-                    bytesPerSecond / 1024,
-                    active() == null ? -1 : active().queuedBytes() / 1024,
-                    diagBytes / diagFrames / 1024));
-        } else {
-            android.util.Log.i("yuanxie", "画面 2 秒内一帧都没发出去（画面静止或被背压挡住）");
-        }
+        Signal l = active();
+        String path = l == null ? "?" : (l.isDirect() ? "直连" : "中继");
+        long qb = l == null ? -1 : l.queuedBytes();
+        android.util.Log.i("yuanxie", String.format(java.util.Locale.US,
+                "采集=%d帧 编码=均%d/max%dms JPEG=均%dKB 队列=%s 等待=%sms 发送接受=%d帧 丢弃=%d 路径=%s 画质=%d/q%d 间隔=%dms",
+                diagFrames,
+                diagFrames > 0 ? diagCostSum / diagFrames : -1, diagCostMax,
+                diagFrames > 0 ? diagBytes / diagFrames / 1024 : -1,
+                qb < 0 ? "?" : (qb / 1024) + "KB",
+                statQueueDelayMs < 0 ? "?" : String.valueOf(statQueueDelayMs),
+                framesSent, statDrop, path,
+                qualityLong(), qualityJpeg(), currentInterval));
         diagAt = now;
-        diagFrames = 0;
-        diagBytes = 0;
-        diagCostSum = 0;
-        diagCostMax = 0;
+        diagFrames = 0; diagBytes = 0; diagCostSum = 0; diagCostMax = 0;
     }
 
-    /** 每秒发送字节数配额，超了就等下一轮。 */
-    /**
-     * 每秒配额只用来观测，**不再用来丢帧**。
-     *
-     * 保留它是为了在诊断行里看到「这一秒发了多少」，方便判断实际吞吐。
-     * 真正决定降不降档的是 queuedBytes()（WebSocket 待发队列），
-     * 那才是链路的真实状况。
-     */
-    private void accountBytes(int bytes) {
-        long now = System.currentTimeMillis();
-        if (now - windowStart > 1000) {
-            windowStart = now;
-            windowBytes = 0;
-        }
-        windowBytes += bytes;
-    }
-
-
-    /**
-     * 给画面加一个头：[0x00][4 字节长度][{"M":[真实宽,真实高],"A":0}][JPEG]
-     * 协助方靠这个头把点击位置换算成真实屏幕坐标。
-     */
     /**
      * 打包一帧画面。
      * 包结构：[0x00][4 字节 JSON 长度][JSON 头][JPEG]
@@ -1030,6 +1017,7 @@ public class ShareService extends Service {
             int pixelStride = plane.getPixelStride();
             int rowStride = plane.getRowStride();
             int rowPadding = rowStride - pixelStride * w;
+            statRowStride = rowStride; statPixelStride = pixelStride; statRowPadding = rowPadding;
             if (rowPadding < 0) { img.close(); img = null; return null; }
             // 抓到的图和当前设定的宽高对不上，说明屏幕尺寸变了，重建后再等下一帧
             if (rowStride < pixelStride * w) {
@@ -1057,9 +1045,27 @@ public class ShareService extends Service {
             failCount = 0;
             statCapOk++;
 
-            // 有行填充时需要裁掉多余像素
+            // B2：有行填充时复用裁剪目标，不再每帧 createBitmap。
+            // 从已填充的 raw（rawW x h）逐行提取有效 w 像素到复用位图。
             if (rowPadding != 0) {
-                Bitmap cropped = Bitmap.createBitmap(raw, 0, 0, w, h);
+                Bitmap cropped = reuseCropped;
+                if (cropped == null || cropped.isRecycled()
+                        || cropped.getWidth() != w || cropped.getHeight() != h) {
+                    if (cropped != null && !cropped.isRecycled()) cropped.recycle();
+                    cropped = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                    reuseCropped = cropped;
+                }
+                int need = rawW * h;
+                if (capturePixels == null || capturePixels.length < need) {
+                    capturePixels = new int[need];
+                }
+                int[] px = capturePixels;
+                raw.getPixels(px, 0, rawW, 0, 0, rawW, h);
+                // 原地压缩：把每行 [y*rawW, y*rawW+w) 挪到 [y*w, y*w+w)
+                for (int y = 1; y < h; y++) {
+                    System.arraycopy(px, y * rawW, px, y * w, w);
+                }
+                cropped.setPixels(px, 0, w, 0, 0, w, h);
                 lastCropped = cropped;
                 return cropped;
             }
@@ -1179,6 +1185,9 @@ public class ShareService extends Service {
         if (voiceIn != null) { voiceIn.stop(); voiceIn = null; }
         if (reuseRaw != null && !reuseRaw.isRecycled()) reuseRaw.recycle();
         reuseRaw = null;
+        if (reuseCropped != null && !reuseCropped.isRecycled()) reuseCropped.recycle();
+        reuseCropped = null;
+        capturePixels = null;
         reuseBos = null;
         if (worker != null) worker.shutdownNow();
         try { if (worker != null) worker.awaitTermination(300, java.util.concurrent.TimeUnit.MILLISECONDS); }

@@ -58,6 +58,11 @@ public class RemoteSession extends android.app.Activity {
 
     private static final float SWIPE_THRESHOLD = 24f;
     private long lastFrameAt = 0;
+    /** E：接收端诊断 */
+    private volatile long statRecvFrames = 0;   // 收到的 JPEG 帧
+    private volatile long statDecodeFrames = 0; // 实际解码帧
+    private volatile long statShowFrames = 0;   // 实际显示帧
+    private volatile long statDecodeCost = 0;   // 最近一次解码耗时(ms)
     /** 播对方手机里播放的声音（视频/音乐） */
     private AudioPlay player;
     /** 播对方说话的声音，独立一路，两路互不干扰 */
@@ -392,28 +397,46 @@ public class RemoteSession extends android.app.Activity {
         signal.start();
     }
 
-    /** 一帧画面到达（可能来自大包，也可能来自消息里的 base64） */
+    /** 一帧 JPEG 到达（D1：总是只保留最新帧） */
     public void showFrame(byte[] jpg) {
         if (jpg == null || jpg.length == 0) return;
-        decode(jpg);
+        statRecvFrames++;
+        // 新帧覆盖尚未开始解码的旧帧，不排队、不无限累积
+        synchronized (frameLock) {
+            pendingFrame = jpg;
+        }
+        startDecodeIfIdle();
     }
 
-    private void decode(byte[] jpg) {
-        if (jpg == null || jpg.length == 0) return;
-        // 上一帧还在解就直接丢掉这帧，永远只显示最新的
-        if (!decoding.compareAndSet(false, true)) return;
-        final byte[] data = jpg;
+    private final Object frameLock = new Object();
+    private byte[] pendingFrame;   // 最新待解码 JPEG
+
+    /** 只有一个解码任务在跑；跑完自动取最新缓存帧继续。 */
+    private void startDecodeIfIdle() {
+        if (!decoding.compareAndSet(false, true)) return;   // 已有任务在跑
         try {
-            decoder.execute(() -> {
+            decoder.execute(this::decodeLoop);
+        } catch (Throwable t) {
+            decoding.set(false);
+        }
+    }
+
+    private void decodeLoop() {
+        try {
+            while (running()) {
+                byte[] data;
+                synchronized (frameLock) {
+                    data = pendingFrame;
+                    pendingFrame = null;        // 取出，解码期间新帧会重新填进来
+                }
+                if (data == null) break;        // 没有待解码帧，退出（新帧会再唤醒）
+                long t0 = System.currentTimeMillis();
                 Bitmap bmp = null;
                 boolean handed = false;
                 try {
                     BitmapFactory.Options o = new BitmapFactory.Options();
-                    o.inPreferredConfig = Bitmap.Config.RGB_565;   // 省一半内存
+                    o.inPreferredConfig = Bitmap.Config.RGB_565;
                     o.inMutable = true;
-                    // 复用上一帧的位图：一帧 1080x810 的 RGB_565 约 1.7MB，
-                    // 每秒十几帧就是几十 MB 的分配量，GC 一跑画面就顿一下。
-                    // 复用之后基本不再分配大块内存。
                     Bitmap reuse = reusable;
                     reusable = null;
                     if (reuse != null && !reuse.isRecycled() && reuse.isMutable()) {
@@ -422,25 +445,40 @@ public class RemoteSession extends android.app.Activity {
                     try {
                         bmp = BitmapFactory.decodeByteArray(data, 0, data.length, o);
                     } catch (Throwable t) {
-                        // 尺寸或配置对不上时 inBitmap 会抛异常，退回普通解码
                         o.inBitmap = null;
                         bmp = BitmapFactory.decodeByteArray(data, 0, data.length, o);
                     }
-                    if (bmp != null) { render(bmp); handed = true; }
+                    if (bmp != null) {
+                        statDecodeCost = System.currentTimeMillis() - t0;
+                        statDecodeFrames++;
+                        handToDisplay(bmp);
+                        handed = true;
+                    }
                 } catch (Throwable ignored) {
                 } finally {
                     if (!handed && bmp != null && !bmp.isRecycled()) {
                         if (reusable == null) reusable = bmp;
                         else bmp.recycle();
                     }
-                    decoding.set(false);
                 }
-            });
-        } catch (Throwable t) {
+            }
+        } finally {
             decoding.set(false);
+            // 解码任务结束这段时间若又来了新帧，再启动一次
+            synchronized (frameLock) {
+                if (pendingFrame != null && running()) {
+                    // 交给主线程启动，避免在这里递归占用解码线程
+                    ui.post(this::startDecodeIfIdle);
+                }
+            }
         }
     }
 
+    private boolean running() {
+        return !isFinishing() && !isDestroyed() && !destroyed;
+    }
+
+    private volatile boolean destroyed = false;
     /** 中继在每帧前带一个 JSON 头：{"M":[真实宽,真实高],"A":0/1} */
     public void setMeta(JSONObject meta) {
         try {
@@ -479,11 +517,21 @@ public class RemoteSession extends android.app.Activity {
             if (lastFrameAt > 0 && idle > 20000 && tip != null) {
                 setTip("已经 20 秒没收到画面了。\n可能是对方锁屏、切走了，或者网络不好。");
             }
+            // E：接收端每 2 秒一次诊断（用 3 秒巡检节流，不阻塞解码/显示）
+            long now = System.currentTimeMillis();
+            if (now - lastRecvDiagAt >= 2000) {
+                lastRecvDiagAt = now;
+                android.util.Log.i("yuanxie", String.format(java.util.Locale.US,
+                        "接收 收=%d 解=%d 显=%d 解码=%dms 丢弃=%d",
+                        statRecvFrames, statDecodeFrames, statShowFrames,
+                        statDecodeCost, statRecvFrames - statShowFrames));
+            }
             ui.postDelayed(this, 3000);
         }
     };
 
     private long created = 0;
+    private long lastRecvDiagAt = 0;
 
     /**
      * 设置中间的提示文字。
@@ -502,23 +550,99 @@ public class RemoteSession extends android.app.Activity {
         }
     }
 
-    private void render(Bitmap bmp) {
-        lastFrameAt = System.currentTimeMillis();   // 收到过画面才置位
-        runOnUiThread(() -> {
-            if (screen == null || isFinishing() || isDestroyed()) {
-                if (!bmp.isRecycled()) bmp.recycle();
-                return;
+    /**
+     * D2：解码线程把结果交给显示，绝不为每个过期帧都 post 一次。
+     * 只有一个待显示槽；主线程取最新的一帧显示，其余及时回收。
+     */
+    private void handToDisplay(Bitmap bmp) {
+        synchronized (displayLock) {
+            if (pendingShow != null && pendingShow != bmp && !pendingShow.isRecycled()) {
+                pendingShow.recycle();   // 还没显示就被更新帧替换，直接回收
             }
-            Bitmap old = showing;
-            showing = bmp;
-            screen.setImageBitmap(bmp);
-            // 旧帧不再被显示，留着给解码线程当 inBitmap 复用，而不是直接回收
-            if (old != null && old != bmp && !old.isRecycled()) {
-                if (reusable == null) reusable = old;
-                else old.recycle();
+            pendingShow = bmp;
+        }
+        if (!displayPosted.compareAndSet(false, true)) return;   // 已经排了显示任务
+        runOnUiThread(this::drainDisplay);
+    }
+
+    private final Object displayLock = new Object();
+    private Bitmap pendingShow;
+    private final java.util.concurrent.atomic.AtomicBoolean displayPosted =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    private void drainDisplay() {
+        Bitmap bmp;
+        synchronized (displayLock) {
+            bmp = pendingShow;
+            pendingShow = null;
+        }
+        displayPosted.set(false);
+        if (bmp == null) return;
+        if (screen == null || isFinishing() || isDestroyed() || destroyed) {
+            if (!bmp.isRecycled()) bmp.recycle();
+            return;
+        }
+        Bitmap old = showing;
+        showing = bmp;
+        // FIT_CENTER 等比居中，LayoutParams 全程 MATCH_PARENT，绝不按分辨率改布局
+        screen.setImageBitmap(bmp);
+        if (old != null && old != bmp && !old.isRecycled()) {
+            if (reusable == null) reusable = old;
+            else old.recycle();
+        }
+        if (tip != null && tip.getText().length() > 0) setTip("");
+        lastFrameAt = System.currentTimeMillis();
+        statShowFrames++;
+        lastShownBmpW = bmp.getWidth();
+        lastShownBmpH = bmp.getHeight();
+        // A3：布局完成后打一次显示尺寸诊断，定位「缩小到左上角」是哪一层出错
+        if (!diagShown) {
+            diagShown = true;
+            ui.post(this::logDisplayGeometry);
+        }
+        // 若期间又堆积了更新帧，再排一次（只取最新）
+        synchronized (displayLock) {
+            if (pendingShow != null && displayPosted.compareAndSet(false, true)) {
+                ui.post(this::drainDisplay);
             }
-            if (tip != null && tip.getText().length() > 0) setTip("");
-        });
+        }
+    }
+
+    // ===== A3：显示尺寸诊断 =====
+    private boolean diagShown = false;
+    private volatile int lastShownBmpW = -1, lastShownBmpH = -1;
+
+    /**
+     * 在画面收到并完成布局后记录各层尺寸和实际显示矩形。
+     * 出现缩小时按此判断：根布局错→窗口；ImageView 错→LayoutParams；
+     * 图片比例错→采集/元数据；矩阵错→缩放居中计算。
+     */
+    private void logDisplayGeometry() {
+        try {
+            int rw = root == null ? -1 : root.getWidth();
+            int rh = root == null ? -1 : root.getHeight();
+            int iw = screen == null ? -1 : screen.getWidth();
+            int ih = screen == null ? -1 : screen.getHeight();
+            String scale = screen == null ? "?" : String.valueOf(screen.getScaleType());
+            int bw = lastShownBmpW, bh = lastShownBmpH;
+            // FIT_CENTER 的实际显示矩形和居中偏移
+            int shownW = -1, shownH = -1, offX = -1, offY = -1;
+            if (iw > 0 && ih > 0 && bw > 0 && bh > 0) {
+                float s = Math.min((float) iw / bw, (float) ih / bh);
+                shownW = Math.round(bw * s);
+                shownH = Math.round(bh * s);
+                offX = (iw - shownW) / 2;
+                offY = (ih - shownH) / 2;
+            }
+            android.util.Log.i("yuanxie", String.format(java.util.Locale.US,
+                    "显示几何 根=%dx%d ImageView=%dx%d 图片=%dx%d 元数据=%dx%d Scale=%s 显示矩形=%dx%d 偏移=(%d,%d)",
+                    rw, rh, iw, ih, bw, bh, frameW, frameH, scale, shownW, shownH, offX, offY));
+            // 缩小诊断：ImageView 没铺满根布局是最常见的「缩到左上角」根因
+            if (rw > 0 && iw > 0 && (iw < rw * 0.9f)) {
+                android.util.Log.w("yuanxie", "显示异常：ImageView 宽度 " + iw
+                        + " 明显小于根布局 " + rw + "，检查 LayoutParams");
+            }
+        } catch (Throwable ignored) {}
     }
 
     // ---------- 触摸 ----------
@@ -605,14 +729,22 @@ public class RemoteSession extends android.app.Activity {
     }
 
     @Override protected void onDestroy() {
+        destroyed = true;
         if (current == this) current = null;
         ui.removeCallbacksAndMessages(null);
         if (signal != null) {
             try { signal.sendTag("bye", new JSONObject()); } catch (Throwable ignored) {}
             signal.stop();
         }
+        synchronized (frameLock) { pendingFrame = null; }
+        synchronized (displayLock) {
+            if (pendingShow != null && !pendingShow.isRecycled()) pendingShow.recycle();
+            pendingShow = null;
+        }
         if (showing != null && !showing.isRecycled()) showing.recycle();
         showing = null;
+        if (reusable != null && !reusable.isRecycled()) reusable.recycle();
+        reusable = null;
         try { decoder.shutdownNow(); } catch (Throwable ignored) {}
         // 麦克风一定要停：否则退出后还在录，用户是完全不知道的
         micOn = false;

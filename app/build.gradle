@@ -25,8 +25,9 @@ def readVersionCode() {
     def v = System.getenv("YUANXIE_VERSION_CODE")
     // 47 是「2.5.2 + 直连」这一版的基准号：必须比已经装在机器上的 build-46 大，
     // 否则安卓会以「版本相同」为由拒绝覆盖安装。
-    if (v != null && v.isNumber()) return Math.max(47, v.toInteger())
-    return 47
+    // 修复分支基准：必须高于用户已装的 2.6.4(52) 和上次失败包(55)
+    if (v != null && v.isNumber()) return Math.max(56, v.toInteger())
+    return 56
 }
 
 android {

@@ -580,6 +580,28 @@ public class Signal {
         }
     }
 
+    /**
+     * 发一帧视频（C4）。直连时走「最新帧优先」通道；
+     * WebSocket 时与 sendBytes 相同（背压由应用层控制器负责）。
+     */
+    public boolean sendVideoBytes(byte[] data) {
+        DirectLink d = link;
+        if (d != null) return d.sendVideoBytes(data);
+        return sendBytes(data);
+    }
+
+    /**
+     * 底层待发队列是否可读。
+     *
+     * C3：反射读取 OkHttp 私有 queueSize 失败时绝不能当作 0（那会被误判成「链路很顺」
+     * 而自动提速）。这里返回 -1 表示「未知」，调用方必须按保守策略处理。
+     */
+    public boolean queueStateReliable() {
+        DirectLink d = link;
+        if (d != null) return true;
+        return !queueSizeBroken && queueSizeMethod != null;
+    }
+
     /** 判断当前是否真的连上了中继。必须确认握手完成过，光有 ws 不算。 */
     public boolean connected() {
         DirectLink d = link;
@@ -617,21 +639,21 @@ public class Signal {
     public long queuedBytes() {
         DirectLink d = link;
         if (d != null) return d.queuedBytes();
-        if (queueSizeBroken) return 0;
+        if (queueSizeBroken) return -1;
         try {
             okhttp3.WebSocket w = ws;
-            if (w == null) return 0;
+            if (w == null) return -1;
             if (queueSizeMethod == null) {
                 java.lang.reflect.Method m = w.getClass().getMethod("queueSize");
                 m.setAccessible(true);
                 queueSizeMethod = m;
             }
             Object v = queueSizeMethod.invoke(w);
-            return v instanceof Long ? (Long) v : 0L;
+            return v instanceof Long ? (Long) v : -1L;
         } catch (Throwable t) {
             queueSizeBroken = true;
             queueSizeMethod = null;
-            return 0;
+            return -1;   // 未知，不是 0
         }
     }
 

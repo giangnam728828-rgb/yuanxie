@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * 点对点直连通道（纯 TCP）。
@@ -70,9 +71,13 @@ public class DirectLink {
     private volatile boolean running;
     private volatile boolean opened;
 
-    private final LinkedBlockingQueue<byte[]> queue = new LinkedBlockingQueue<>();
+    /** 控制消息 + 音频：优先队列，视频不能把它们长期堵住 */
+    private final LinkedBlockingQueue<byte[]> priorityQueue = new LinkedBlockingQueue<>();
+    /** 视频：只保留「最新一帧」，旧的待发帧直接被替换（JPEG 无参考依赖，可安全丢弃） */
+    private final AtomicReference<byte[]> videoSlot = new AtomicReference<>();
     private final AtomicLong queued = new AtomicLong();
     private final AtomicBoolean notified = new AtomicBoolean(false);
+    private final Object writeSignal = new Object();
 
     public DirectLink(boolean host, String addr, int port, String code, Callback cb) {
         this.host = host;
@@ -124,7 +129,7 @@ public class DirectLink {
             JSONObject hello = new JSONObject();
             hello.put("tag", "hello");
             hello.put("code", code);
-            writeRaw(T_TEXT, hello.toString().getBytes(StandardCharsets.UTF_8));
+            enqueue(T_TEXT, hello.toString().getBytes(StandardCharsets.UTF_8), false);
         } catch (Throwable t) {
             finish(pack(t), false);
         }
@@ -186,7 +191,7 @@ public class DirectLink {
                             JSONObject deny = new JSONObject();
                             deny.put("tag", "deny");
                             deny.put("why", "配对码不对");
-                            writeRaw(T_TEXT, deny.toString().getBytes(StandardCharsets.UTF_8));
+                            enqueue(T_TEXT, deny.toString().getBytes(StandardCharsets.UTF_8), false);
                             throw new IOException("配对码不对");
                         }
                         opened = true;
@@ -206,15 +211,21 @@ public class DirectLink {
     private void writeLoop() {
         try {
             while (running) {
-                byte[] p = queue.take();
+                // 控制消息和音频优先，视频永远不能把它们长期堵住
+                byte[] p = priorityQueue.poll();
+                if (p == null) p = videoSlot.getAndSet(null);
+                if (p == null) {
+                    synchronized (writeSignal) {
+                        try { writeSignal.wait(100); } catch (InterruptedException ignored) { return; }
+                    }
+                    continue;
+                }
                 OutputStream o = out;
                 if (o == null) break;
                 o.write(p);
                 o.flush();
                 queued.addAndGet(-p.length);
             }
-        } catch (InterruptedException ignored) {
-            // 正常退出
         } catch (Throwable t) {
             if (running) finish("网络断开了", host);
         }
@@ -231,23 +242,40 @@ public class DirectLink {
         }
     }
 
-    /** 发一条文本。返回 false 表示待发队列已满（应当降速）。 */
+    /** 发一条文本（控制消息）。返回 false 表示待发队列已满。 */
     public boolean sendText(String s) {
         if (s == null) return false;
-        return writeRaw(T_TEXT, s.getBytes(StandardCharsets.UTF_8));
+        return enqueue(T_TEXT, s.getBytes(StandardCharsets.UTF_8), false);
     }
 
-    /** 发一段二进制（一帧画面/一段声音）。返回 false 表示队列已满。 */
+    /** 发一段音频数据。返回 false 表示队列已满。 */
     public boolean sendBytes(byte[] data) {
         if (data == null || data.length == 0) return false;
-        return writeRaw(T_BIN, data);
+        return enqueue(T_BIN, data, false);
     }
 
-    private boolean writeRaw(int type, byte[] payload) {
+    /**
+     * 发一帧视频（C4：最新帧优先）。
+     * 新帧直接替换尚未发出的旧帧，不排队补发过期画面。
+     */
+    public boolean sendVideoBytes(byte[] data) {
+        if (data == null || data.length == 0) return false;
+        return enqueue(T_BIN, data, true);
+    }
+
+    /** 原子预留队列字节：CAS 循环，避免「先读再无保护增加」被并发突破上限。 */
+    private boolean reserve(int bytes) {
+        while (true) {
+            long cur = queued.get();
+            long next = cur + bytes;
+            if (next > MAX_QUEUE_BYTES) return false;
+            if (queued.compareAndSet(cur, next)) return true;
+        }
+    }
+
+    private boolean enqueue(int type, byte[] payload, boolean video) {
         if (!running || out == null) return false;
         int n = payload == null ? 0 : payload.length;
-        long pending = queued.get();
-        if (pending + n > MAX_QUEUE_BYTES) return false;
         byte[] pkt = new byte[5 + n];
         pkt[0] = (byte) type;
         pkt[1] = (byte) (n >>> 24);
@@ -255,11 +283,16 @@ public class DirectLink {
         pkt[3] = (byte) (n >>> 8);
         pkt[4] = (byte) n;
         if (n > 0) System.arraycopy(payload, 0, pkt, 5, n);
-        queued.addAndGet(pkt.length);
-        if (!queue.offer(pkt)) {
-            queued.addAndGet(-pkt.length);
-            return false;
+
+        if (!reserve(pkt.length)) return false;   // 原子预留，超限直接拒
+        if (video) {
+            // 替换旧帧：把旧帧占的字节还回去，让位给最新帧
+            byte[] old = videoSlot.getAndSet(pkt);
+            if (old != null) queued.addAndGet(-old.length);
+        } else {
+            priorityQueue.offer(pkt);
         }
+        synchronized (writeSignal) { writeSignal.notifyAll(); }
         return true;
     }
 
@@ -285,10 +318,10 @@ public class DirectLink {
         in = null;
         opened = false;
         try { if (s != null) s.close(); } catch (Throwable ignored) {}
-        queue.clear();
+        priorityQueue.clear();
+        videoSlot.set(null);
         queued.set(0);
-        // 叫醒还堵在 take() 上的写线程，让它看到 out==null 后自己退出
-        queue.offer(new byte[0]);
+        synchronized (writeSignal) { writeSignal.notifyAll(); }
         if (notified.compareAndSet(false, true) && cb != null) {
             cb.onClosed(why == null ? "已断开" : why);
         }
