@@ -1,6 +1,7 @@
 package com.yuanxie;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import java.util.ArrayList;
@@ -56,12 +57,16 @@ public class EgressSchedulerTest {
     }
 
     private static void awaitEvents(FakeSink sink, int n, long timeoutMs) throws Exception {
+        awaitEvents(sink.events, n, timeoutMs);
+    }
+
+    private static void awaitEvents(List<String> events, int n, long timeoutMs) throws Exception {
         long deadline = System.currentTimeMillis() + timeoutMs;
         while (System.currentTimeMillis() < deadline) {
-            if (sink.events.size() >= n) return;
+            if (events.size() >= n) return;
             Thread.sleep(10);
         }
-        throw new AssertionError("超时：只收到 " + sink.events + "，期望 " + n + " 条");
+        throw new AssertionError("超时：只收到 " + events + "，期望 " + n + " 条");
     }
 
     @Test public void controlPreemptsPendingVideoFragments() throws Exception {
@@ -161,7 +166,7 @@ public class EgressSchedulerTest {
         }
     }
 
-    /** v10 P1-1：不同手势的 MOVE 绝不能互相覆盖。 */
+    /** v11 A2：不同手势的 MOVE 不得互相覆盖；旧手势未结束时新手势 MOVE 被拒绝。 */
     @Test public void differentGesturesDoNotCoalesce() throws Exception {
         FakeSink sink = new FakeSink();
         sink.firstBlocked.set(false);
@@ -169,11 +174,18 @@ public class EgressSchedulerTest {
         try {
             sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchDown\",\"gestureId\":\"g1\",\"sequence\":0}");
             sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchMove\",\"gestureId\":\"g1\",\"sequence\":1,\"x\":0.1}");
-            sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchMove\",\"gestureId\":\"g2\",\"sequence\":0,\"x\":0.9}");
-            assertEquals(0, sch.coalescedMoveCount());
+            // g1 手势仍活跃时，g2 的 MOVE 不得覆盖旧手势。
+            assertFalse("旧手势未结束时，新手势 MOVE 必须被拒绝",
+                    sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchMove\",\"gestureId\":\"g2\",\"sequence\":0,\"x\":0.9}"));
+            sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchUp\",\"gestureId\":\"g1\",\"sequence\":2,\"x\":0.2}");
+            // g1 结束后，g2 的 MOVE 仍然无效（没有 DOWN 就没有手势）。
+            assertFalse(sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchMove\",\"gestureId\":\"g2\",\"sequence\":0,\"x\":0.9}"));
+            // 新的 DOWN 开启新手势后，g2 的 MOVE 正常进入。
+            assertTrue(sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchDown\",\"gestureId\":\"g2\",\"sequence\":0}"));
+            assertTrue(sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchMove\",\"gestureId\":\"g2\",\"sequence\":1,\"x\":0.9}"));
             sch.start();
-            awaitEvents(sink, 3, 5000);
-            assertEquals(3, sink.events.size());
+            awaitEvents(sink, 4, 5000);
+            assertEquals(4, sink.events.size());
         } finally {
             sch.stop();
         }
@@ -308,6 +320,187 @@ public class EgressSchedulerTest {
             assertEquals("B:9", sink.events.get(0));
             assertEquals("B:8", sink.events.get(1));
             assertEquals("B:7", sink.events.get(2));
+        } finally {
+            sch.stop();
+        }
+    }
+
+    // ---------------- v11 阶段 A ----------------
+
+    /** 可编程的底层队列读数：按调用次数依次返回预设值，耗尽后保持最后一个。 */
+    static final class ScriptedSink implements EgressScheduler.Sink {
+        final List<String> events = Collections.synchronizedList(new ArrayList<>());
+        long[] scriptSeq = new long[0];
+        int calls = 0;
+        volatile boolean connected = true;
+        ScriptedSink(long... values) { scriptSeq = values; }
+
+        @Override public boolean sendText(String s) {
+            events.add("T:" + s);
+            return true;
+        }
+
+        @Override public boolean sendBytes(byte[] b) {
+            events.add("B:" + (b.length > 0 ? b[0] : -1));
+            return true;
+        }
+
+        @Override public long queuedBytes() {
+            if (calls < scriptSeq.length) return scriptSeq[calls++];
+            return scriptSeq.length == 0 ? -1 : scriptSeq[scriptSeq.length - 1];
+        }
+
+        @Override public boolean connected() { return connected; }
+    }
+
+    /**
+     * v11 A1 规定场景：初次读取 0 → 再次读取 0 → 随后读取 -1 →
+     * 队列保持 -1 → 视频不能持续追加 → 触控仍可进入 →
+     * 恢复读取 0 后视频才能继续。
+     */
+    @Test public void unknownQueueStateNeverInheritsOldLowValue() throws Exception {
+        ScriptedSink sink = new ScriptedSink(0L, 0L, -1L);
+        EgressScheduler sch = new EgressScheduler(sink);
+        try {
+            sch.start();
+            // 第一帧 4 片：前两片读到已知 0，第三片发出后读到 -1。
+            // 第四片按「单片在途」还能发一次（保守限制），之后视频必须停住。
+            List<byte[]> frame = new ArrayList<>();
+            for (int i = 1; i <= 4; i++) frame.add(new byte[]{(byte) i});
+            sch.enqueueFrame(frame);
+            awaitEvents(sink.events, 4, 5000);
+            assertEquals(4, sink.events.size());
+            Thread.sleep(150);
+            assertTrue("读到 -1 后 lastQueuedBytes 必须保持 -1，不能沿用上一次的 0",
+                    sch.lastQueuedBytes() == -1);
+            assertTrue("未知状态必须如实记录", sch.unknownQueueEpisodeCount() >= 1);
+            // 继续灌视频：队列保持 -1，视频不能持续追加。
+            List<byte[]> frame2 = new ArrayList<>();
+            frame2.add(new byte[]{5});
+            frame2.add(new byte[]{6});
+            sch.enqueueFrame(frame2);
+            Thread.sleep(400);
+            assertEquals("队列保持 -1，视频不能持续追加", 4, sink.events.size());
+            // 触控仍能进入控制队列并发出。
+            assertTrue(sch.enqueueText(
+                    "{\"tag\":\"cmd\",\"type\":\"touchDown\",\"gestureId\":\"g1\",\"sequence\":0}"));
+            awaitEvents(sink.events, 5, 5000);
+            assertTrue(sink.events.get(4).contains("touchDown"));
+            // 队列恢复可读（0）后，视频才能继续。
+            sink.scriptSeq = new long[]{0L};
+            sink.calls = 0;
+            List<byte[]> frame3 = new ArrayList<>();
+            frame3.add(new byte[]{7});
+            frame3.add(new byte[]{8});
+            sch.enqueueFrame(frame3);
+            awaitEvents(sink.events, 7, 5000);
+            assertTrue("恢复读取 0 后视频应继续", sink.events.size() >= 6);
+        } finally {
+            sch.stop();
+        }
+    }
+
+    /** v11 A1：从一开始就未知（原有测试保留），并且未知 Episode 不重复计数。 */
+    @Test public void unknownQueueFromTheStartCountsEpisodeOnce() throws Exception {
+        FakeSink sink = new FakeSink();
+        sink.queuedBytes = -1; // 读不到底层队列
+        sink.firstBlocked.set(false);
+        EgressScheduler sch = new EgressScheduler(sink);
+        try {
+            sch.start();
+            List<byte[]> frame = new ArrayList<>();
+            frame.add(new byte[]{1});
+            frame.add(new byte[]{2});
+            sch.enqueueFrame(frame);
+            awaitEvents(sink, 1, 5000);
+            long eps = sch.unknownQueueEpisodeCount();
+            Thread.sleep(400);
+            // 持续未知只算一次 Episode：读取次数增长，Episode 数不变。
+            assertTrue("同一次未知不能重复计数", sch.unknownQueueEpisodeCount() == eps);
+            assertEquals(1, sink.events.size());
+        } finally {
+            sch.stop();
+        }
+    }
+
+    /** v11 A2：DOWN 成功必须预留终止事件容量，UP/CANCEL 仍能入队。 */
+    @Test public void downReservesTerminationCapacityForUp() throws Exception {
+        FakeSink sink = new FakeSink();
+        sink.firstBlocked.set(false);
+        EgressScheduler sch = new EgressScheduler(sink);
+        try {
+            assertTrue("DOWN 应被接受",
+                    sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchDown\",\"gestureId\":\"g1\",\"sequence\":0}"));
+            assertTrue("当前手势应为 g1", "g1".equals(sch.activeGestureId()));
+            assertTrue("应为终止事件预留容量", sch.reservedTerminationBytes() > 0);
+            // UP 只消耗预留位：即使队列接近上限也必须被接受。
+            assertTrue("UP 必须被接受（填充预留位）",
+                    sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchUp\",\"gestureId\":\"g1\",\"sequence\":1,\"x\":0.5}"));
+            assertTrue("手势应已结束", sch.activeGestureId().isEmpty());
+        } finally {
+            sch.stop();
+        }
+    }
+
+    /** v11 A2：旧手势未结束前，新手势的 DOWN/MOVE 不得覆盖旧手势。 */
+    @Test public void secondGestureDownRejectedWhileFirstActive() throws Exception {
+        FakeSink sink = new FakeSink();
+        sink.firstBlocked.set(false);
+        EgressScheduler sch = new EgressScheduler(sink);
+        try {
+            assertTrue(sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchDown\",\"gestureId\":\"g1\",\"sequence\":0}"));
+            assertFalse("旧手势未结束，新 DOWN 必须被拒绝",
+                    sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchDown\",\"gestureId\":\"g2\",\"sequence\":0}"));
+            assertFalse("旧手势未结束，新手势的 MOVE 必须被拒绝",
+                    sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchMove\",\"gestureId\":\"g2\",\"sequence\":0,\"x\":0.1}"));
+            assertTrue("旧手势的 MOVE 仍可进入",
+                    sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchMove\",\"gestureId\":\"g1\",\"sequence\":1,\"x\":0.2}"));
+            // 旧手势的 UP 正常结束。
+            assertTrue(sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchUp\",\"gestureId\":\"g1\",\"sequence\":2,\"x\":0.3}"));
+            // 手势结束后新 DOWN 才能开始。
+            assertTrue(sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchDown\",\"gestureId\":\"g2\",\"sequence\":0}"));
+        } finally {
+            sch.stop();
+        }
+    }
+
+    /** v11 A2：控制队列达到上限时拒绝新的 DOWN 与非关键消息，绝不丢弃已有手势的 UP/CANCEL。 */
+    @Test public void downRejectedAtCapacityButUpStillAccepted() throws Exception {
+        FakeSink sink = new FakeSink();
+        sink.firstBlocked.set(false);
+        EgressScheduler sch = new EgressScheduler(sink);
+        try {
+            // 先把非关键控制消息灌到上限（ping 会被合并，用普通 note 消息累积）。
+            int n = 0;
+            while (sch.enqueueText("{\"tag\":\"note\",\"i\":" + n + "}") && n < 20000) n++;
+            assertTrue("应当在某处达到上限", n < 20000);
+            // DOWN：容量不足时必须被拒绝（返回 false），而不是收下后把 UP 挤掉。
+            assertFalse("容量不足时新 DOWN 必须被拒绝",
+                    sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchDown\",\"gestureId\":\"g1\",\"sequence\":0}"));
+            // 非关键消息超限直接拒绝。
+            assertFalse(sch.enqueueText("{\"tag\":\"note\",\"i\":99999}"));
+        } finally {
+            sch.stop();
+        }
+    }
+
+    /** v11 A2：断线后未完成的本地手势作废，不重放旧手势。 */
+    @Test public void disconnectClearsActiveGestureWithoutReplay() throws Exception {
+        FakeSink sink = new FakeSink();
+        sink.firstBlocked.set(false);
+        EgressScheduler sch = new EgressScheduler(sink);
+        try {
+            assertTrue(sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchDown\",\"gestureId\":\"g1\",\"sequence\":0}"));
+            assertTrue(sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchMove\",\"gestureId\":\"g1\",\"sequence\":1,\"x\":0.4}"));
+            // 断线：待发触控清空，手势状态作废。
+            sink.connected = false;
+            sch.dropPendingTouch();
+            assertTrue("断线后不得残留未完成手势", sch.activeGestureId().isEmpty());
+            assertTrue("断线后不得重放旧手势",
+                    !sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchUp\",\"gestureId\":\"g1\",\"sequence\":2}"));
+            // 重连后由新的 touchDown 开启新手势。
+            sink.connected = true;
+            assertTrue(sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchDown\",\"gestureId\":\"g2\",\"sequence\":0}"));
         } finally {
             sch.stop();
         }

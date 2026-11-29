@@ -626,6 +626,27 @@ public class Signal {
     private final java.util.concurrent.atomic.AtomicBoolean reconnecting =
             new java.util.concurrent.atomic.AtomicBoolean(false);
 
+    // ---- v11 A3：发送结果状态（区分「进了队列」与「根本没发出去」） ----
+    /** 已成功进入控制发送队列。 */
+    public static final int SEND_QUEUED = 0;
+    /** 未连接。 */
+    public static final int SEND_NOT_CONNECTED = 1;
+    /** 控制队列已满，消息被拒绝。 */
+    public static final int SEND_QUEUE_FULL = 2;
+    /** 传输已断开。 */
+    public static final int SEND_DISCONNECTED = 3;
+    /** 底层发送失败。 */
+    public static final int SEND_FAILED = 4;
+
+    private volatile int lastSendStatus = SEND_FAILED;
+    private volatile long lastSendStatusAtMs = 0;
+
+    /** 最近一次控制消息的发送结果（枚举见 SEND_*）。 */
+    public int lastSendStatus() { return lastSendStatus; }
+
+    /** 最近一次控制消息的发送结果时刻（诊断用）。 */
+    public long lastSendStatusAtMs() { return lastSendStatusAtMs; }
+
     private void reconnectLater() {
         if (!running) return;
         // 同一时间只允许一条重连线程，避免并发建出多条连接
@@ -646,23 +667,41 @@ public class Signal {
      *
      * v9 阶段 B：中继路径不再直接调 WebSocket.send()，一律进 EgressScheduler
      * 的 P0 队列；直连路径走 DirectLink 自带的同语义优先级队列。
-     * 触控事件只对当下有效：未连接时不排队重放，丢弃（否则断线后重放旧手势
-     * 会让远端手指「卡住再动一下」）。
+     *
+     * v11 A3：返回值就是发送结果 —— true = 已成功进入控制发送队列；
+     * false = 未连接 / 队列已满 / 传输已断开 / 底层发送失败。调用方
+     * （RemoteSession.sendTouch）只有拿到 true 才能登记待确认记录，
+     * 失败的触控必须立即计数，不能等一个永远不会到来的 TouchAck。
      */
-    public void send(JSONObject o) {
+    public boolean send(JSONObject o) {
         String s = o.toString();
-        boolean touch = isTouchEvent(o);
         DirectLink d = link;
         if (d != null) {
-            if (!d.sendText(s)) noteSendFailure(s.length());
-            return;
+            boolean ok = d.sendText(s);
+            if (!ok) {
+                noteSendFailure(s.length());
+                lastSendStatus = SEND_FAILED;
+            } else {
+                lastSendStatus = SEND_QUEUED;
+            }
+            return ok;
         }
-        if (touch) {
-            egress.enqueueText(s, EgressScheduler.PRIO_CONTROL);
-            return;
+        boolean touch = isTouchEvent(o);
+        // 触控事件只对当下有效：未连接时不排队重放，直接拒绝并计数。
+        // 非触控控制消息保持原行为：连上之前攒在调度器里，连上后补发。
+        if (touch && !connected()) {
+            lastSendStatus = SEND_NOT_CONNECTED;
+            rejectedBytes.addAndGet(Math.max(0, s.length()));
+            return false;
         }
-        // 非触控控制消息：连上之前攒在调度器里（上限见调度器内部），连上后补发。
-        egress.enqueueText(s, EgressScheduler.PRIO_CONTROL);
+        boolean ok = egress.enqueueText(s, EgressScheduler.PRIO_CONTROL);
+        if (!ok) {
+            lastSendStatus = SEND_QUEUE_FULL;
+            rejectedBytes.addAndGet(Math.max(0, s.length()));
+        } else {
+            lastSendStatus = SEND_QUEUED;
+        }
+        return ok;
     }
 
     private void noteSendFailure(long bytes) {
@@ -670,13 +709,16 @@ public class Signal {
         rejectedBytes.addAndGet(Math.max(0, bytes));
     }
 
-    public void sendTag(String tag, JSONObject payload) {
+    public boolean sendTag(String tag, JSONObject payload) {
         try {
             JSONObject o = new JSONObject(payload.toString());
             o.put("tag", tag);
             o.put("role", myRole);
-            send(o);
-        } catch (Exception ignored) {}
+            return send(o);
+        } catch (Exception e) {
+            lastSendStatus = SEND_FAILED;
+            return false;
+        }
     }
 
     /** G3：发送一段音频（直连时走音频优先级，中继时走调度器 P1）。 */

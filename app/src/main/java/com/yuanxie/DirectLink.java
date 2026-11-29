@@ -127,9 +127,17 @@ public class DirectLink {
     private final AtomicLong droppedMoves = new AtomicLong();
     private final AtomicLong droppedControl = new AtomicLong();
     private final AtomicLong droppedNotConnected = new AtomicLong();
+    /** v11 A2：当前未完成的本地手势（断线/连接重置时清除，绝不重放）。 */
+    private String activeGestureId = null;
+    /** v11 A2：为当前手势预留的终止事件（UP/CANCEL）容量（字节）。 */
+    private long reservedTerminationBytes = 0;
+    /** v11 A2：因「旧手势未结束 / 预留不到终止容量」被拒的新手势 DOWN。 */
+    private final AtomicLong rejectedNewGestureDown = new AtomicLong();
     /** v10：控制队列硬上限（与 EgressScheduler 的 P0 上限一致）。 */
     static final int MAX_CONTROL_ITEMS = 64;
     static final long MAX_CONTROL_BYTES = 64 * 1024;
+    /** v11 A2：DOWN 入队时为对应 UP/CANCEL 预留的终止容量（与调度器一致）。 */
+    static final long TERMINATION_RESERVE_MIN_BYTES = 96;
 
     public DirectLink(boolean host, String addr, int port, String code, Callback cb) {
         this.host = host;
@@ -395,21 +403,56 @@ public class DirectLink {
                 return false;
             }
             if (type == T_TEXT && touchKind != EgressScheduler.TOUCH_NONE) {
-                if (touchKind == EgressScheduler.TOUCH_MOVE && gestureId != null) {
-                    // 同一手势已有待发 MOVE：原地替换为最新坐标，旧坐标作废。
-                    Item old = pendingMoves.get(gestureId);
-                    if (old != null && queue.remove(old)) {
-                        queued.addAndGet(-old.data.length);
-                        controlItems--;
-                        controlBytes -= old.data.length;
-                        coalescedMoves.incrementAndGet();
+                if (touchKind == EgressScheduler.TOUCH_MOVE) {
+                    // v11 A2：MOVE 只在当前未完成手势的上下文里有效。
+                    if (activeGestureId == null || !activeGestureId.equals(gestureId)) {
+                        droppedControl.incrementAndGet();
+                        return false;
+                    }
+                    if (gestureId != null) {
+                        // 同一手势已有待发 MOVE：原地替换为最新坐标，旧坐标作废。
+                        Item old = pendingMoves.get(gestureId);
+                        if (old != null && queue.remove(old)) {
+                            queued.addAndGet(-old.data.length);
+                            controlItems--;
+                            controlBytes -= old.data.length;
+                            coalescedMoves.incrementAndGet();
+                        }
+                    }
+                } else if (touchKind == EgressScheduler.TOUCH_DOWN) {
+                    // v11 A2：旧手势未结束前不允许新手势覆盖。
+                    if (activeGestureId != null) {
+                        droppedControl.incrementAndGet();
+                        rejectedNewGestureDown.incrementAndGet();
+                        return false;
                     }
                 } else {
-                    // DOWN/UP/CANCEL：同手势尚未发出的 MOVE 已无意义，先清掉。
+                    // v11 A2：UP/CANCEL 只能结束对应 gestureId。
+                    if (activeGestureId == null || !activeGestureId.equals(gestureId)) {
+                        droppedControl.incrementAndGet();
+                        return false;
+                    }
+                    // UP 自带最终坐标 / CANCEL 结束手势：同手势尚未发出的
+                    // MOVE 已无意义，先清掉（放在入队前，锁内保持一致）。
                     dropPendingMoveLocked(gestureId, true);
                 }
             }
-            if (type == T_TEXT && !ensureControlCapacityLocked(total, touchKind)) {
+            if (type == T_TEXT && touchKind != EgressScheduler.TOUCH_NONE) {
+                if (touchKind == EgressScheduler.TOUCH_DOWN) {
+                    // v11 A2：接受 DOWN 必须预留对应 UP/CANCEL 的队列容量。
+                    long reserve = Math.max(TERMINATION_RESERVE_MIN_BYTES, total);
+                    if (!controlCapacityFitsLocked(total, reserve)) {
+                        // 容量不足：拒绝新的 DOWN，而不是丢弃已有手势的 UP/CANCEL。
+                        droppedControl.incrementAndGet();
+                        rejectedNewGestureDown.incrementAndGet();
+                        return false;
+                    }
+                }
+                if (!ensureControlCapacityLocked(total, touchKind)) {
+                    droppedControl.incrementAndGet();
+                    return false;
+                }
+            } else if (type == T_TEXT && !ensureControlCapacityLocked(total, touchKind)) {
                 droppedControl.incrementAndGet();
                 return false;
             }
@@ -437,10 +480,41 @@ public class DirectLink {
                 controlBytes += total;
                 if (touchKind == EgressScheduler.TOUCH_MOVE && gestureId != null) {
                     pendingMoves.put(gestureId, item);
+                } else if (touchKind == EgressScheduler.TOUCH_DOWN) {
+                    // v11 A2：DOWN 成功入队 = 新手势开始，预留的终止位生效。
+                    activeGestureId = gestureId;
+                    reservedTerminationBytes = Math.max(TERMINATION_RESERVE_MIN_BYTES, total);
+                } else if (touchKind == EgressScheduler.TOUCH_UP
+                        || touchKind == EgressScheduler.TOUCH_CANCEL) {
+                    // v11 A2：终止事件入队 = 手势结束，释放预留。
+                    activeGestureId = null;
+                    reservedTerminationBytes = 0;
                 }
             }
         }
         return true;
+    }
+
+    /**
+     * v11 A2 容量预检（调用方必须持有 gate 锁）：放进 tBytes 之后，终止事件
+     * 预留是否还有位置。与 EgressScheduler.controlCapacityFitsLocked 同语义。
+     */
+    private boolean controlCapacityFitsLocked(int tBytes, long reserveExtra) {
+        long keep = Math.max(reservedTerminationBytes, reserveExtra);
+        int slots = 1 + (keep > 0 ? 1 : 0);
+        long bytes = controlBytes + tBytes + keep;
+        if (controlItems + slots <= MAX_CONTROL_ITEMS && bytes <= MAX_CONTROL_BYTES) return true;
+        // 丢最旧的 MOVE 后放得下也允许：MOVE 合并语义下最新的才是有效坐标。
+        for (Item it : queue) {
+            if (!it.video && it.touchKind == EgressScheduler.TOUCH_MOVE) {
+                if (controlItems - 1 + slots <= MAX_CONTROL_ITEMS
+                        && bytes - it.data.length <= MAX_CONTROL_BYTES) {
+                    return true;
+                }
+                break;
+            }
+        }
+        return false;
     }
 
     /** 丢弃某手势尚未发出的 MOVE（调用方必须持有 gate 锁）。 */
@@ -459,9 +533,15 @@ public class DirectLink {
      * 控制队列硬上限（调用方必须持有 gate 锁）：超限时先丢最旧的 MOVE，
      * 再丢最旧的 ping/pong；DOWN/UP/CANCEL 绝不丢；新到的非关键消息
      * 超限则返回 false（由调用方丢弃新消息并计数）。
+     * v11 A2：还在预留中的终止事件容量不得被非关键消息（ping/一般控制/
+     * MOVE）占用 —— 它们按「MAX - 预留」受限；UP/CANCEL 只消耗已预留的部分。
      */
     private boolean ensureControlCapacityLocked(int incomingBytes, int touchKind) {
-        while (controlItems >= MAX_CONTROL_ITEMS || controlBytes + incomingBytes > MAX_CONTROL_BYTES) {
+        boolean nonCritical = touchKind == EgressScheduler.TOUCH_NONE
+                || touchKind == EgressScheduler.TOUCH_MOVE;
+        long protectedBytes = nonCritical ? reservedTerminationBytes : 0;
+        while (controlItems >= MAX_CONTROL_ITEMS
+                || controlBytes + incomingBytes + protectedBytes > MAX_CONTROL_BYTES) {
             Item victim = null;
             for (Item it : queue) {
                 if (!it.video && it.touchKind == EgressScheduler.TOUCH_MOVE) { victim = it; break; }
@@ -476,7 +556,7 @@ public class DirectLink {
                 }
             }
             if (victim == null) {
-                if (touchKind == EgressScheduler.TOUCH_NONE) return false;
+                if (nonCritical) return false;
                 return true; // 只剩不可丢的转换事件：新到的转换事件直接收下
             }
             if (queue.remove(victim)) {
@@ -545,6 +625,16 @@ public class DirectLink {
     public long controlQueueBytes() {
         synchronized (gate) { return controlBytes; }
     }
+    /** v11 A2：因旧手势未结束 / 终止容量不足被拒的新手势 DOWN。 */
+    public long rejectedNewGestureDownCount() { return rejectedNewGestureDown.get(); }
+    /** v11 A2：当前未完成的本地手势（空串 = 无）。 */
+    public String activeGestureId() {
+        synchronized (gate) { return activeGestureId == null ? "" : activeGestureId; }
+    }
+    /** v11 A2：为当前手势预留的终止事件容量（字节）。 */
+    public long reservedTerminationBytes() {
+        synchronized (gate) { return reservedTerminationBytes; }
+    }
 
     /** 断开/换连接时被清掉的字节，其中视频部分单独统计。 */
     public long droppedBytes() {
@@ -594,6 +684,9 @@ public class DirectLink {
             queue = new LinkedBlockingQueue<>();
             // v10：连接已换，旧队列里的控制状态全部作废（待发触控不重放）。
             pendingMoves.clear();
+            // v11 A2：未完成的手势就地作废，绝不跨连接重放。
+            activeGestureId = null;
+            reservedTerminationBytes = 0;
             controlItems = 0;
             controlBytes = 0;
         }

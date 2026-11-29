@@ -122,6 +122,12 @@ public class RemoteSession extends android.app.Activity {
     private final java.util.ArrayDeque<Long> inputEnqueueSamples = new java.util.ArrayDeque<>();
     private volatile long lastInputEnqueueMs = -1;
     private volatile long maxInputEnqueueMs = -1;
+    /** v11 A3：触控消息发送失败计数（队列满/未连接/底层失败 —— 不登记待确认）。 */
+    private final java.util.concurrent.atomic.AtomicLong touchSendFailures =
+            new java.util.concurrent.atomic.AtomicLong();
+    /** v11 A3：最近一次触控发送失败的时刻与原因（诊断面板用）。 */
+    private volatile long lastTouchSendFailureAtMs = 0;
+    private volatile int lastTouchSendFailureKind = -1;
     private float pendingMoveX, pendingMoveY;
     private boolean pendingMove;
     private long lastMoveSentAt;
@@ -1291,7 +1297,14 @@ public class RemoteSession extends android.app.Activity {
             o.put("x", a[0]);
             o.put("y", a[1]);
             o.put("coordinateSpace", lastIsAppFrame ? "app" : "screen");
-            signal.sendTag(lastIsAppFrame ? "tapScreen" : "cmd", o);
+            // v11 A3：只有事件确实成功进入发送队列，才登记待确认记录；
+            // 发送失败必须立即计数，不能等一个永远不会到来的 TouchAck。
+            if (!signal.sendTag(lastIsAppFrame ? "tapScreen" : "cmd", o)) {
+                touchSendFailures.incrementAndGet();
+                lastTouchSendFailureAtMs = System.currentTimeMillis();
+                lastTouchSendFailureKind = signal.lastSendStatus();
+                return;
+            }
             // v9 F：记下本地发送时刻，收到 touchAck 后用自己时钟算往返耗时。
             touchAckTracker.noteSent(activeGestureId, seq);
             // v10 P0-2：手指事件 → 发送入队的耗时（MotionEvent 到进调度器）。
