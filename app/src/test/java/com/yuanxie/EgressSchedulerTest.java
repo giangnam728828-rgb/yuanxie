@@ -101,12 +101,153 @@ public class EgressSchedulerTest {
             frame.add(new byte[]{1});
             frame.add(new byte[]{2});
             sch.enqueueFrame(frame);
+            // v10 P2-2：底层持续高于高水位时，第二片必须停住不再硬塞（v9 是等 200ms 后继续发）。
+            awaitEvents(sink, 1, 5000);
+            Thread.sleep(400);
+            assertEquals("底层一直堵着，第二片绝不能继续发", 1, sink.events.size());
+            // 队列排空后恢复：第二片随后发出。
+            sink.queuedBytes = 0;
             awaitEvents(sink, 2, 5000);
-            long gapMs = (sink.times.get(1) - sink.times.get(0)) / 1_000_000L;
-            assertTrue("底层堵住时两片之间应等排空（>=150ms），实际 " + gapMs + "ms",
-                    gapMs >= 150);
             assertEquals("B:1", sink.events.get(0));
             assertEquals("B:2", sink.events.get(1));
+        } finally {
+            sch.stop();
+        }
+    }
+
+    /** v10 P1-1：同一手势的 MOVE 只保留最新一个，旧坐标被原地覆盖。 */
+    @Test public void moveCoalescingKeepsOnlyLatest() throws Exception {
+        FakeSink sink = new FakeSink();
+        sink.firstBlocked.set(false);
+        EgressScheduler sch = new EgressScheduler(sink);
+        try {
+            // 先不启动：让 MOVE 在队列里攒着，验证合并发生在入队时。
+            sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchDown\",\"gestureId\":\"g1\",\"sequence\":0}");
+            sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchMove\",\"gestureId\":\"g1\",\"sequence\":1,\"x\":0.1}");
+            sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchMove\",\"gestureId\":\"g1\",\"sequence\":2,\"x\":0.2}");
+            sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchMove\",\"gestureId\":\"g1\",\"sequence\":3,\"x\":0.3}");
+            assertEquals(2, sch.coalescedMoveCount());
+            sch.start();
+            awaitEvents(sink, 2, 5000);
+            assertEquals(2, sink.events.size());
+            assertTrue(sink.events.get(0).contains("touchDown"));
+            assertTrue("发出的 MOVE 必须是最新坐标 x=0.3",
+                    sink.events.get(1).contains("\"x\":0.3"));
+            assertEquals(0, sch.droppedMoveCount());
+        } finally {
+            sch.stop();
+        }
+    }
+
+    /** v10 P1-1：UP 到达时丢弃同手势尚未发出的 MOVE（UP 自带最终坐标）。 */
+    @Test public void upDropsPendingMove() throws Exception {
+        FakeSink sink = new FakeSink();
+        sink.firstBlocked.set(false);
+        EgressScheduler sch = new EgressScheduler(sink);
+        try {
+            sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchDown\",\"gestureId\":\"g1\",\"sequence\":0}");
+            sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchMove\",\"gestureId\":\"g1\",\"sequence\":1,\"x\":0.1}");
+            sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchMove\",\"gestureId\":\"g1\",\"sequence\":2,\"x\":0.2}");
+            sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchUp\",\"gestureId\":\"g1\",\"sequence\":3,\"x\":0.3}");
+            assertEquals(1, sch.coalescedMoveCount());
+            assertEquals(1, sch.droppedMoveCount());
+            sch.start();
+            awaitEvents(sink, 2, 5000);
+            assertEquals(2, sink.events.size());
+            assertTrue(sink.events.get(0).contains("touchDown"));
+            assertTrue("UP 必须发出", sink.events.get(1).contains("touchUp"));
+        } finally {
+            sch.stop();
+        }
+    }
+
+    /** v10 P1-1：不同手势的 MOVE 绝不能互相覆盖。 */
+    @Test public void differentGesturesDoNotCoalesce() throws Exception {
+        FakeSink sink = new FakeSink();
+        sink.firstBlocked.set(false);
+        EgressScheduler sch = new EgressScheduler(sink);
+        try {
+            sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchDown\",\"gestureId\":\"g1\",\"sequence\":0}");
+            sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchMove\",\"gestureId\":\"g1\",\"sequence\":1,\"x\":0.1}");
+            sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchMove\",\"gestureId\":\"g2\",\"sequence\":0,\"x\":0.9}");
+            assertEquals(0, sch.coalescedMoveCount());
+            sch.start();
+            awaitEvents(sink, 3, 5000);
+            assertEquals(3, sink.events.size());
+        } finally {
+            sch.stop();
+        }
+    }
+
+    /** v10 P1-3：未连接时触控直接丢弃（不缓存、不重放），非触控控制仍可排队。 */
+    @Test public void touchDroppedWhenNotConnected() throws Exception {
+        FakeSink sink = new FakeSink();
+        sink.connected = false;
+        EgressScheduler sch = new EgressScheduler(sink);
+        try {
+            sch.start();
+            assertEquals(false, sch.enqueueText(
+                    "{\"tag\":\"cmd\",\"type\":\"touchDown\",\"gestureId\":\"g1\",\"sequence\":0}"));
+            assertEquals(1, sch.droppedNotConnectedCount());
+            assertEquals(true, sch.enqueueText("{\"tag\":\"ping\",\"ts\":1}"));
+            // 连上后：之前丢掉的触控不会重放，只发排队的 ping。
+            sink.connected = true;
+            sch.onTransportReady();
+            awaitEvents(sink, 1, 5000);
+            assertEquals(1, sink.events.size());
+            assertTrue(sink.events.get(0).contains("ping"));
+        } finally {
+            sch.stop();
+        }
+    }
+
+    /** v10 P2-1：底层队列未知（-1）时只允许单片在途，持续未知则暂停视频，控制仍能走。 */
+    @Test public void unknownQueuePausesVideoButNotControl() throws Exception {
+        FakeSink sink = new FakeSink();
+        sink.queuedBytes = -1; // 读不到底层队列
+        sink.firstBlocked.set(false);
+        EgressScheduler sch = new EgressScheduler(sink);
+        try {
+            sch.start();
+            List<byte[]> frame = new ArrayList<>();
+            frame.add(new byte[]{1});
+            frame.add(new byte[]{2});
+            frame.add(new byte[]{3});
+            sch.enqueueFrame(frame);
+            awaitEvents(sink, 1, 5000);
+            Thread.sleep(400);
+            assertEquals("队列未知时只能发单片在途，绝不能把未知当排空继续发",
+                    1, sink.events.size());
+            assertTrue(sch.unknownQueueEpisodeCount() > 0);
+            // 控制消息仍能插队发出。
+            sch.enqueueText("{\"tag\":\"cmd\",\"type\":\"touchDown\",\"gestureId\":\"g9\",\"sequence\":0}");
+            awaitEvents(sink, 2, 5000);
+            assertTrue(sink.events.get(1).contains("touchDown"));
+            // 队列状态恢复已知且排空后，视频继续。
+            sink.queuedBytes = 0;
+            awaitEvents(sink, 4, 5000);
+            assertEquals("B:2", sink.events.get(2));
+            assertEquals("B:3", sink.events.get(3));
+        } finally {
+            sch.stop();
+        }
+    }
+
+    /** v10 P1-2/P0-2：重复 ping 合并；P0 等待耗时有统计。 */
+    @Test public void pingMergingAndControlWaitStats() throws Exception {
+        FakeSink sink = new FakeSink();
+        sink.firstBlocked.set(false);
+        EgressScheduler sch = new EgressScheduler(sink);
+        try {
+            sch.enqueueText("{\"tag\":\"ping\",\"ts\":1}");
+            sch.enqueueText("{\"tag\":\"ping\",\"ts\":2}");
+            assertEquals(1, sch.mergedPingCount());
+            sch.start();
+            awaitEvents(sink, 1, 5000);
+            assertEquals(1, sink.events.size());
+            assertTrue(sch.lastControlWaitMs() >= 0);
+            assertTrue(sch.p50ControlWaitMs() >= 0);
+            assertTrue(sch.p95ControlWaitMs() >= 0);
         } finally {
             sch.stop();
         }
