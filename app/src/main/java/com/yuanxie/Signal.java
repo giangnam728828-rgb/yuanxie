@@ -51,6 +51,12 @@ public class Signal {
     private volatile okhttp3.WebSocket ws;
     private volatile boolean running;
     /**
+     * v11 阶段 E：双通道承载。为 null 或未就绪时全部走 legacy 单通道；
+     * 就绪（State.DUAL）后控制消息走 control 通道，媒体走 media 通道，
+     * 绝不互相串流，也绝不隐式回退。
+     */
+    private volatile DualChannels dual;
+    /**
      * v9 阶段 B：中继统一发送调度器（P0 控制 / P1 音频 / P2 视频分片）。
      * 连上之前攒下的消息也在它的队列里（不再另设 pending 队列），
      * onOpen 时由调度器在传输就绪后自行发出。
@@ -99,6 +105,34 @@ public class Signal {
 
     /** 注册二进制数据的接收方。 */
     public void setSink(Sink s) { this.sink = s; }
+
+    /** v11 E：绑定双通道承载；null = 卸载，全部回到 legacy。 */
+    public void setDualChannels(DualChannels d) { this.dual = d; }
+
+    /** v11 E：当前是否走双通道（control/media 独立传输）。 */
+    public boolean isDualChannel() {
+        DualChannels d = dual;
+        return d != null && d.state() == DualChannels.State.DUAL;
+    }
+
+    /**
+     * v11 E：双通道的 control 通道收到文本时，复用 legacy 通路的完整处理
+     * （ping/pong 计时、setMeta、listener.onMessage）。
+     */
+    public void relayText(JSONObject o) {
+        try {
+            detectEnd(o);
+            if (listener != null) listener.onMessage(o);
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * v11 E：双通道的 media 通道收到二进制时，复用 legacy 通路的完整解析
+     * （JSON 头 + 画面/声音分派）。
+     */
+    public void relayBinary(byte[] buf) {
+        try { handleBinary(buf); } catch (Throwable ignored) {}
+    }
 
     private String url() {
         String base = relayBase.trim();
@@ -674,6 +708,18 @@ public class Signal {
      * 失败的触控必须立即计数，不能等一个永远不会到来的 TouchAck。
      */
     public boolean send(JSONObject o) {
+        // v11 E：双通道就绪后控制消息只走 control 通道；未就绪走 legacy。
+        DualChannels dc = dual;
+        if (dc != null && dc.state() == DualChannels.State.DUAL) {
+            boolean ok = dc.sendControl(o);
+            if (!ok) {
+                lastSendStatus = SEND_QUEUE_FULL;
+                rejectedBytes.addAndGet(Math.max(0, o.toString().length()));
+            } else {
+                lastSendStatus = SEND_QUEUED;
+            }
+            return ok;
+        }
         String s = o.toString();
         DirectLink d = link;
         if (d != null) {
@@ -726,6 +772,10 @@ public class Signal {
         if (data == null || data.length == 0) return false;
         DirectLink d = link;
         if (d != null) return d.sendAudio(data);
+        DualChannels dc = dual;
+        if (dc != null && dc.state() == DualChannels.State.DUAL) {
+            return dc.sendMediaAudio(data);
+        }
         return egress.enqueueBytes(data, EgressScheduler.PRIO_AUDIO);
     }
 
@@ -740,6 +790,11 @@ public class Signal {
         if (data == null || data.length == 0) return false;
         DirectLink d = link;
         if (d != null) return d.sendBytes(data);
+        DualChannels dc = dual;
+        // v11 E：双通道就绪后视频绝不回到 control 通道。
+        if (dc != null && dc.state() == DualChannels.State.DUAL) {
+            return dc.sendMediaBytes(data);
+        }
         return egress.enqueueBytes(data, EgressScheduler.PRIO_VIDEO);
     }
 
@@ -759,6 +814,10 @@ public class Signal {
                 if (!d.sendBytes(p)) all = false;
             }
             return all;
+        }
+        DualChannels dc = dual;
+        if (dc != null && dc.state() == DualChannels.State.DUAL) {
+            return dc.sendMediaFrame(parts);
         }
         return egress.enqueueFrame(parts);
     }

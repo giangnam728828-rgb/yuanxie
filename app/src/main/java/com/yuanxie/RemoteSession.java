@@ -125,6 +125,8 @@ public class RemoteSession extends android.app.Activity {
     /** v11 A3：触控消息发送失败计数（队列满/未连接/底层失败 —— 不登记待确认）。 */
     private final java.util.concurrent.atomic.AtomicLong touchSendFailures =
             new java.util.concurrent.atomic.AtomicLong();
+    /** v11 D/E：双通道承载（非 null = 已尝试建立）。 */
+    private volatile DualChannels dual;
     /** v11 A3：最近一次触控发送失败的时刻与原因（诊断面板用）。 */
     private volatile long lastTouchSendFailureAtMs = 0;
     private volatile int lastTouchSendFailureKind = -1;
@@ -470,6 +472,39 @@ public class RemoteSession extends android.app.Activity {
         });
     }
 
+    /**
+     * v11 D/E：双向能力确认后建立双通道。
+     * control 通道承载触控与控制消息，media 通道承载视频/音频；
+     * 失败自动回退 legacy（Signal 只认 State.DUAL，切换期间照样走 legacy）。
+     */
+    private void openDualChannels() {
+        if (dual != null) return;
+        Signal s = signal;
+        if (s == null) return;
+        DualChannels d = new DualChannels(RelayConfig.base(this), room, "guest",
+                new DualChannels.Callbacks() {
+                    @Override public void onControlText(JSONObject o) {
+                        s.relayText(o);
+                    }
+                    @Override public void onMediaBinary(byte[] b) {
+                        // media 通道的二进制同样走 Signal 的完整解析（画面/声音）。
+                        s.relayBinary(b);
+                    }
+                    @Override public void onState(DualChannels.State st, String why) {
+                        runOnUiThread(() -> {
+                            if (tip != null && st == DualChannels.State.DUAL) {
+                                setTip("双通道已就绪：控制/媒体分离传输");
+                            } else if (tip != null && st == DualChannels.State.FAILED) {
+                                setTip("双通道建立失败（" + why + "），继续使用原连接");
+                            }
+                        });
+                    }
+                });
+        dual = d;
+        s.setDualChannels(d);
+        d.open();
+    }
+
     private void connect() {
         signal = new Signal(this, room, "guest", RelayConfig.base(this), new Signal.Listener() {            @Override public void onOpen() {
                 signal.sendTag("hello", new JSONObject());
@@ -481,6 +516,8 @@ public class RemoteSession extends android.app.Activity {
                     cap.put("chunk", CHUNK_SIZE);      // G2：声明可分片接收
                     cap.put("chunkMax", CHUNK_MAX);    // G2：愿意接收的最大分片
                     cap.put("alaw", true);             // H3：能解 A-law 8k 低带宽音频
+                    // v11 D2：能力协商 —— 声明双通道支持。
+                    cap.put("dualChannel", true);
                     signal.sendTag("videoCap", cap);
                 } catch (Throwable ignored) {}
                 runOnUiThread(() -> { if (tip != null)
@@ -515,7 +552,12 @@ public class RemoteSession extends android.app.Activity {
                         cap.put("chunkMax", CHUNK_MAX);    // G2：愿意接收的最大分片
                         cap.put("alaw", true);             // H3：能解 A-law 8k 低带宽音频
                         signal.sendTag("videoCap", cap);
+                        // v11 D2：host 在 videoHello 里声明双通道能力 → 建立双通道。
+                        if (obj.optBoolean("dualChannel", false)) openDualChannels();
                     } catch (Throwable ignored) {}
+                } else if ("videoCap".equals(t)) {
+                    // v11 D2：被控端（host）声明双通道能力 → 协助端建立双通道。
+                    if (obj.optBoolean("dualChannel", false)) openDualChannels();
                 } else if ("videoMode".equals(t)) {
                     boolean toH264 = "h264".equals(obj.optString("mode", ""));
                     int w = obj.optInt("w", 0), h = obj.optInt("h", 0);

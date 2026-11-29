@@ -1293,6 +1293,7 @@ public class ShareService extends Service {
                 // 它的 videoCap 只在它自己建连时发一次，不重新问就永远收不到。
                 try {
                     JSONObject hello = new JSONObject();
+                    hello.put("dualChannel", true); // v11 D2：本 host 支持双通道
                     Signal a = out;
                     Signal b = alt;
                     if (a != null) a.sendTag("videoHello", hello);
@@ -1333,6 +1334,35 @@ public class ShareService extends Service {
         };
     }
 
+    /** v11 D/E：guest 声明双通道能力 → host 建立 control/media 独立连接。
+     * control 通道的触控命令与控制消息走这里，media 通道承载画面/声音。
+     * 失败自动回退：Signal 只认 State.DUAL，切换期间原连接照常工作。 */
+    private volatile DualChannels hostDual;
+
+    private synchronized void openDualChannels() {
+        if (hostDual != null) return;
+        Signal s = out == null ? alt : out;
+        if (s == null) return;
+        DualChannels d = new DualChannels(RelayConfig.base(this), room, "host",
+                new DualChannels.Callbacks() {
+                    @Override public void onControlText(JSONObject o) {
+                        hostMessage(o);
+                    }
+                    @Override public void onMediaBinary(byte[] b) {
+                        // media 通道的画面/声音复用 Signal 的完整解析（hostSink）。
+                        s.relayBinary(b);
+                    }
+                    @Override public void onState(DualChannels.State st, String why) {
+                        try {
+                            android.util.Log.i("yuanxie", "双通道状态 " + st + "：" + why);
+                        } catch (Throwable ignored) {}
+                    }
+                });
+        hostDual = d;
+        try { s.setDualChannels(d); } catch (Throwable ignored) {}
+        d.open();
+    }
+
     private void hostMessage(JSONObject obj) {
         String tag = obj.optString("tag", obj.optString("t"));
         if ("peer".equals(tag)) {
@@ -1362,6 +1392,8 @@ public class ShareService extends Service {
         } else if ("videoCap".equals(tag)) {
             // 对方声明解码能力。只有它明确说支持 H.264，才敢把 K=4 发过去。
             guestH264 = obj.optBoolean("h264", false);
+            // v11 D2：对方声明双通道能力 → 本 host 建立 control/media 两条独立连接。
+            if (obj.optBoolean("dualChannel", false)) openDualChannels();
             // G2：分片能力协商。旧客户端不发 chunk 字段 → 保持整包发送。
             int chunk = obj.optInt("chunk", 0);
             guestChunkSize = chunk >= 1024 && chunk <= 64 * 1024 ? chunk : 0;
