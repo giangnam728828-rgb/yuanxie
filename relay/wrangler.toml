@@ -9,3 +9,8 @@ class_name = "Room"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Room"]
+
+# 部署版本标识。/capabilities 会原样返回它，客户端和部署校验据此确认
+# 「连上的 Worker 就是本次部署的代码」。部署工作流会用实际提交 SHA 覆盖。
+[vars]
+WORKER_COMMIT = "dev"

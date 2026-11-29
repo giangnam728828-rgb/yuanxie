@@ -1,0 +1,111 @@
+name: Deploy Relay Worker
+
+# 中继部署流程（v13.0 修复）
+#
+# 修复的两个旧问题：
+#   1. 以前只能从 main 推送触发，功能分支的提交即使推上去也不会部署 Worker；
+#      现在支持 workflow_dispatch 指定任意分支/标签（ref 输入）。
+#   2. 以前验证步骤读 `wrangler-deploy.log`，但部署步骤从未写过这个文件，
+#      验证等于空转。现在部署后用显式配置的 Worker URL 访问 /capabilities，
+#      校验 workerCommit 与本次部署 SHA 完全一致、dualChannel=true。
+#
+# 需要的仓库配置：
+#   Secrets   CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID
+#   Variables RELAY_WORKER_URL（https://xxx.workers.dev，不带末尾斜杠）
+#
+# 任何一步失败（测试、部署、能力校验）都会让 job 失败：
+# 不允许在未确认 dualChannel=true 的情况下对外宣称支持独立触控通道。
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'relay/**'
+      - '.github/workflows/deploy-relay.yml'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '要部署的分支或标签（留空使用触发本次运行的分支）'
+        required: false
+        default: ''
+      worker_url:
+        description: 'Worker 基础地址，例如 https://yuanxie-relay.example.workers.dev（留空使用仓库变量 RELAY_WORKER_URL）'
+        required: false
+        default: ''
+
+concurrency:
+  group: deploy-relay-${{ github.event.inputs.ref || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test-and-deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      WORKER_URL: ${{ github.event.inputs.worker_url || vars.RELAY_WORKER_URL }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.ref }}
+          fetch-depth: 0
+
+      - name: Record deployed commit
+        id: rev
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # 部署前必须跑完两套协议测试，任何一条失败都不部署。
+      - name: Relay protocol tests
+        working-directory: relay
+        run: |
+          node test.mjs
+          node test-dual-channel.mjs
+
+      - name: Check deployment configuration
+        run: |
+          if [ -z "$WORKER_URL" ]; then
+            echo "::error::没有配置 Worker URL：请设置仓库变量 RELAY_WORKER_URL，或在手动触发时填写 worker_url"
+            exit 1
+          fi
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::error::没有配置 CLOUDFLARE_API_TOKEN（GitHub Secrets）"
+            exit 1
+          fi
+          if [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::error::没有配置 CLOUDFLARE_ACCOUNT_ID（GitHub Secrets）"
+            exit 1
+          fi
+          echo "将部署提交 ${{ steps.rev.outputs.sha }} 到 $WORKER_URL"
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+      # 凭据只通过环境变量交给 wrangler，不写入代码、不重定向到日志文件。
+      - name: Deploy Worker
+        working-directory: relay
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes wrangler@3 deploy --var WORKER_COMMIT:${{ steps.rev.outputs.sha }}
+
+      # 部署后直接访问真实 Worker 校验，不依赖任何日志文件。
+      # Cloudflare 生效可能有几秒延迟，失败时重试几次；全部失败则 job 失败。
+      - name: Verify /capabilities
+        env:
+          EXPECTED_SHA: ${{ steps.rev.outputs.sha }}
+        run: |
+          for i in 1 2 3 4 5 6; do
+            if node relay/verify-capabilities.mjs "$WORKER_URL" "$EXPECTED_SHA"; then
+              exit 0
+            fi
+            echo "第 $i 次校验未通过，5 秒后重试…"
+            sleep 5
+          done
+          echo "::error::Worker 能力校验失败：dualChannel 未生效或 workerCommit 与 $EXPECTED_SHA 不一致"
+          exit 1

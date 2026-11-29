@@ -9,6 +9,14 @@
 // 1. 用 ctx.acceptWebSocket(ws) 接管连接（允许休眠）
 // 2. 角色信息用 serializeAttachment 存在连接自己身上，休眠后还能读回来
 // 3. 用 ctx.getWebSockets() 拿回所有连接，不依赖任何内存状态
+//
+// v13：连接身份从「角色」扩展为「角色 + 通道」。
+// - legacy（默认）：视频/音频/原有协议，行为与旧版完全一致（请求不带 channel 参数）
+// - control：只承载触控与触控确认，独立 WebSocket，不被视频队列阻塞
+// 同角色的 control 连接绝不能顶掉同角色的 legacy 连接，反之亦然；
+// legacy 和 control 也绝不互相转发 —— 否则触控会被视频流重新堵住。
+
+import { CAPABILITIES, PROTOCOL_VERSION, channelOf, roleOf } from "./protocol.js";
 
 const ROOM_MIN = 4;
 const ROOM_MAX = 24;
@@ -26,23 +34,34 @@ function safeSend(ws, payload) {
   }
 }
 
-function roleOf(ws) {
-  try {
-    const meta = ws.deserializeAttachment();
-    return meta && meta.role === "host" ? "host" : "guest";
-  } catch (e) {
-    return "guest";
-  }
-}
-
-function findPeer(ctx, myRole, self) {
+/**
+ * 找对端：必须是「另一个角色 + 同一个通道」。
+ * 通道是身份的一部分 —— control 的消息只能进 control，legacy 的消息只能进 legacy。
+ */
+function findPeer(ctx, myRole, myChannel, self) {
   const want = other(myRole);
   for (const ws of ctx.getWebSockets()) {
     if (ws === null || ws === undefined) continue;
     if (self !== undefined && ws === self) continue;   // 绝不把自己当对端
-    if (roleOf(ws) === want) return ws;
+    if (roleOf(ws) === want && channelOf(ws) === myChannel) return ws;
   }
   return null;
+}
+
+/**
+ * 是否还有「同角色 + 同通道」的其它连接。
+ *
+ * 用途：旧连接被新连接顶掉后，它的关闭回调还会迟到一次。
+ * 如果那时已经有新连接，就绝不能再给对端发 offline ——
+ * 否则对端会把刚建立的新通道误判成离线（视频/触控都会错误中断）。
+ */
+function hasOtherSameIdentity(ctx, role, channel, self) {
+  for (const ws of ctx.getWebSockets()) {
+    if (ws === null || ws === undefined) continue;
+    if (self !== undefined && ws === self) continue;
+    if (roleOf(ws) === role && channelOf(ws) === channel) return true;
+  }
+  return false;
 }
 
 export class Room {
@@ -66,13 +85,18 @@ export class Room {
     }
 
     const role = url.searchParams.get("role") === "host" ? "host" : "guest";
+    // 只有明确写 channel=control 才是控制通道；不带参数的旧客户端一律 legacy。
+    const channel = url.searchParams.get("channel") === "control" ? "control" : "legacy";
 
     // 普通 HTTP 探活
     const upgrade = (req.headers.get("Upgrade") || "").trim().toLowerCase();
     if (upgrade !== "websocket") {
       return new Response(JSON.stringify({
         ok: true,
-        peers: this.ctx.getWebSockets().map((ws) => roleOf(ws))
+        channel: channel,
+        peers: this.ctx.getWebSockets()
+          .filter((ws) => channelOf(ws) === channel)
+          .map((ws) => roleOf(ws))
       }), { headers: { "content-type": "application/json" } });
     }
 
@@ -80,10 +104,12 @@ export class Room {
     const client = pair[0];
     const server = pair[1];
 
-    // 顶掉同角色的旧连接
+    // 顶掉「同角色 + 同通道」的旧连接。
+    // 以前只比较角色：新开一条 control 会把同角色的 legacy 顶掉，
+    // 于是视频瞬间中断 —— 这是 v13 必须修掉的核心缺陷。
     const existing = [];
     for (const ws of this.ctx.getWebSockets()) {
-      if (roleOf(ws) === role) existing.push(ws);
+      if (roleOf(ws) === role && channelOf(ws) === channel) existing.push(ws);
     }
     for (const ws of existing) {
       try { ws.close(4001, "replaced"); } catch (e) {}
@@ -91,19 +117,21 @@ export class Room {
 
     // 用 acceptWebSocket 而不是 server.accept()，这样 Durable Object 可以休眠
     this.ctx.acceptWebSocket(server);
-    try { server.serializeAttachment({ role: role }); } catch (e) {}
+    try { server.serializeAttachment({ role: role, channel: channel }); } catch (e) {}
 
     // 关键修正：
     // 1. acceptWebSocket 之后，连接已经被接受，此时发消息会被系统排队等待握手完成。
     // 2. 不能用 waitUntil（它不一定可用，且 DO 休眠时可能丢失）。
     // 3. 发消息是临时的同步操作，但 OKHttp 在等 101 响应，所以不会丢。
-    const peerBefore = findPeer(this.ctx, role, server);
+    const peerBefore = findPeer(this.ctx, role, channel, server);
     try {
-      safeSend(server, { t: "ready", tag: "ready", who: role, peers: 1 });
+      safeSend(server, { t: "ready", tag: "ready", who: role, channel: channel, peers: 1 });
     } catch (e) {}
     if (peerBefore) {
-      safeSend(peerBefore, { t: "peer", tag: "peer", online: true, who: role });
-      safeSend(server, { t: "peer", tag: "peer", online: true, who: other(role) });
+      // 带上 channel：客户端只处理自己 legacy 通道的上下线通知。
+      // 一条 control 断开绝不能让界面显示「对方已离线」，更不能影响视频。
+      safeSend(peerBefore, { t: "peer", tag: "peer", online: true, who: role, channel: channel });
+      safeSend(server, { t: "peer", tag: "peer", online: true, who: other(role), channel: channel });
     }
 
     return new Response(null, { status: 101, webSocket: client });
@@ -113,7 +141,8 @@ export class Room {
 
   async webSocketMessage(ws, message) {
     const myRole = roleOf(ws);
-    const target = findPeer(this.ctx, myRole, ws);
+    const myChannel = channelOf(ws);
+    const target = findPeer(this.ctx, myRole, myChannel, ws);
     if (!target) return;
     try {
       target.send(message);
@@ -124,16 +153,21 @@ export class Room {
 
   async webSocketClose(ws, code, reason, wasClean) {
     const myRole = roleOf(ws);
+    const myChannel = channelOf(ws);
     try { ws.close(code === 1005 || code === 1006 ? 1000 : code, reason || ""); } catch (e) {}
-    const p = findPeer(this.ctx, myRole, ws);
-    if (p) safeSend(p, { t: "peer", tag: "peer", online: false, who: myRole });
+    // 已被新连接顶掉的旧连接迟到关闭：新连接还在，绝不能报 offline。
+    if (hasOtherSameIdentity(this.ctx, myRole, myChannel, ws)) return;
+    const p = findPeer(this.ctx, myRole, myChannel, ws);
+    if (p) safeSend(p, { t: "peer", tag: "peer", online: false, who: myRole, channel: myChannel });
   }
 
   async webSocketError(ws, error) {
     const myRole = roleOf(ws);
+    const myChannel = channelOf(ws);
     try { ws.close(1011, "error"); } catch (e) {}
-    const p = findPeer(this.ctx, myRole, ws);
-    if (p) safeSend(p, { t: "peer", tag: "peer", online: false, who: myRole });
+    if (hasOtherSameIdentity(this.ctx, myRole, myChannel, ws)) return;
+    const p = findPeer(this.ctx, myRole, myChannel, ws);
+    if (p) safeSend(p, { t: "peer", tag: "peer", online: false, who: myRole, channel: myChannel });
   }
 }
 
@@ -144,6 +178,27 @@ export default {
     if (url.pathname === "/" || url.pathname === "/health") {
       return new Response("yuanxie relay ok", {
         headers: { "content-type": "text/plain", "cache-control": "no-store" }
+      });
+    }
+
+    // 能力声明：客户端只有在 dualChannel=true 且协议版本匹配时才允许建立
+    // 独立控制连接。旧 Worker 没有这个端点，客户端会一直保持纯 Legacy 模式。
+    if (url.pathname === "/capabilities") {
+      const commit = (env && env.WORKER_COMMIT) || "unknown";
+      return new Response(JSON.stringify({
+        ok: true,
+        service: "yuanxie-relay",
+        protocolVersion: PROTOCOL_VERSION,
+        dualChannel: CAPABILITIES.dualChannel,
+        channels: CAPABILITIES.channels,
+        workerCommit: commit,
+        serverTime: Date.now()
+      }), {
+        headers: {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "access-control-allow-origin": "*"
+        }
       });
     }
 
