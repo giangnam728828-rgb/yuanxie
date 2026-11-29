@@ -486,9 +486,17 @@ public final class ControlChannel {
             return;
         }
         // Worker 的 ready / peer 只是「这条 socket 连上了」，不代表对端握手完成；
-        // 控制通道的可用性以双向握手为唯一权威，这里必须吞掉，
+        // 控制通道的可用性以双向握手为唯一权威，不能据此切换路径，
         // 否则 control 断开会被界面误判成「对方离线」。
-        if ("ready".equals(tag) || "peer".equals(tag)) return;
+        if ("ready".equals(tag)) return;
+        if ("peer".equals(tag)) {
+            // 对端 control 刚上线时，本端之前发的 hello 会被 Worker 丢掉（没有对端）。
+            // 这里补发一次 hello，让「先打开的一端」不用等握手超时重连，两端都能立即完成。
+            boolean online = o.optBoolean("online", false);
+            boolean controlChannel = !"legacy".equals(o.optString("channel", "control"));
+            if (online && controlChannel) resendHello(gen);
+            return;
+        }
 
         if ("touchAck".equals(tag)) {
             synchronized (lock) {
@@ -522,6 +530,16 @@ public final class ControlChannel {
             try { link.close(); } catch (Throwable ignored) {}
             lock.notifyAll();
         }
+    }
+
+    /** 对端 control 上线时补发 hello（只在尚未就绪时补，避免无谓流量）。 */
+    private void resendHello(long gen) {
+        JSONObject hello;
+        synchronized (lock) {
+            if (!running || gen != generation || !open || handshake.ready()) return;
+            hello = handshake.hello();
+        }
+        link.send(gen, hello.toString());
     }
 
     private void markReady() {

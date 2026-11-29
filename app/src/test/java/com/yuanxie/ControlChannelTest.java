@@ -428,6 +428,35 @@ public class ControlChannelTest {
         ch.stop();
     }
 
+    @Test public void peerComingOnlineTriggersHelloResend() throws Exception {
+        FakeLink link = new FakeLink(supportedCaps());
+        ControlChannel ch = new ControlChannel("guest", "room1", link, null, new FakeClock());
+        ch.start();
+        await("建立连接", () -> link.openCalls == 1);
+        link.fireOpen();
+        await("首次 hello", () -> link.countTag("controlHello") == 1);
+
+        JSONObject offline = new JSONObject();
+        offline.put("tag", "peer");
+        offline.put("online", false);
+        offline.put("channel", "control");
+        link.fireText(offline);
+        assertEquals("对端下线不能触发补发", 1, link.countTag("controlHello"));
+
+        JSONObject online = new JSONObject();
+        online.put("tag", "peer");
+        online.put("online", true);
+        online.put("channel", "control");
+        link.fireText(online);
+        assertEquals("对端 control 上线后必须补发 hello", 2, link.countTag("controlHello"));
+
+        JSONObject own = link.find("controlHello");
+        link.fireText(hello("host", "room1", "peer-nonce", 1));
+        link.fireText(ack("host", "room1", own.optString("nonce"), own.optLong("gen")));
+        assertTrue(ch.ready());
+        ch.stop();
+    }
+
     private static JSONObject touch(String type, String gid, int seq) throws Exception {
         JSONObject o = new JSONObject();
         o.put("tag", "cmd");
