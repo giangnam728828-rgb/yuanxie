@@ -32,6 +32,11 @@ public final class VideoSender {
     public interface Listener {
         void onNeedKeyFrame();
         void onCongestion();
+        /**
+         * 关键帧过大且持续发不出去（E2）：上层应先降编码器码率/帧率，
+         * 而不是反复请求同样大小的 IDR 再被丢掉。
+         */
+        default void onKeyFrameTooLarge() {}
     }
 
     public enum SyncState { WAIT_CONFIG, WAIT_IDR, STREAMING }
@@ -47,7 +52,11 @@ public final class VideoSender {
     private static final long SUPPRESS_QUEUE_DELAY_MS = 180L;
     private static final long HARD_BACKOFF_DELAY_MS = 400L;
     /** 帧在应用层最多活 500ms，再旧就直接丢，不送给对方。 */
-    private static final long MAX_FRAME_AGE_MS = 500L;
+    static final long MAX_FRAME_AGE_MS = 500L;
+    /** 年龄阈值运行时可调（单元测试注入小值验证过期路径；生产恒为 MAX_FRAME_AGE_MS）。 */
+    static volatile long ageLimitMs = MAX_FRAME_AGE_MS;
+    /** E2：IDR 前面积压超过这么多字节，才认为链路真的堵了（而非 IDR 自身太大） */
+    private static final long IDR_PROTECT_BYTES_AHEAD = 128 * 1024;
 
     private static final int MIN_RATE = 64 * 1024;
     private static final int MAX_RATE = 8 * 1024 * 1024;
@@ -180,11 +189,14 @@ public final class VideoSender {
         lastOfferedSeq = seq;
         if (!transport.connected()) return false;
 
-        boolean dropped = false;
+        boolean rejected = false;
+        boolean evictedOld = false;
         boolean startStreaming = false;
         synchronized (lock) {
             if (h264) {
                 if (syncState == SyncState.WAIT_CONFIG) return false;
+                // 新 IDR 使此前所有 P 帧失去参考价值：直接作废，避免继续排队。
+                if (keyFrame) clearWaitingLocked();
                 if (syncState == SyncState.WAIT_IDR && !keyFrame) return false;
                 if (syncState == SyncState.STREAMING && !keyFrame && lastAcceptedSeq > 0
                         && seq != lastAcceptedSeq + 1) {
@@ -192,50 +204,54 @@ public final class VideoSender {
                     lastDropAtMs = System.currentTimeMillis();
                     clearWaitingLocked();
                     syncState = SyncState.WAIT_CONFIG;
-                    dropped = true;
+                    rejected = true;
                 }
-            }
-            if (!dropped && shouldSuppressNewFrames()) {
-                droppedFrames++;
-                lastDropAtMs = System.currentTimeMillis();
-                dropped = true;
-            }
-            if (!dropped) {
-                while (!waiting.isEmpty()
-                        && (waiting.size() >= MAX_FRAMES
-                        || waitingBytes + packet.length > MAX_BYTES)) {
+                // E2：关键帧入口不再受「拥塞抑制」限制 —— 它是恢复画面的必要数据。
+                // 过大/拥塞时由 loop() 的背压路径通知上层降码率，而不是在这里拒收。
+                if (!rejected && !keyFrame && shouldSuppressNewFrames()) {
+                    droppedFrames++;
+                    lastDropAtMs = System.currentTimeMillis();
+                    rejected = true;
+                }
+            } else {
+                // E4：JPEG 等待队列只保留最新有效帧。
+                // 队列满时淘汰尚未发送的旧帧、给新帧让位，而不是拒绝新帧留旧帧。
+                // 注意：淘汰旧帧不等于拒绝这一帧，两者必须分开记账。
+                while (waiting.size() >= MAX_FRAMES || waitingBytes + packet.length > MAX_BYTES) {
                     Frame old = waiting.pollFirst();
                     if (old == null) break;
                     waitingBytes -= old.packet.length;
                     droppedFrames++;
-                    dropped = true;
+                    evictedOld = true;
                 }
                 if (waitingBytes + packet.length > MAX_BYTES) {
                     droppedFrames++;
-                    dropped = true;
-                } else {
-                    if (h264 && keyFrame && syncState == SyncState.WAIT_IDR) {
-                        // 新 IDR 到达：清掉旧参考链残留（配置包保留在单独通道）。
-                        clearWaitingLocked();
-                        syncState = SyncState.STREAMING;
-                        startStreaming = true;
-                    }
-                    waiting.addLast(new Frame(packet, keyFrame, false, seq));
-                    waitingBytes += packet.length;
-                    lastAcceptedSeq = seq;
-                    lock.notifyAll();
+                    rejected = true;
                 }
             }
-            if (dropped && h264) {
+            if (!rejected) {
+                if (h264 && keyFrame && syncState == SyncState.WAIT_IDR) {
+                    // 新 IDR 到达：清掉旧参考链残留（配置包保留在单独通道）。
+                    clearWaitingLocked();
+                    syncState = SyncState.STREAMING;
+                    startStreaming = true;
+                }
+                waiting.addLast(new Frame(packet, keyFrame, false, seq));
+                waitingBytes += packet.length;
+                lastAcceptedSeq = seq;
+                lock.notifyAll();
+            }
+            if (rejected && h264) {
                 syncState = SyncState.WAIT_CONFIG;
             }
         }
-        if (dropped) {
+        if (rejected) {
             lastDropAtMs = System.currentTimeMillis();
             if (h264) needSync("frame dropped");
-            notifyCongestion();
+            else notifyCongestion();   // JPEG 队列满，交给上层降频
             return false;
         }
+        if (evictedOld) notifyCongestion();   // 淘汰过旧帧 = 队列在满，上层应降频
         if (startStreaming && h264) markConfigReady();
         return true;
     }
@@ -318,16 +334,31 @@ public final class VideoSender {
                 }
 
                 long ageMs = (System.nanoTime() - f.createdNs) / 1_000_000L;
-                if (!f.config && ageMs > MAX_FRAME_AGE_MS) {
+                if (!f.config && !f.key && ageMs > ageLimitMs) {
                     dropInFlight("stale", true);
                     continue;
                 }
 
-                long delay = estimatedQueueDelayMs();
-                if (!f.config && delay > HARD_BACKOFF_DELAY_MS) {
-                    // 硬退积压：清掉 waiting，只保留最新配置；从关键帧重新开始
+                // E1：排队时延只算「当前帧前面真正等待传输的字节」：
+                // waiting + 底层队列 + socket 队列，不把当前帧自己算成积压。
+                // 当前帧本身的预计传输时间单独算（bytes / rate），不混入排队时延。
+                long rate = effectiveRate();
+                if (rate <= 0) rate = MIN_RATE;
+                long bytesAhead = bytesAheadOfCurrentFrame();
+                long queueDelayMs = bytesAhead * 1000L / rate;
+                if (!f.config && !f.key && queueDelayMs > HARD_BACKOFF_DELAY_MS) {
+                    // 普通帧硬退积压
                     dropInFlight("queue backpressure", true);
                     synchronized (lock) { clearWaitingLocked(); }
+                    continue;
+                }
+                if (!f.config && f.key && queueDelayMs > HARD_BACKOFF_DELAY_MS
+                        && bytesAhead > IDR_PROTECT_BYTES_AHEAD) {
+                    // E2：IDR 本身大不等于积压。只有前面真积压了字节才丢它；
+                    // 否则它是恢复画面的必要数据，宁可放慢速也要发出去。
+                    dropInFlight("queue backpressure", true);
+                    synchronized (lock) { clearWaitingLocked(); }
+                    notifyKeyFrameTooLarge();
                     continue;
                 }
 
@@ -338,10 +369,20 @@ public final class VideoSender {
 
                 pace(f.packet.length);
 
-                // pace 结束后状态可能已变（断线、重置），再确认一次
+                // E3：pace 之后状态可能已变（断线、重置），再确认一次
                 if (!transport.connected()) {
                     dropInFlight("disconnected after pace", true);
                     continue;
+                }
+                // E3：pace 结束后再次检查年龄，过期的普通帧不再进传输层。
+                // 关键帧豁免：IDR 是恢复画面的必要数据，pace 本身可能超过年龄
+                // （低速率下大 IDR 被令牌桶放慢），不能因此丢掉它（E2）。
+                if (!f.config && !f.key) {
+                    long ageAfterPaceMs = (System.nanoTime() - f.createdNs) / 1_000_000L;
+                    if (ageAfterPaceMs > ageLimitMs) {
+                        dropInFlight("stale after pace", true);
+                        continue;
+                    }
                 }
                 boolean maySend;
                 synchronized (lock) {
@@ -442,13 +483,28 @@ public final class VideoSender {
         }
     }
 
-    /** estimatedQueueDelay = queuedBytes / measuredBytesPerSecond。 */
-    public long estimatedQueueDelayMs() {
-        long bytes = queuedBytes();
+    /**
+     * E1：当前帧前面真正等待传输的字节（waiting + 底层队列 + socket 队列）。
+     * 当前帧自己（inFlight）不计入——它不是它前面的积压。
+     * 状态未知返回 -1。
+     */
+    private long bytesAheadOfCurrentFrame() {
+        long waiting;
+        synchronized (lock) { waiting = waitingBytes; }
         long lower = transport.queuedBytes();
-        if (lower > 0) bytes += lower;
+        if (lower < 0) lower = 0;
         long socket = transport.socketQueuedBytes();
-        if (socket > 0) bytes += socket;
+        if (socket < 0) socket = 0;
+        return waiting + lower + socket;
+    }
+
+    /** 底层发送队列字节；未知返回 -1。 */
+    private long transportQueuedBytes() { return transport.queuedBytes(); }
+
+    /** estimatedQueueDelay = queuedBytes / measuredBytesPerSecond（不含当前在途帧）。 */
+    public long estimatedQueueDelayMs() {
+        long bytes = bytesAheadOfCurrentFrame();
+        if (bytes < 0) return 0;
         long rate = effectiveRate();
         if (rate <= 0) rate = MIN_RATE;
         return bytes * 1000L / rate;
@@ -514,6 +570,14 @@ public final class VideoSender {
         Listener l = listener;
         if (l != null) {
             try { l.onCongestion(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /** E2：关键帧因自身过大且链路真堵而被丢 —— 上层先降码率再要新 IDR。 */
+    private void notifyKeyFrameTooLarge() {
+        Listener l = listener;
+        if (l != null) {
+            try { l.onKeyFrameTooLarge(); } catch (Throwable ignored) {}
         }
     }
 

@@ -456,6 +456,15 @@ public class ShareService extends Service {
                 // 真实拥塞：先记下来，让自适应线程在下一拍降档
                 goodStreak = 0;
             }
+
+            @Override public void onKeyFrameTooLarge() {
+                // E2：IDR 太大且链路真堵：先降编码器码率（降档链的第一步），
+                // 让下一个 IDR 小一些，不要反复请求同样大小的帧
+                if (h264Mode) {
+                    android.util.Log.w("yuanxie", "关键帧过大触发降码率");
+                    degradeH264();
+                }
+            }
         });
         sender.setTargetBytesPerSec(bytesPerSecond);
         sender.start();
