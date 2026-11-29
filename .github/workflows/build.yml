@@ -37,6 +37,13 @@ jobs:
             echo "::warning::没有配置签名密钥，本次将使用临时签名，装新版前需要先卸载旧版"
           fi
 
+      # v12 G：中继协议测试先行 —— Worker 双通道/legacy 兼容测试失败时
+      # 不构建交付 APK（Worker 协议改动必须过测试）。
+      - name: Run relay protocol tests
+        run: |
+          node relay/test.mjs
+          node relay/test-dual-channel.mjs
+
       - name: Build APK
         env:
           YUANXIE_KEYSTORE: ${{ github.workspace }}/yuanxie-signing/yuanxie.p12
