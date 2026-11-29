@@ -50,9 +50,13 @@ public class Signal {
     private final android.content.Context ctx;
     private volatile okhttp3.WebSocket ws;
     private volatile boolean running;
-    /** 连上中继之前攒下的消息先存在这里，连上后补发 */
-    private final java.util.Queue<String> pending = new java.util.concurrent.ConcurrentLinkedQueue<>();
-    private static final int PENDING_MAX = 20;
+    /**
+     * v9 阶段 B：中继统一发送调度器（P0 控制 / P1 音频 / P2 视频分片）。
+     * 连上之前攒下的消息也在它的队列里（不再另设 pending 队列），
+     * onOpen 时由调度器在传输就绪后自行发出。
+     * 直连路径不经过它 —— DirectLink 自带同语义的优先级队列（见 B4）。
+     */
+    private final EgressScheduler egress;
 
     public Signal(android.content.Context ctx, String room, String role,
                   String relayBase, Listener listener) {
@@ -66,6 +70,31 @@ public class Signal {
                 .pingInterval(15, java.util.concurrent.TimeUnit.SECONDS)
                 .retryOnConnectionFailure(true)
                 .build();
+        // 调度器的出口只写当前这条中继 WebSocket；直连时 send() 根本不走调度器。
+        this.egress = new EgressScheduler(new EgressScheduler.Sink() {
+            @Override public boolean sendText(String s) {
+                okhttp3.WebSocket w = ws;
+                if (w == null) return false;
+                try { return w.send(s); } catch (Exception e) { return false; }
+            }
+
+            @Override public boolean sendBytes(byte[] b) {
+                okhttp3.WebSocket w = ws;
+                if (w == null || b == null) return false;
+                try { return w.send(okio.ByteString.of(b)); } catch (Exception e) { return false; }
+            }
+
+            @Override public long queuedBytes() {
+                okhttp3.WebSocket w = ws;
+                if (w == null || connectedAt <= 0) return -1L;
+                try { return w.queueSize(); } catch (Throwable t) { return -1L; }
+            }
+
+            @Override public boolean connected() {
+                return ws != null && connectedAt > 0;
+            }
+        });
+        this.egress.start();
     }
 
     /** 注册二进制数据的接收方。 */
@@ -160,12 +189,9 @@ public class Signal {
         return o.has("type") && o.optString("type", "").startsWith("touch");
     }
 
-    private long pendingTextBytes() {
-        long bytes = 0;
-        for (String s : pending) {
-            if (s != null) bytes += s.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
-        }
-        return bytes;
+    /** 调度器里等待发出的应用层字节（控制 + 音频 + 视频）。 */
+    private long egressWaitingBytes() {
+        try { return egress.waitingBytes(); } catch (Throwable t) { return 0; }
     }
 
     /**
@@ -180,10 +206,6 @@ public class Signal {
                         retry = 0;
                         connectedAt = System.currentTimeMillis();
                         lastRecvAt = connectedAt;
-                        String s;
-                        while ((s = pending.poll()) != null) {
-                            try { link.sendText(s); } catch (Throwable ignored) {}
-                        }
                         if (listener != null) listener.onOpen();
                     }
 
@@ -225,8 +247,8 @@ public class Signal {
                 if (!running) return;
                 if (lastRecvAt == 0 && connectedAt > 0
                         && System.currentTimeMillis() - connectedAt > 10000) {
-                    // 10 秒了还没收到任何数据，主动发消息测试
-                    try { w.send("{\"tag\":\"ping\"}"); } catch (Exception ignored) {}
+                    // 10 秒了还没收到任何数据，主动发消息测试（走 P0 调度器）
+                    sendTag("ping", new JSONObject());
                 }
             } catch (Throwable ignored) {}
         });
@@ -308,10 +330,8 @@ public class Signal {
             @Override public void onOpen(okhttp3.WebSocket w, okhttp3.Response r) {
                 retry = 0;
                 connectedAt = System.currentTimeMillis();
-                String s;
-                while ((s = pending.poll()) != null) {
-                    try { w.send(s); } catch (Exception ignored) {}
-                }
+                // 传输就绪：调度器把连上之前攒下的控制消息发出去。
+                egress.onTransportReady();
                 if (listener != null) listener.onOpen();
             }
 
@@ -621,32 +641,28 @@ public class Signal {
         }).start();
     }
 
+    /**
+     * 发一条控制消息（JSON 文本）。
+     *
+     * v9 阶段 B：中继路径不再直接调 WebSocket.send()，一律进 EgressScheduler
+     * 的 P0 队列；直连路径走 DirectLink 自带的同语义优先级队列。
+     * 触控事件只对当下有效：未连接时不排队重放，丢弃（否则断线后重放旧手势
+     * 会让远端手指「卡住再动一下」）。
+     */
     public void send(JSONObject o) {
         String s = o.toString();
         boolean touch = isTouchEvent(o);
         DirectLink d = link;
         if (d != null) {
-            if (!d.sendText(s)) {
-                noteSendFailure(s.length());
-                // 触控事件只对当下有效：断线后重放旧手势会让远端手指"卡住再动一下"。
-                if (!touch && pending.size() < PENDING_MAX) pending.add(s);
-            }
+            if (!d.sendText(s)) noteSendFailure(s.length());
             return;
         }
-        okhttp3.WebSocket w = ws;
-        if (w == null) {
-            if (!touch && pending.size() < PENDING_MAX) pending.add(s);
+        if (touch) {
+            egress.enqueueText(s, EgressScheduler.PRIO_CONTROL);
             return;
         }
-        try {
-            if (!w.send(s)) {
-                noteSendFailure(s.length());
-                if (!touch && pending.size() < PENDING_MAX) pending.add(s);
-            }
-        } catch (Exception e) {
-            noteSendFailure(s.length());
-            if (!touch && pending.size() < PENDING_MAX) pending.add(s);
-        }
+        // 非触控控制消息：连上之前攒在调度器里（上限见调度器内部），连上后补发。
+        egress.enqueueText(s, EgressScheduler.PRIO_CONTROL);
     }
 
     private void noteSendFailure(long bytes) {
@@ -663,33 +679,58 @@ public class Signal {
         } catch (Exception ignored) {}
     }
 
-    /** G3：发送一段音频（直连时走音频优先级，其余同上）。 */
+    /** G3：发送一段音频（直连时走音频优先级，中继时走调度器 P1）。 */
     public boolean sendAudioBytes(byte[] data) {
+        if (data == null || data.length == 0) return false;
         DirectLink d = link;
         if (d != null) return d.sendAudio(data);
-        return sendBytes(data);
+        return egress.enqueueBytes(data, EgressScheduler.PRIO_AUDIO);
     }
 
     /** 发送一帧画面；还没连上就丢弃（画面不需要排队，旧帧没意义）。 */
     /**
-     * 发一帧二进制数据。
+     * 发一帧二进制数据（视频，P2）。
      * @return false 表示发送队列已经满了（send 返回 false），调用方应当降速。
      *         以前这里把返回值丢了，等于把唯一的拥塞信号扔掉。
+     *         注意：中继路径下 true 只代表进了调度器队列，不代表已进 OkHttp。
      */
     public boolean sendBytes(byte[] data) {
+        if (data == null || data.length == 0) return false;
         DirectLink d = link;
         if (d != null) return d.sendBytes(data);
-        okhttp3.WebSocket w = ws;
-        if (w == null || data == null || data.length == 0) return false;
-        try {
-            boolean ok = w.send(okio.ByteString.of(data));
-            if (!ok) noteSendFailure(data.length);
-            return ok;
-        } catch (Exception e) {
-            noteSendFailure(data == null ? 0 : data.length);
-            return false;
-        }
+        return egress.enqueueBytes(data, EgressScheduler.PRIO_VIDEO);
     }
+
+    /**
+     * v9 B3：按帧任务发送一帧视频的分片。
+     * 分片在调度器里逐个提交，分片之间可插队 P0 控制消息；同帧分片顺序不变，
+     * 中途失败则剩余分片作废（接收端缺片即整帧丢弃）。
+     * 直连路径仍逐片调 DirectLink（它的写线程每片之间同样重新挑优先级）。
+     */
+    public boolean sendFrameParts(java.util.List<byte[]> parts) {
+        if (parts == null || parts.isEmpty()) return false;
+        DirectLink d = link;
+        if (d != null) {
+            boolean all = true;
+            for (byte[] p : parts) {
+                if (p == null || p.length == 0) continue;
+                if (!d.sendBytes(p)) all = false;
+            }
+            return all;
+        }
+        return egress.enqueueFrame(parts);
+    }
+
+    /** 各优先级已发出条数：{控制, 音频, 视频分片}，供诊断面板核对优先级是否生效。 */
+    public long[] prioritySentCounts() {
+        DirectLink d = link;
+        if (d != null) return d.prioritySentCounts();
+        return new long[]{egress.sentControlCount(), egress.sentAudioCount(),
+                egress.sentVideoFragmentCount()};
+    }
+
+    /** 调度器应用层等待字节（阶段 H 诊断：区分应用层排队与底层排队）。 */
+    public long egressWaitingBytesPublic() { return egressWaitingBytes(); }
 
     /** 判断当前是否真的连上了中继。必须确认握手完成过，光有 ws 不算。 */
     public boolean connected() {
@@ -715,28 +756,37 @@ public class Signal {
 
     /**
      * 底层传输待发字节数。-1 表示未连接或状态未知；调用方不得把 -1 当 0。
-     * 直连用 DirectLink 的有界队列，中继直接读 OkHttp 公开的 queueSize()。
+     * 直连用 DirectLink 的有界队列，中继直接读 OkHttp 公开的 queueSize()，
+     * 再加上调度器里等待发出的应用层字节（v9：应用层与底层分开统计，
+     * 诊断时两者都要看）。
      */
     public long queuedBytes() {
-        long pendingBytes = pendingTextBytes();
+        long waiting = egressWaitingBytes();
         DirectLink d = link;
         if (d != null) {
             if (!d.connected()) return -1L;
-            return pendingBytes + d.queuedBytes();
+            return waiting + d.queuedBytes();
         }
         okhttp3.WebSocket w = ws;
         if (w == null || connectedAt <= 0) return -1L;
         try {
-            return pendingBytes + w.queueSize();
+            return waiting + w.queueSize();
         } catch (Throwable t) {
             return -1L;
         }
     }
 
+    /** 应用层等待字节（不含底层队列），供诊断面板单独显示。 */
+    public long appWaitingBytes() {
+        DirectLink d = link;
+        if (d != null) return d.queuedBytes();
+        return egressWaitingBytes();
+    }
+
     public void stop() {
         running = false;
         reconnecting.set(false);
-        pending.clear();
+        try { egress.stop(); } catch (Throwable ignored) {}
         DirectLink d = link;
         link = null;
         try { if (d != null) d.close("已断开"); } catch (Throwable ignored) {}

@@ -102,6 +102,10 @@ public class DirectLink {
     private final AtomicLong inFlightBytes = new AtomicLong();
     private final AtomicLong failedSends = new AtomicLong();
     private final AtomicLong rejectedBytes = new AtomicLong();
+    /** v9 阶段 H：按优先级统计已写出条数（控制/音频/视频），供诊断核对优先级。 */
+    private final AtomicLong sentControl = new AtomicLong();
+    private final AtomicLong sentAudio = new AtomicLong();
+    private final AtomicLong sentVideo = new AtomicLong();
     private final AtomicLong droppedBytes = new AtomicLong();
     private final AtomicLong droppedVideoBytes = new AtomicLong();
     private final AtomicLong queuedWaitTotalMs = new AtomicLong();
@@ -289,6 +293,9 @@ public class DirectLink {
                 try {
                     o.write(item.data);
                     o.flush();
+                    if (item.priority == PRIO_CONTROL) sentControl.incrementAndGet();
+                    else if (item.priority == PRIO_AUDIO) sentAudio.incrementAndGet();
+                    else sentVideo.incrementAndGet();
                 } catch (Throwable t) {
                     failedSends.incrementAndGet();
                     throw t;
@@ -385,6 +392,11 @@ public class DirectLink {
 
     public long failedSends() {
         return failedSends.get();
+    }
+
+    /** 各优先级已写出条数：{控制, 音频, 视频分片}。 */
+    public long[] prioritySentCounts() {
+        return new long[]{sentControl.get(), sentAudio.get(), sentVideo.get()};
     }
 
     public long rejectedBytes() {
