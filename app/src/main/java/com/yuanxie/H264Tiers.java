@@ -14,6 +14,15 @@ package com.yuanxie;
  *   省流    960（约 432×960）
  *   保底    720（约 320×720）
  *
+ * v9 阶段 G：把「清晰度与流畅度模式」分开。默认起步是流畅优先
+ * （1280 长边 / 24fps），而不是原来 1280/15fps 的省带宽档；
+ * 均衡 1600/20fps、清晰 1920/20fps 见下面的 {@link Mode}。
+ * 目标 FPS 只是「请求」：硬件编码器是否真支持，由
+ * VideoEncoder.candidateCodecs 按 VideoCapabilities 的帧率范围过滤，
+ * ShareService 建编码器失败时还会逐档降帧率重试，绝不只因
+ * KEY_FRAME_RATE 写了 30 就认定实际已达到 30fps。
+ * 实际编码 FPS 与接收端显示 FPS 由 ShareService 采样后进诊断行。
+ *
  * 以上计算保持原始屏幕宽高比，宽度对齐 16、高度对齐 2，硬件编码器友好；
  * 超出编码器支持范围时由 VideoEncoder.candidateCodecs 过滤（能力不足会跳过），
  * 最终实际尺寸以编码器接受为准。
@@ -42,14 +51,60 @@ public final class H264Tiers {
 
     public static final Tier[] TIERS = {
             new Tier("高清",   1920, 20, 3500),
-            new Tier("高质量", 1600, 15, 2600),
-            new Tier("均衡",   1280, 15, 1800),   // 默认起步
-            new Tier("省流",    960, 12, 1200),
-            new Tier("保底",    720,  8,  800),
+            new Tier("高质量", 1600, 20, 2600),
+            new Tier("均衡",   1280, 24, 1800),   // 默认起步（v9：流畅优先）
+            new Tier("省流",    960, 15, 1200),
+            new Tier("保底",    720, 12,  800),
     };
 
     /** 默认档位索引：均衡（1280 长边）。 */
     public static final int DEFAULT_INDEX = 2;
+
+    /**
+     * 清晰度与流畅度模式（v9 阶段 G）。
+     *
+     *   流畅优先  1280 长边 / 30fps：连续操作的主力模式
+     *   均衡      1600 长边 / 24fps：兼顾清晰与响应
+     *   清晰优先  1920 长边 / 20fps：阅读文字、操作细节
+     *
+     * mode 的 fps 是目标值；实际能跑多少以硬件编码器支持范围为准，
+     * ShareService 会在建编码器时逐档降帧率重试并记录实际值。
+     */
+    public enum Mode {
+        FLUENT("流畅优先", 1280, 30, 2200, 2),
+        BALANCED("均衡", 1600, 24, 3000, 1),
+        CLEAR("清晰优先", 1920, 20, 4200, 0);
+
+        public final String name;
+        public final int targetLongEdge;
+        public final int fps;
+        public final int bitrateKbps;
+        /** 该模式对应的降档链起点（TIERS 下标）。 */
+        public final int baseTierIndex;
+
+        Mode(String name, int targetLongEdge, int fps, int bitrateKbps, int baseTierIndex) {
+            this.name = name;
+            this.targetLongEdge = targetLongEdge;
+            this.fps = fps;
+            this.bitrateKbps = bitrateKbps;
+            this.baseTierIndex = baseTierIndex;
+        }
+    }
+
+    /** 默认模式：流畅优先。 */
+    public static final Mode DEFAULT_MODE = Mode.FLUENT;
+
+    /**
+     * 按硬件实际支持的帧率范围钳制目标帧率。
+     * min/max 是编码器 VideoCapabilities 报的范围（<=0 表示未知，
+     * 未知时不钳制，交给 candidateCodecs 过滤）。
+     */
+    public static int clampFps(int requested, double minSupported, double maxSupported) {
+        int fps = Math.max(1, requested);
+        if (maxSupported > 0 && fps > (int) maxSupported) fps = (int) maxSupported;
+        if (minSupported > 0 && fps < (int) Math.ceil(minSupported)) fps = (int) Math.ceil(minSupported);
+        return Math.max(1, fps);
+    }
 
     private H264Tiers() {}
 

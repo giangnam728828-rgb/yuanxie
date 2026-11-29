@@ -74,6 +74,16 @@ public class RemoteSession extends android.app.Activity {
     private final RectF contentRect = new RectF();
     private final Matrix displayMatrix = new Matrix();
     private String lastGeometryLog = "";
+    /**
+     * v9 D2：几何更新合并。同一时刻 UI 队列里最多一个几何任务，
+     * 多次尺寸变化合并为一次最终状态更新；逐帧重复的 setMeta/onH264
+     * 不再各自 post 一个 applyDisplayGeometry。
+     */
+    private volatile boolean geometryDirty;
+    private volatile boolean geometryUpdatePosted;
+    private volatile String lastGeometryKey = "";
+    /** v9 F：触控确认统计（协助端自己时钟算 RTT）。 */
+    private final TouchAckTracker touchAckTracker = new TouchAckTracker();
     /** H.264 解码器；只在对方切到 H.264 时创建 */
     private volatile VideoDecoder h264;
     /** 当前画面是不是 H.264 */
@@ -209,13 +219,13 @@ public class RemoteSession extends android.app.Activity {
         texture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override public void onSurfaceTextureAvailable(SurfaceTexture st, int w, int h) {
                 applyDecoderSurfaceSize(st);
-                applyDisplayGeometry();
+                requestGeometryUpdate();
                 ensureDecoderFor(videoGeneration, encW, encH);
             }
 
             @Override public void onSurfaceTextureSizeChanged(SurfaceTexture st, int w, int h) {
                 applyDecoderSurfaceSize(st);
-                applyDisplayGeometry();
+                requestGeometryUpdate();
             }
 
             @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
@@ -311,7 +321,7 @@ public class RemoteSession extends android.app.Activity {
         // 容器尺寸只由布局系统决定；每次真实布局完成后重算内容 Matrix。
         root.addOnLayoutChangeListener((v, left, top, right, bottom,
                                         oldLeft, oldTop, oldRight, oldBottom) ->
-                applyDisplayGeometry());
+                requestGeometryUpdate());
         setContentView(root);
     }
 
@@ -412,7 +422,8 @@ public class RemoteSession extends android.app.Activity {
             mic = new MicCapture(this, pcm -> {
                 try {
                     if (signal != null && micOn) {
-                        signal.sendBytes(Frames.audio(Frames.KIND_GUEST_MIC,
+                        // 麦克风是音频（P1），不能走视频的 sendBytes（P2）。
+                        signal.sendAudioBytes(Frames.audio(Frames.KIND_GUEST_MIC,
                                 MicCapture.RATE, MicCapture.CHANNELS, pcm));
                     }
                 } catch (Throwable ignored) {}
@@ -510,8 +521,13 @@ public class RemoteSession extends android.app.Activity {
                         } else {
                             releaseDecoder();
                         }
-                        applyDisplayGeometry();
+                        requestGeometryUpdate();
                     });
+                } else if ("touchAck".equals(t)) {
+                    // v9 F：被控端回的触控确认。用自己时钟算往返耗时，
+                    // 统计进 tracker，随下一次 vack 捎回发送端诊断行。
+                    touchAckTracker.recordAck(obj.optString("gestureId", ""),
+                            obj.optInt("sequence", -1), obj.optString("stage", ""));
                 } else if ("peer".equals(t)) {
                     boolean online = obj.optBoolean("online", false);
                     String why = obj.optString("reason", "");
@@ -675,20 +691,25 @@ public class RemoteSession extends android.app.Activity {
     /** 中继在每帧前带一个 JSON 头：{"M":[真实宽,真实高],"A":0/1} */
     public void setMeta(JSONObject meta) {
         try {
+            // v9 D1：只有状态真的变了才请求几何更新。普通 P 帧的 meta
+            // 与上一帧完全相同，以前每帧都要 post 一次 applyDisplayGeometry。
+            boolean changed = false;
             org.json.JSONArray m = meta.optJSONArray("M");
             if (m != null && m.length() == 2) {
-                frameW = m.optInt(0);
-                frameH = m.optInt(1);
+                int fw = m.optInt(0), fh = m.optInt(1);
+                if (fw != frameW || fh != frameH) { frameW = fw; frameH = fh; changed = true; }
             }
             int w2 = meta.optInt("w2", 0), h2 = meta.optInt("h2", 0);
             if (w2 > 0 && h2 > 0) {
-                encW = w2; encH = h2;
-                if (usingH264) { contentW = w2; contentH = h2; }
+                if (w2 != encW || h2 != encH) { encW = w2; encH = h2; changed = true; }
+                if (usingH264 && (w2 != contentW || h2 != contentH)) {
+                    contentW = w2; contentH = h2; changed = true;
+                }
             }
             long g = meta.optLong("G", 0);
-            if (g > 0) videoGeneration = g;
+            if (g > 0 && g != videoGeneration) { videoGeneration = g; changed = true; }
             lastIsAppFrame = meta.optInt("A", 0) == 1;
-            if (usingH264) runOnUiThread(this::applyDisplayGeometry);
+            if (changed) requestGeometryUpdate();
         } catch (Exception ignored) {}
     }
 
@@ -714,17 +735,19 @@ public class RemoteSession extends android.app.Activity {
         boolean key = meta != null && meta.optInt("I", 0) == 1;
         int seq = meta == null ? 0 : meta.optInt("N", 0);
         long ptsUs = meta == null ? 0L : meta.optLong("P", 0L);
+        boolean sizeChanged = false;
         if (w2 > 0 && h2 > 0 && (w2 != encW || h2 != encH)) {
             encW = w2;
             encH = h2;
             if (usingH264) { contentW = w2; contentH = h2; }
+            sizeChanged = true;
         }
         if (config) {
             // SPS/PPS 只用来初始化解码器：留着等创建时塞进 MediaFormat。
             // 不把它当普通帧喂进去 —— 有些解码器收到「只有参数集、没有图像」的包会报错。
             pendingCsd = payload;
             ensureDecoderFor(gen, w2 > 0 ? w2 : encW, h2 > 0 ? h2 : encH);
-            runOnUiThread(this::applyDisplayGeometry);
+            if (sizeChanged) requestGeometryUpdate();
             return;
         }
         // D4：代次或编码尺寸不一致 = 迟到的旧代次帧，一律拒绝。
@@ -734,7 +757,8 @@ public class RemoteSession extends android.app.Activity {
             return;
         }
         ensureDecoderFor(gen, w2, h2);
-        runOnUiThread(this::applyDisplayGeometry);
+        // v9 D1：普通 P 帧不触发几何重算，只有编码尺寸真的变了才请求。
+        if (sizeChanged) requestGeometryUpdate();
         VideoDecoder d = h264;
         if (d != null && d.isRunning()) {
             d.feed(payload, key, seq, ptsUs);
@@ -823,39 +847,98 @@ public class RemoteSession extends android.app.Activity {
         android.util.Log.i("yuanxie", "H.264 解码器已启动 " + cw + "x" + ch + " 代次" + gen);
     }
 
-    /** 一帧 H.264 真正显示出来了。 */
+    /**
+     * 一帧 H.264 真正显示出来了。
+     *
+     * v9 E：这个回调运行在 MediaCodec 的 HandlerThread（见 VideoDecoder.Sink
+     * 的线程约定），绝不能直接操作 View。以前这里每帧都调 setTip("")，
+     * TextView 操作跑在解码线程上；现在：
+     *  - 帧序号/计数只在线程安全的非 UI 逻辑里更新；
+     *  - 首帧才用一次 runOnUiThread 切 TextureView，并在那里面清 tip；
+     *  - vack 与 UI 完全分离：UI 更新抛异常也不能跳过显示确认。
+     */
     private void onH264Shown(int seq) {
         lastFrameAt = System.currentTimeMillis();
         shownWindow++;
+        shownFrameCount.incrementAndGet();
         if (!usingH264) {
             usingH264 = true;
             runOnUiThread(() -> {
-                if (texture != null) texture.setVisibility(android.view.View.VISIBLE);
-                if (screen != null) {
-                    screen.setVisibility(android.view.View.GONE);
-                    screen.setImageDrawable(null);
-                }
-                releaseShowingBitmap();
-                applyDisplayGeometry();
+                try {
+                    if (texture != null) texture.setVisibility(android.view.View.VISIBLE);
+                    if (screen != null) {
+                        screen.setVisibility(android.view.View.GONE);
+                        screen.setImageDrawable(null);
+                    }
+                    releaseShowingBitmap();
+                    // 首帧显示后才清提示；之后每帧不再碰 tip。
+                    if (tip != null && tip.getText().length() > 0) setTip("");
+                    requestGeometryUpdate();
+                } catch (Throwable ignored) {}
             });
         }
-        setTip("");
         // 帧确认：最多每 200ms 回传一次，绝不每帧都发，避免把控制通道刷爆。
         // F2：同时带回累计接收字节与显示帧数 —— 发送端只有靠这个增量才能知道
         // 「对方真的收到了多少」，本地 send() 被接受只代表进了本地队列。
-        shownFrameCount.incrementAndGet();
+        // v9 F：同时捎带 TouchAck RTT 统计，供发送端诊断行显示。
         long now = System.currentTimeMillis();
         if (seq > 0 && seq != lastAckSeq && now - lastAckAt > 200) {
             lastAckSeq = seq;
             lastAckAt = now;
-            try {
-                JSONObject o = new JSONObject();
-                o.put("n", seq);
-                o.put("rx", recvVideoBytes.get());
-                o.put("shown", shownFrameCount.get());
-                signal.sendTag("vack", o);
-            } catch (Throwable ignored) {}
+            sendVack(seq);
         }
+    }
+
+    /** 发一次 vack（与 UI 更新分离：这里抛异常也不影响已记录的显示帧数）。 */
+    private void sendVack(int seq) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("n", seq);
+            o.put("rx", recvVideoBytes.get());
+            o.put("shown", shownFrameCount.get());
+            addTouchAckStats(o);
+            if (signal != null) signal.sendTag("vack", o);
+        } catch (Throwable ignored) {}
+    }
+
+    /** 把 TouchAck RTT 统计（有样本时）塞进 vack，发送端据此显示触控往返耗时。 */
+    private void addTouchAckStats(JSONObject o) {
+        try {
+            long rtt = touchAckTracker.lastRttMs();
+            if (rtt >= 0) {
+                o.put("tack", rtt);
+                o.put("tack50", touchAckTracker.p50Ms());
+                o.put("tack95", touchAckTracker.p95Ms());
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * v9 D：请求一次几何更新（合并机制）。
+     * 多次调用只会在 UI 队列里留一个任务；任务执行时读最新的
+     * root/content/代次状态，applyDisplayGeometry 里再用 key 去重。
+     * 可在任意线程调用。
+     */
+    private void requestGeometryUpdate() {
+        if (geometryUpdatePosted) {
+            geometryDirty = true;
+            return;
+        }
+        geometryDirty = true;
+        geometryUpdatePosted = true;
+        runOnUiThread(() -> {
+            geometryUpdatePosted = false;
+            if (!geometryDirty) return;
+            geometryDirty = false;
+            applyDisplayGeometry();
+        });
+    }
+
+    /** 当前几何状态的 key：只有它变了才需要重算 Matrix / 诊断字符串。 */
+    private String geometryKey(int vw, int vh) {
+        return vw + "x" + vh + "|" + contentW + "x" + contentH
+                + "|" + frameW + "x" + frameH + "|" + videoGeneration
+                + "|" + (usingH264 ? 1 : 0);
     }
 
     /**
@@ -866,6 +949,11 @@ public class RemoteSession extends android.app.Activity {
         if (root == null || texture == null || screen == null) return;
         int vw = root.getWidth(), vh = root.getHeight();
         if (vw <= 0 || vh <= 0) return;
+
+        // v9 D1：同一状态不重复重算 Matrix、诊断字符串和 setTransform。
+        String gkey = geometryKey(vw, vh);
+        if (gkey.equals(lastGeometryKey)) return;
+        lastGeometryKey = gkey;
 
         int dw = contentW > 0 && contentH > 0 ? contentW : frameW;
         int dh = contentW > 0 && contentH > 0 ? contentH : frameH;
@@ -1043,6 +1131,7 @@ public class RemoteSession extends android.app.Activity {
                 o.put("n", 0);
                 o.put("rx", recvVideoBytes.get());
                 o.put("shown", shownFrameCount.get());
+                addTouchAckStats(o);
                 signal.sendTag("vack", o);
             } catch (Throwable ignored) {}
         }
@@ -1057,7 +1146,7 @@ public class RemoteSession extends android.app.Activity {
             contentW = bmp.getWidth();
             contentH = bmp.getHeight();
             screen.setImageBitmap(bmp);
-            applyDisplayGeometry();
+            requestGeometryUpdate();
             // 旧帧不再被显示，留着给解码线程当 inBitmap 复用，而不是直接回收
             if (old != null && old != bmp && !old.isRecycled()) {
                 if (reusable == null) reusable = old;
@@ -1147,14 +1236,17 @@ public class RemoteSession extends android.app.Activity {
             // DOWN 必须落在内容区；已经成立的手势滑出黑边时钳制到边缘，保证 UP 能到达。
             float[] a = "touchDown".equals(type) ? norm(x, y) : normClamped(x, y);
             if (a == null) return;
+            int seq = gestureSeq++;
             JSONObject o = new JSONObject();
             o.put("type", type);
             o.put("gestureId", activeGestureId);
-            o.put("sequence", gestureSeq++);
+            o.put("sequence", seq);
             o.put("x", a[0]);
             o.put("y", a[1]);
             o.put("coordinateSpace", lastIsAppFrame ? "app" : "screen");
             signal.sendTag(lastIsAppFrame ? "tapScreen" : "cmd", o);
+            // v9 F：记下本地发送时刻，收到 touchAck 后用自己时钟算往返耗时。
+            touchAckTracker.noteSent(activeGestureId, seq);
         } catch (Exception ignored) {}
     }
 
@@ -1205,7 +1297,7 @@ public class RemoteSession extends android.app.Activity {
         super.onConfigurationChanged(c);
         // 旋转时不重建界面，避免连接被断开；真实布局完成后由 layout listener 重算。
         root.requestLayout();
-        applyDisplayGeometry();
+        requestGeometryUpdate();
     }
 
     @Override protected void onDestroy() {

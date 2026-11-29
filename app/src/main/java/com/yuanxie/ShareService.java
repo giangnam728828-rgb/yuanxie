@@ -171,8 +171,14 @@ public class ShareService extends Service {
     private final AudioTierPolicy audioTier = new AudioTierPolicy();
     /** H3：对端是否声明支持 A-law（老客户端不发 → 永远保持 PCM16）。 */
     private volatile boolean guestAlawSupported = false;
-    /** G2：分片大小自适应（起始 8KB，健康时放大到 32KB，拥塞时回落）。 */
-    private final ChunkSizePolicy chunkPolicy = new ChunkSizePolicy();
+    /** G2/v9 C：分片大小自适应（中继与直连各一份，参数互不干扰）。 */
+    private final ChunkSizePolicy chunkPolicyRelay = new ChunkSizePolicy();
+    private final ChunkSizePolicy chunkPolicyDirect = new ChunkSizePolicy();
+
+    /** 当前实际路径对应的分片策略（直连用直连那份，其余用中继那份）。 */
+    private ChunkSizePolicy currentChunkPolicy() {
+        return active() == alt && alt != null ? chunkPolicyDirect : chunkPolicyRelay;
+    }
 
     /** 麦克风：让对方听到我说话（语音通话的一半） */
     private MicCapture mic;
@@ -196,21 +202,33 @@ public class ShareService extends Service {
         StringBuilder sb = new StringBuilder();
         // 构建来源（A2）：确认当前 APK 来自哪个分支/commit/Run，防止装错旧包
         try { sb.append(BuildInfo.line()).append("\n"); } catch (Throwable ignored) {}
+        // v9 H：必须明确当前实际路径，不能只写「已连接」。
+        Signal link = active();
+        String path = link == null ? "未连接" : (link == alt ? "直连" : "中继");
+        long relayRtt = out == null ? -1 : out.lastRttMs();
+        long directRtt = alt == null ? -1 : alt.lastRttMs();
         if (h264Mode) {
             VideoEncoder enc = encoder;
             VideoSender snd = sender;
             sb.append("模式 H.264");
             if (enc != null) sb.append("（").append(enc.codecName()).append("）");
             sb.append(" · ").append(encW).append("x").append(encH)
-              .append(" ").append(encFps).append("fps")
+              .append(" 目标").append(encFps).append("fps")
+              .append(" 实际编码").append(encActualFps).append("fps")
+              .append(" 显示").append(displayFps).append("fps")
               .append(" 目标").append(encBitrate / 1000).append("kbps")
               .append(" 档").append(H264Tiers.tier(h264Tier).name)
               .append(" 长边").append(H264Tiers.tier(h264Tier).targetLongEdge)
               .append(" 代次").append(streamGeneration);
             if (snd != null) {
                 sb.append(" · 实发").append(snd.instantBps() * 8 / 1024).append("kbps")
+                  .append(" 交付").append(snd.deliveredBytesPerSec() * 8 / 1024).append("kbps")
                   .append(" · 队列").append(snd.queuedBytes() / 1024).append("KB")
-                  .append(" · 弃").append(snd.droppedFrames());
+                  .append(" · 弃").append(snd.droppedFrames())
+                  .append("（传输").append(snd.dropTransportCount())
+                  .append("/失败").append(snd.dropSendFailedCount())
+                  .append("/断链").append(snd.dropSeqGapCount())
+                  .append("/过期").append(snd.dropStaleCount()).append("）");
             }
             sb.append(" · 编码").append(statH264Frames)
               .append(" 配置").append(statConfigSent)
@@ -218,9 +236,30 @@ public class ShareService extends Service {
             if (waitingKeyframe) sb.append(" · 等关键帧");
             sb.append(" · seq").append(statLastSeq);
             if (ackRttMs >= 0) sb.append(" · 显示往返").append(ackRttMs).append("ms");
+            sb.append("\n路径 ").append(path)
+              .append(" · 直连RTT").append(directRtt >= 0 ? directRtt + "ms" : "-")
+              .append(" · 中继RTT").append(relayRtt >= 0 ? relayRtt + "ms" : "-")
+              .append(" · 底层待发").append(link == null ? "-" : (link.queuedBytes() / 1024) + "KB")
+              .append(" · 应用层待发").append(link == null ? "-" : (link.appWaitingBytes() / 1024) + "KB")
+              .append(" · 发送失败").append(link == null ? "-" : String.valueOf(link.failedSends()));
+            if (link != null) {
+                long[] pc = link.prioritySentCounts();
+                sb.append(" · 优先级已发 控制").append(pc[0])
+                  .append("/音频").append(pc[1]).append("/视频").append(pc[2]);
+            }
             sb.append("\n分片 ").append(guestChunkSize > 0
-                            ? Math.min(guestChunkSize, chunkPolicy.chunkSize()) + "B" : "关")
+                            ? Math.min(guestChunkSize, currentChunkPolicy().chunkSize()) + "B"
+                            : "关")
+              .append("（中继").append(chunkPolicyRelay.chunkSize()).append("B")
+              .append("/直连").append(chunkPolicyDirect.chunkSize()).append("B）")
               .append(" · 音频档 ").append(audioTier.formatName());
+            sb.append("\n触控 TouchAck最近").append(touchAckRttMs >= 0 ? touchAckRttMs + "ms" : "-")
+              .append(" p50 ").append(touchAckP50Ms >= 0 ? touchAckP50Ms + "ms" : "-")
+              .append(" p95 ").append(touchAckP95Ms >= 0 ? touchAckP95Ms + "ms" : "-")
+              .append(" · 拒绝").append(ControlService.touchRejectedCount())
+              .append(" · 派发完成").append(ControlService.touchCompletedCount())
+              .append(" · 最后").append(ControlService.lastTouchGestureId())
+              .append("/").append(ControlService.lastTouchSeq());
             sb.append("\n音频 ").append(micOn ? "麦开" : "麦关")
               .append(" · 通道 ").append(active() == null ? "未连接" : "已连接")
               .append(audioStatSuffix());
@@ -240,6 +279,17 @@ public class ShareService extends Service {
           .append(" · 预算").append(bytesPerSecond / 1024).append("KB/s")
           .append(" · 画质").append(jpegBias);
         if (ackRttMs >= 0) sb.append(" · 显示往返").append(ackRttMs).append("ms");
+        sb.append("\n路径 ").append(path)
+          .append(" · 直连RTT").append(directRtt >= 0 ? directRtt + "ms" : "-")
+          .append(" · 中继RTT").append(relayRtt >= 0 ? relayRtt + "ms" : "-")
+          .append(" · 底层待发").append(link == null ? "-" : (link.queuedBytes() / 1024) + "KB")
+          .append(" · 分片").append(guestChunkSize > 0
+                  ? Math.min(guestChunkSize, currentChunkPolicy().chunkSize()) + "B" : "关");
+        sb.append("\n触控 TouchAck最近").append(touchAckRttMs >= 0 ? touchAckRttMs + "ms" : "-")
+          .append(" p50 ").append(touchAckP50Ms >= 0 ? touchAckP50Ms + "ms" : "-")
+          .append(" p95 ").append(touchAckP95Ms >= 0 ? touchAckP95Ms + "ms" : "-")
+          .append(" · 拒绝").append(ControlService.touchRejectedCount())
+          .append(" · 派发完成").append(ControlService.touchCompletedCount());
         sb.append(audioStatSuffix());
         return sb.toString();
     }
@@ -300,7 +350,43 @@ public class ShareService extends Service {
     private final java.util.concurrent.atomic.AtomicInteger seqCounter =
             new java.util.concurrent.atomic.AtomicInteger(0);
     /** 最近一次编码目标的参数（重建编码器时复用） */
-    private volatile int encW, encH, encFps = 15, encBitrate = 1500 * 1000;
+    private volatile int encW, encH, encFps = 24, encBitrate = 1500 * 1000;
+    /** v9 G：编码器实际输出 FPS（编码回调每秒采样，不是 KEY_FRAME_RATE 的请求值）。 */
+    private volatile int encActualFps = 0;
+    private volatile long encFpsWindowStart = 0;
+    private volatile int encFpsWindowFrames = 0;
+    /** v9 G：接收端实际显示 FPS（由 vack 的 shown 增量算出）。 */
+    private volatile int displayFps = 0;
+    private volatile long displayFpsAtMs = 0;
+    private volatile long displayFpsShown = 0;
+    /** v9 F/H：协助端回传的最近 TouchAck RTT 统计（随 vack 捎带回来）。 */
+    private volatile long touchAckRttMs = -1;
+    private volatile long touchAckP50Ms = -1;
+    private volatile long touchAckP95Ms = -1;
+
+    /**
+     * v9 G：按目标帧率建编码器，硬件不支持该帧率时逐档降帧率重试
+     * （目标 → 24 → 20 → 15），而不是直接回 JPEG。
+     * 返回成功建好的编码器，失败返回 null；实际帧率记在 encFpsActual。
+     */
+    private volatile int encFpsActual = 0;
+
+    private VideoEncoder createEncoderWithFpsFallback(int w, int h, int fps, int bitrate,
+                                                      VideoEncoder.Sink sink) {
+        int[] tries = new int[]{fps, 24, 20, 15};
+        int last = -1;
+        for (int f : tries) {
+            if (f == last || f <= 0) continue;
+            last = f;
+            VideoEncoder enc = VideoEncoder.create(w, h, f, bitrate, sink);
+            if (enc != null) {
+                encFpsActual = f;
+                return enc;
+            }
+        }
+        encFpsActual = 0;
+        return null;
+    }
     /** 编码器挂到 VirtualDisplay 时用的密度（由档位长边换算） */
     private volatile int encDpi = 0;
     /** H.264 自适应档位索引（H264Tiers.java，默认「均衡」1280 长边）。 */
@@ -445,10 +531,10 @@ public class ShareService extends Service {
             @Override public boolean send(byte[] packet) {
                 Signal s = active();
                 if (s == null) return false;
-                // G2：协商过的对端走分片，让控制消息能插进分片之间；
+                // G2/v9 B3：协商过的对端走分片，让控制消息能插进分片之间；
                 // 未协商时保持原来的整包发送，老客户端行为不变。
                 int live = guestChunkSize > 0
-                        ? Math.min(guestChunkSize, chunkPolicy.chunkSize())
+                        ? Math.min(guestChunkSize, currentChunkPolicy().chunkSize())
                         : 0;
                 if (live > 0) {
                     return sendFragmented(s, packet, live);
@@ -531,6 +617,20 @@ public class ShareService extends Service {
 
         alive.set(true);
         RUNNING = true;
+        // v9 F：触控确认回路。ControlService 派发/拒绝触控后经这里把 touchAck
+        // 发回协助端，走当前实际路径的 P0 队列（不走视频通道）。
+        ControlService.setTouchAckSender((gid, seq, stage, reason) -> {
+            Signal a = active();
+            if (a == null) return;
+            try {
+                JSONObject o = new JSONObject();
+                o.put("gestureId", gid == null ? "" : gid);
+                o.put("sequence", seq);
+                o.put("stage", stage);
+                o.put("reason", reason == null ? "" : reason);
+                a.sendTag("touchAck", o);
+            } catch (Throwable ignored) {}
+        });
         try { android.util.Log.i("yuanxie", "服务端 " + BuildInfo.line()); } catch (Throwable ignored) {}
         acquireWakeLock();
         // 抓帧+压缩是持续的重活，用带优先级的单独线程，
@@ -967,10 +1067,13 @@ public class ShareService extends Service {
             new java.util.concurrent.atomic.AtomicInteger(0);
 
     /**
-     * 把一整个视频包切成分片发出去。
+     * 把一整个视频包切成分片发出去（v9 B3：增量投递）。
      *
-     * 每片都是独立的 sendBytes 调用：DirectLink 的写线程每片之间重新挑优先级，
-     * WebSocket 也是每次 send 独立入队，所以控制文本能排到分片之间。
+     * v8 这里用循环连续调 sendBytes 发全部分片 —— 中继路径下分片会
+     * 一次性进 OkHttp 内部队列，触控再也插不进来。
+     * 现在只做切分，把整帧分片列表交给 Signal.sendFrameParts，
+     * 由 EgressScheduler 逐片提交：每片之间重新检查 P0 控制队列、
+     * 检查底层 queueSize 水位；同帧分片顺序不变，缺片整帧丢弃。
      */
     private boolean sendFragmented(Signal link, byte[] packet, int size) {
         if (size <= 0 || packet == null || packet.length <= size) {
@@ -993,16 +1096,7 @@ public class ShareService extends Service {
         int fid = chunkFrameId.incrementAndGet();
         java.util.List<byte[]> parts = Frames.chunkify(packet, size, streamGeneration,
                 fid, kind, key, config);
-        boolean all = true;
-        for (byte[] part : parts) {
-            // 控制消息不受影响：它走的是另一条调用路径，每片之间都有机会插队
-            if (!link.sendBytes(part)) {
-                all = false;
-                // 中途发不出去：整帧作废，接收端会因为缺片丢弃它（G2 缺片即放弃）
-                break;
-            }
-        }
-        return all;
+        return link.sendFrameParts(parts);
     }
 
     // ---- 路径选择：默认偏向直连，但必须用实测证据纠正，不能"连上就永远用" ----
@@ -1193,9 +1287,11 @@ public class ShareService extends Service {
             // G2：分片能力协商。旧客户端不发 chunk 字段 → 保持整包发送。
             int chunk = obj.optInt("chunk", 0);
             guestChunkSize = chunk >= 1024 && chunk <= 64 * 1024 ? chunk : 0;
-            // G2：对端愿意接收的最大分片，自适应放大时不得越界
+            // G2：对端愿意接收的最大分片，自适应放大时不得越界（两条路径各一份）
             int chunkMax = obj.optInt("chunkMax", 0);
-            chunkPolicy.setPeerMax(chunkMax > 0 ? chunkMax : 32 * 1024);
+            int peerMax = chunkMax > 0 ? chunkMax : 32 * 1024;
+            chunkPolicyRelay.setPeerMax(peerMax);
+            chunkPolicyDirect.setPeerMax(peerMax);
             // H3：对端能不能解 A-law（老客户端不发 → 永远保持 PCM16）
             guestAlawSupported = obj.optBoolean("alaw", false);
             audioTier.setAlawSupported(guestAlawSupported);
@@ -1219,6 +1315,12 @@ public class ShareService extends Service {
             if (obj.has("rx")) {
                 onReceiverReport(obj.optLong("rx", 0), obj.optLong("shown", 0),
                         obj.has("rtt") ? obj.optLong("rtt", -1) : -1);
+            }
+            // v9 F/H：协助端随 vack 捎带的 TouchAck RTT 统计（它自己时钟算的往返耗时）。
+            if (obj.has("tack")) {
+                touchAckRttMs = obj.optLong("tack", -1);
+                touchAckP50Ms = obj.optLong("tack50", -1);
+                touchAckP95Ms = obj.optLong("tack95", -1);
             }
         }
     }
@@ -1730,7 +1832,7 @@ public class ShareService extends Service {
         // D2：新编码流 = 新代次。videoMode（含，代次）→ CSD → IDR 的顺序由下面的调用保证：
         // 先 sendVideoMode，再由编码器回调发配置和关键帧。
         streamGeneration++;
-        VideoEncoder enc = VideoEncoder.create(encW, encH, encFps, encBitrate, encoderSink());
+        VideoEncoder enc = createEncoderWithFpsFallback(encW, encH, encFps, encBitrate, encoderSink());
         if (enc == null) {
             // 没有可用的硬件编码器：继续走 JPEG，绝不把这种情况当启动失败
             android.util.Log.i("yuanxie", "没有可用的 H.264 硬件编码器，继续使用 JPEG");
@@ -1825,6 +1927,16 @@ public class ShareService extends Service {
                     if (keyFrame) waitingKeyframe = false;
                     noteSeq(seq);
                     statH264Frames++;
+                    // v9 G：实际编码 FPS 按回调采样（1 秒窗口），不是目标值。
+                    long nowMs = System.currentTimeMillis();
+                    if (encFpsWindowStart == 0) encFpsWindowStart = nowMs;
+                    encFpsWindowFrames++;
+                    if (nowMs - encFpsWindowStart >= 1000) {
+                        encActualFps = (int) (encFpsWindowFrames * 1000L
+                                / Math.max(1, nowMs - encFpsWindowStart));
+                        encFpsWindowStart = nowMs;
+                        encFpsWindowFrames = 0;
+                    }
                 } else {
                     statDrop++;
                     waitingKeyframe = true;
@@ -1932,7 +2044,7 @@ public class ShareService extends Service {
         applyTierSize();
         // D2：真正的编码流重建 = 新代次 videoMode 先发，CSD/IDR 随后
         streamGeneration++;
-        VideoEncoder enc = VideoEncoder.create(encW, encH, encFps, encBitrate, encoderSink());
+        VideoEncoder enc = createEncoderWithFpsFallback(encW, encH, encFps, encBitrate, encoderSink());
         if (enc == null) {
             disableH264OnMain(why + "：编码器重建失败");
             return;
@@ -2042,9 +2154,15 @@ public class ShareService extends Service {
                     + "（" + audioTier.frameRate() + "Hz）");
             applyVideoBudget();
         }
-        // G2：分片大小自适应（拥塞立刻回落，健康 5 拍后逐级放大）
-        if (chunkPolicy.evaluate(deltaNetwork > 0)) {
-            android.util.Log.i("yuanxie", "分片大小 → " + chunkPolicy.chunkSize() + " 字节");
+        // v9 C：分片大小按实测交付速率定（目标：单片占用写线程 ≤20ms）。
+        // 32KB 只有持续实测速率 ≥1.6MB/s 才标记 proven，否则上限 16KB；
+        // 绝不只凭「连续 5 拍没丢帧」就放大到 32KB。
+        ChunkSizePolicy cp = currentChunkPolicy();
+        cp.setMeasuredBytesPerSec(delivered);
+        if (delivered >= ChunkSizePolicy.RATE_FOR_32K) cp.setLargeChunkProven(true);
+        if (cp.evaluate(delivered, deltaNetwork > 0)) {
+            android.util.Log.i("yuanxie", "分片大小 → " + cp.chunkSize() + " 字节"
+                    + "（实测交付 " + delivered / 1024 + "KB/s）");
         }
         if (congested) {
             congestStreak++;
@@ -2173,6 +2291,19 @@ public class ShareService extends Service {
     private void onReceiverReport(long rxBytes, long shown, long rttMs) {
         VideoSender snd = sender;
         if (snd != null) snd.onReceiverReport(rxBytes, shown, rttMs);
+        // v9 G：接收端实际显示 FPS 由 shown 增量算（1 秒以上窗口才可信）。
+        long now = System.currentTimeMillis();
+        if (displayFpsAtMs == 0) {
+            displayFpsAtMs = now;
+            displayFpsShown = shown;
+            return;
+        }
+        long dt = now - displayFpsAtMs;
+        if (dt >= 1000 && shown >= displayFpsShown) {
+            displayFps = (int) ((shown - displayFpsShown) * 1000L / dt);
+            displayFpsAtMs = now;
+            displayFpsShown = shown;
+        }
     }
 
     /** 锁屏/熄屏后保持 CPU 运行，防止 Doze 把抓帧和网络掐断。 */
@@ -2210,6 +2341,7 @@ public class ShareService extends Service {
     @Override public void onDestroy() {
         alive.set(false);
         RUNNING = false;
+        ControlService.setTouchAckSender(null);
         releaseWakeLock();
         teardownVideo();
         if (MainActivity.liveService == this) MainActivity.liveService = null;

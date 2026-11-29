@@ -35,11 +35,15 @@ public final class TouchGate {
             return true;
         }
         if (end) {
-            // UP/CANCEL 永远放行：它是释放远端手指的唯一途径，
-            // 因为一个序号问题卡住手指，用户会以为对方手机死机了。
-            if (id.equals(gestureId) && sequence >= 0) {
-                lastSeq = Math.max(lastSeq, sequence);
-            }
+            // v9 F3：只有当前手势的 UP/CANCEL 才能释放当前手势。
+            // 迟到的旧手势 CANCEL 绝不能取消新手势 —— v8 这里无条件放行，
+            // ControlService 的 CANCEL 分支也没有 activeId 检查，
+            // 旧 CANCEL 晚到一步就会把正在滑动的新手势直接掐断。
+            if (!id.equals(gestureId)) return false;
+            if (sequence >= 0) lastSeq = Math.max(lastSeq, sequence);
+            // 手势已结束：清掉身份，后续同 id 的迟到 MOVE/UP 不再被接受。
+            gestureId = null;
+            lastSeq = -1;
             return true;
         }
         // MOVE：旧手势直接忽略

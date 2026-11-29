@@ -28,6 +28,15 @@ import java.util.Set;
  */
 public final class VideoDecoder {
 
+    /**
+     * 解码器回调接口。
+     *
+     * v9 E 线程约定：所有回调都可能运行在 MediaCodec 的 HandlerThread
+     * （或 TextureView 更新回调线程）上，绝不是 UI 主线程。
+     * 实现方不得在回调里直接操作 View（TextView/TextureView 等），
+     * 必须把 UI 工作 post 到主线程；计数、vack 等非 UI 逻辑可以直接做，
+     * 且 UI 更新失败时不得阻断显示确认。
+     */
     public interface Sink {
         /** 一帧真正渲染到 Surface 上了（seq 是发送端的帧序号）。 */
         void onShown(int seq);

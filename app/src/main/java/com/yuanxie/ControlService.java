@@ -184,9 +184,56 @@ public class ControlService extends AccessibilityService {
         return Math.max(lo, Math.min(hi, v));
     }
 
-    /** G5：每个手势已处理到的最大序号，用来拒绝重复/过期的 MOVE。 */
-    private String seqGestureId = null;
-    private int seqLast = -1;
+    /**
+     * v9 F4：触控准入统一由 TouchGate 负责（生产逻辑本身，不是只测独立类）。
+     * 原来的 seqGestureId/seqLast 校验散在 handleLive 里，且 CANCEL 分支
+     * 没有 activeId 检查 —— 旧手势的迟到 CANCEL 能直接掐断新手势。
+     * 现在同一套规则既跑生产路径，也跑 JVM 单测（TouchGateTest）。
+     */
+    private final TouchGate gate = new TouchGate();
+    /** 当前待派发段的序号（pump 取走时记下，派发完成时用来发 COMPLETED）。 */
+    private int pendingSeq = -1;
+    private String segmentGestureId = "";
+    private int segmentSeq = -1;
+    /** MOVE 采样确认计数（无序号的旧客户端用它节流）。 */
+    private int moveAckCounter = 0;
+
+    /** v9 F：touchAck 发送口（ShareService 在启动时注入，走当前路径 P0 发回）。 */
+    public interface TouchAckSender {
+        void send(String gestureId, int seq, String stage, String reason);
+    }
+
+    private static volatile TouchAckSender ackSender;
+    private static final java.util.concurrent.atomic.AtomicLong touchAccepted =
+            new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong touchRejected =
+            new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong touchCompleted =
+            new java.util.concurrent.atomic.AtomicLong();
+    private static volatile String lastAckGestureId = "";
+    private static volatile int lastAckSeq = -1;
+
+    public static void setTouchAckSender(TouchAckSender s) { ackSender = s; }
+    public static long touchAcceptedCount() { return touchAccepted.get(); }
+    public static long touchRejectedCount() { return touchRejected.get(); }
+    public static long touchCompletedCount() { return touchCompleted.get(); }
+    public static String lastTouchGestureId() { return lastAckGestureId; }
+    public static int lastTouchSeq() { return lastAckSeq; }
+
+    private static void sendAck(String id, int seq, String stage, String reason) {
+        if (id != null) { lastAckGestureId = id; lastAckSeq = seq; }
+        TouchAckSender sender = ackSender;
+        if (sender == null) return;
+        try { sender.send(id, seq, stage, reason); } catch (Throwable ignored) {}
+    }
+
+    /** 这条消息是否值得回确认：DOWN/UP/CANCEL 全回，MOVE 只回采样点（F2）。 */
+    private boolean shouldAck(String type, int seq) {
+        if ("touchDown".equals(type) || "touchUp".equals(type) || "touchCancel".equals(type)) return true;
+        if (!"touchMove".equals(type)) return false;
+        if (seq >= 0) return seq % 5 == 0;
+        return (++moveAckCounter % 5) == 0;
+    }
     /** G5：已有 pump 排队时不再重复提交（MOVE 风暴下这是主要开销）。 */
     private final java.util.concurrent.atomic.AtomicBoolean pumpScheduled =
             new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -197,22 +244,21 @@ public class ControlService extends AccessibilityService {
         String type = cmd.optString("type", "");
         String id = cmd.optString("gestureId", "");
         if (id.isEmpty()) return;
-        // G5：服务端真正校验 sequence —— 重复和过期的 MOVE 直接丢弃。
-        // DOWN 永远处理（新手势重置序号）；UP/CANCEL 不因序号被拒，避免手指卡住。
         int seq = cmd.optInt("sequence", -1);
-        if ("touchDown".equals(type)) {
-            seqGestureId = id;
-            seqLast = seq;
-        } else if (seq >= 0) {
-            if (!id.equals(seqGestureId)) {
-                // 旧手势的迟到消息：整个忽略
-                if (!"touchUp".equals(type) && !"touchCancel".equals(type)) return;
-            } else if (seq <= seqLast
-                    && !"touchUp".equals(type) && !"touchCancel".equals(type)) {
-                return;   // 重复或过期 MOVE
-            }
-            if (id.equals(seqGestureId)) seqLast = Math.max(seqLast, seq);
+        boolean ack = shouldAck(type, seq);
+        // v9 F1：先回 RECEIVED（收到），再由 TouchGate 决定 ACCEPTED/REJECTED。
+        if (ack) sendAck(id, seq, TouchAckTracker.STAGE_RECEIVED, "");
+        // v9 F4：准入规则统一走 TouchGate（生产逻辑本身）。
+        // 旧手势迟到 MOVE/CANCEL、重复序号一律拒绝；新 DOWN 重置；
+        // 只有当前手势的 UP/CANCEL 能释放（TouchGate 内已清身份）。
+        if (!gate.accept(type, id, seq)) {
+            touchRejected.incrementAndGet();
+            if (ack) sendAck(id, seq, TouchAckTracker.STAGE_REJECTED,
+                    "stale gesture or duplicate sequence");
+            return;
         }
+        touchAccepted.incrementAndGet();
+        if (ack) sendAck(id, seq, TouchAckTracker.STAGE_ACCEPTED, "");
         float nx = (float) cmd.optDouble("x", 0);
         float ny = (float) cmd.optDouble("y", 0);
         float x = clamp(areaLeft + nx * areaW, 1, areaW - 1);
@@ -223,6 +269,7 @@ public class ControlService extends AccessibilityService {
         main.removeCallbacks(maxAgeRelease);
 
         boolean startDown = false;
+        boolean cancelEndedNow = false;
         synchronized (lock) {
             if ("touchDown".equals(type)) {
                 // 上一段（含首段）还在派发时不要覆盖状态，先请求释放，回调后再开始，保证 DOWN 不丢。
@@ -236,11 +283,13 @@ public class ControlService extends AccessibilityService {
                     startDownLocked(cmd, id, x, y, now);
                     startDown = true;
                 }
+                pendingSeq = seq;
             } else if ("touchMove".equals(type)) {
                 if (!live || (activeId != null && !activeId.equals(id))) return;
                 pendingX = x;
                 pendingY = y;
                 hasPending = true;
+                pendingSeq = seq;
                 lastEventAt = now;
             } else if ("touchUp".equals(type)) {
                 if (!live || (activeId != null && !activeId.equals(id))) return;
@@ -248,10 +297,20 @@ public class ControlService extends AccessibilityService {
                 pendingY = y;
                 hasPending = true;
                 pendingUp = true;
+                pendingSeq = seq;
                 lastEventAt = now;
             } else if ("touchCancel".equals(type)) {
+                // v9 F3：只有当前手势的 CANCEL 才能释放。gate 已保证 id 是当前手势，
+                // 这里再按 activeId 复核一次；busy 时手势尚未真正结束，
+                // COMPLETED 由派发回调发，不在这里抢发。
+                if (!live || (activeId != null && !activeId.equals(id))) return;
+                cancelEndedNow = !busy;
                 pendingDown = null;
                 endCurrentLocked("cancel");
+                if (cancelEndedNow) {
+                    touchCompleted.incrementAndGet();
+                    sendAck(id, seq, TouchAckTracker.STAGE_COMPLETED, "");
+                }
                 return;
             } else {
                 return;
@@ -303,6 +362,8 @@ public class ControlService extends AccessibilityService {
         if (live && stroke != null && !busy) {
             dispatchReleaseLocked(why);
         }
+        // 手势真正结束：TouchGate 也复位，重连/超时后旧 gestureId 不得恢复。
+        gate.reset();
         activeId = null;
         stroke = null;
         live = false;
@@ -323,6 +384,8 @@ public class ControlService extends AccessibilityService {
         GestureDescription.StrokeDescription prev = null;
         synchronized (lock) {
             if (!live || busy) return;
+            segmentGestureId = activeId == null ? "" : activeId;
+            segmentSeq = pendingSeq;
             if (forceEnd) {
                 busy = true;
                 forceEnd = false;
@@ -392,12 +455,24 @@ public class ControlService extends AccessibilityService {
 
     private void onSegmentDone(GestureDescription.StrokeDescription next,
                                float x, float y, boolean willContinue, boolean ok) {
+        // v9 F：手势派发完成（最后一段）才发 COMPLETED；派发失败发 REJECTED。
+        // 段的 gestureId/seq 是 pump 取段时记下的，不用事后猜。
+        String doneId = segmentGestureId;
+        int doneSeq = segmentSeq;
+        if (!willContinue && ok && doneId != null && !doneId.isEmpty()) {
+            touchCompleted.incrementAndGet();
+            sendAck(doneId, doneSeq, TouchAckTracker.STAGE_COMPLETED, "");
+        } else if (!ok && doneId != null && !doneId.isEmpty()) {
+            touchRejected.incrementAndGet();
+            sendAck(doneId, doneSeq, TouchAckTracker.STAGE_REJECTED, "dispatch failed");
+        }
         boolean again = false;
         JSONObject queuedDown = null;
         boolean queuedDownApp = false;
         synchronized (lock) {
             busy = false;
             if (!ok || !live) {
+                gate.reset();
                 activeId = null;
                 stroke = null;
                 live = false;
