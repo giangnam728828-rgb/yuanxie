@@ -325,6 +325,44 @@ public class EgressSchedulerTest {
         }
     }
 
+    /** v12 F：视频门关闭（底层持续高于高水位）时，控制队列不受影响 ——
+     * 控制消息照常入队与发送，视频不得拖住触控。 */
+    @Test public void videoGateClosedDoesNotBlockControlQueue() throws Exception {
+        FakeSink sink = new FakeSink();
+        sink.queuedBytes = 200_000; // 底层持续堵着：视频门关闭
+        sink.firstBlocked.set(false);
+        EgressScheduler sch = new EgressScheduler(sink);
+        try {
+            sch.start();
+            // 视频进队；门控最终让视频停在底层高水位（未知单片在途后关闭）。
+            sch.enqueueBytes(new byte[]{1}, EgressScheduler.PRIO_VIDEO);
+            // 控制队列照常增长、触控照常发送 —— 视频不拖住控制。
+            assertTrue(sch.enqueueText(
+                    "{\"tag\":\"cmd\",\"type\":\"touchDown\",\"gestureId\":\"g1\",\"sequence\":0}"));
+            assertTrue(sch.enqueueText(
+                    "{\"tag\":\"cmd\",\"type\":\"touchMove\",\"gestureId\":\"g1\",\"sequence\":1,\"x\":0.5}"));
+            Thread.sleep(300); // 等调度线程把控制消息发出去
+            boolean downSeen = false, moveSeen = false;
+            for (String e : sink.events) {
+                downSeen |= e.contains("touchDown");
+                moveSeen |= e.contains("touchMove");
+            }
+            assertTrue("DOWN 必须发出", downSeen);
+            assertTrue("MOVE 必须发出", moveSeen);
+            // 底层持续堵着：视频不得无限追加（最多单片在途）。
+            for (int i = 0; i < 10; i++) {
+                sch.enqueueBytes(new byte[]{(byte) (i + 2)}, EgressScheduler.PRIO_VIDEO);
+            }
+            Thread.sleep(500);
+            long videoSent = 0;
+            for (String e : sink.events) if (e.startsWith("B:")) videoSent++;
+            assertTrue("视频持续堵着时必须停发（最多单片在途），实际发出 " + videoSent,
+                    videoSent <= 1);
+        } finally {
+            sch.stop();
+        }
+    }
+
     // ---------------- v11 阶段 A ----------------
 
     /** 可编程的底层队列读数：按调用次数依次返回预设值，耗尽后保持最后一个。 */
