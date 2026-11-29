@@ -21,6 +21,9 @@ public final class AudioSender {
     public interface Transport {
         /** 返回 false 表示底层队列满或未连接。 */
         boolean send(byte[] packet);
+
+        /** H1：音频走优先通道（直连时排到视频分片前面），默认退回普通发送。 */
+        default boolean sendAudio(byte[] packet) { return send(packet); }
     }
 
     /** 最多保留约 400ms 的声音。 */
@@ -116,7 +119,7 @@ public final class AudioSender {
                 continue;
             }
             try {
-                if (transport.send(p.data)) sent.incrementAndGet();
+                if (transport.sendAudio(p.data)) sent.incrementAndGet();
                 else failed.incrementAndGet();
             } catch (Throwable t) {
                 failed.incrementAndGet();

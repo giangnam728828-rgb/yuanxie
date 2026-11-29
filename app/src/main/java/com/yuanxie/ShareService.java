@@ -434,7 +434,13 @@ public class ShareService extends Service {
         sender = new VideoSender(new VideoSender.Transport() {
             @Override public boolean send(byte[] packet) {
                 Signal s = active();
-                return s != null && s.sendBytes(packet);
+                if (s == null) return false;
+                // G2：协商过的对端走分片，让控制消息能插进分片之间；
+                // 未协商时保持原来的整包发送，老客户端行为不变。
+                if (guestChunkSize > 0) {
+                    return sendFragmented(s, packet);
+                }
+                return s.sendBytes(packet);
             }
 
             @Override public long queuedBytes() {
@@ -531,9 +537,18 @@ public class ShareService extends Service {
 
         // 声音和麦克风共用一条有界队列：满了丢最旧的，过期的直接不发。
         // 先建队列再启动采集，否则开头几包会被丢掉。
-        audioSender = new AudioSender(pkt -> {
-            Signal link = active();
-            return link != null && link.sendBytes(pkt);
+        // H1：音频有界队列 + 优先通道（直连时排在视频分片之前）。
+        // H6：视频码率预算从目标码率里扣掉实际音频流量（见 applyAssistantAudioBudget）。
+        audioSender = new AudioSender(new AudioSender.Transport() {
+            @Override public boolean send(byte[] packet) {
+                Signal link = active();
+                return link != null && link.sendBytes(packet);
+            }
+
+            @Override public boolean sendAudio(byte[] packet) {
+                Signal link = active();
+                return link != null && link.sendAudioBytes(packet);
+            }
         });
         audioSender.start();
 
@@ -904,6 +919,55 @@ public class ShareService extends Service {
     /** 直连通道（协助方直接连进来时用）；没开直连时为 null */
     private volatile Signal alt;
 
+    // ================= G2：视频分片 =================
+    // 对方在 videoCap 里声明 chunk（分片大小）后启用；未协商则保持整包发送。
+    // 初始 8KB：一条 512KB 的消息要写 ~60ms（按 64Mbps），期间触控完全排不上；
+    // 切成 8KB 后每片只占 ~1ms，触控可以插进分片之间。
+    private volatile int guestChunkSize = 0;
+    /** 分片用的帧标识（与视频 seq 分开，避免与帧序号语义混淆）。 */
+    private final java.util.concurrent.atomic.AtomicInteger chunkFrameId =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+
+    /**
+     * 把一整个视频包切成分片发出去。
+     *
+     * 每片都是独立的 sendBytes 调用：DirectLink 的写线程每片之间重新挑优先级，
+     * WebSocket 也是每次 send 独立入队，所以控制文本能排到分片之间。
+     */
+    private boolean sendFragmented(Signal link, byte[] packet) {
+        int size = guestChunkSize;
+        if (size <= 0 || packet == null || packet.length <= size) {
+            return link.sendBytes(packet);
+        }
+        int kind = Frames.KIND_H264;
+        boolean key = false;
+        boolean config = false;
+        try {
+            int jsonLen = ((packet[1] & 0xFF) << 24) | ((packet[2] & 0xFF) << 16)
+                    | ((packet[3] & 0xFF) << 8) | (packet[4] & 0xFF);
+            if (packet[0] == 0 && jsonLen > 0 && 5 + jsonLen <= packet.length) {
+                JSONObject meta = new JSONObject(new String(packet, 5, jsonLen,
+                        java.nio.charset.StandardCharsets.UTF_8));
+                kind = meta.optInt("K", Frames.KIND_H264);
+                key = meta.optInt("I", 0) == 1;
+                config = meta.optInt("C", 0) == 1;
+            }
+        } catch (Throwable ignored) {}
+        int fid = chunkFrameId.incrementAndGet();
+        java.util.List<byte[]> parts = Frames.chunkify(packet, size, streamGeneration,
+                fid, kind, key, config);
+        boolean all = true;
+        for (byte[] part : parts) {
+            // 控制消息不受影响：它走的是另一条调用路径，每片之间都有机会插队
+            if (!link.sendBytes(part)) {
+                all = false;
+                // 中途发不出去：整帧作废，接收端会因为缺片丢弃它（G2 缺片即放弃）
+                break;
+            }
+        }
+        return all;
+    }
+
     // ---- 路径选择：默认偏向直连，但必须用实测证据纠正，不能"连上就永远用" ----
     private volatile boolean preferDirect = true;
     private long lastPathSwitchAt = 0;
@@ -1085,6 +1149,9 @@ public class ShareService extends Service {
         } else if ("videoCap".equals(tag)) {
             // 对方声明解码能力。只有它明确说支持 H.264，才敢把 K=4 发过去。
             guestH264 = obj.optBoolean("h264", false);
+            // G2：分片能力协商。旧客户端不发 chunk 字段 → 保持整包发送。
+            int chunk = obj.optInt("chunk", 0);
+            guestChunkSize = chunk >= 1024 && chunk <= 64 * 1024 ? chunk : 0;
             if (guestH264) {
                 if (h264Mode) requestKeyFrameAndConfig();
                 else maybeEnableH264();
@@ -1320,7 +1387,7 @@ public class ShareService extends Service {
     /** 把当前的每秒字节配额真正交给发送调度器（它按这个速度节流）。 */
     private void applyJpegPacing() {
         VideoSender snd = sender;
-        if (snd != null && !h264Mode) snd.setTargetBytesPerSec(bytesPerSecond);
+        if (snd != null && !h264Mode) snd.setTargetBytesPerSec(videoBudgetBytes(bytesPerSecond));
     }
 
     /**
@@ -1624,7 +1691,7 @@ public class ShareService extends Service {
         if (old != null) { try { old.close(); } catch (Throwable ignored) {} }
         if (sender != null) {
             sender.setH264(true);
-            sender.setTargetBytesPerSec(encBitrate / 8);
+            sender.setTargetBytesPerSec(videoBudgetBytes(encBitrate / 8));
         }
         // 代次和模式先到，CSD/IDR 随编码器输出到达（顺序天然正确）
         sendVideoMode();
@@ -1820,7 +1887,7 @@ public class ShareService extends Service {
         if (old != null) { try { old.stop(); } catch (Throwable ignored) {} }
         if (sender != null) {
             sender.setH264(true);
-            sender.setTargetBytesPerSec(encBitrate / 8);
+            sender.setTargetBytesPerSec(videoBudgetBytes(encBitrate / 8));
         }
         // 顺序：videoMode（新代次+尺寸）→ CSD（编码器 onConfig）→ IDR（requestKeyFrame 触发）
         sendVideoMode();
@@ -1965,7 +2032,26 @@ public class ShareService extends Service {
             try { enc.setBitrate(encBitrate); } catch (Throwable ignored) {}
         }
         VideoSender snd = sender;
-        if (snd != null) snd.setTargetBytesPerSec(encBitrate / 8);
+        if (snd != null) snd.setTargetBytesPerSec(videoBudgetBytes(encBitrate / 8));
+    }
+
+    /**
+     * H6：视频可用预算 = 编码目标 − 实际音频占用 − 控制/抖动余量。
+     *
+     * 以前音频和视频共用一个待发队列，音频 32KB/s 的原始 PCM 会直接挤占视频带宽。
+     * 这里按「音频实际在发就扣掉它的名义速率」处理，并保留 12% 余量给控制消息和抖动。
+     * 只有真的在采集系统声音时才扣 —— 不能因为协助方「显示声音开」就以为发送端在采音。
+     */
+    private int videoBudgetBytes(int encBytesPerSec) {
+        long audioBytes = 0;
+        AudioShare share = audio;   // 局部名不要遮蔽字段，否则 audioOn 判断会指向 long
+        if (audioOn && share != null && share.isRunning()) {
+            // 16kHz 单声道 16bit ≈ 32KB/s，加上包头按 36KB/s 估
+            audioBytes = 36L * 1024L;
+        }
+        long usable = Math.max(64L * 1024L, encBytesPerSec - audioBytes);
+        usable = usable * 88L / 100L;   // 控制消息与抖动余量
+        return (int) Math.min(Integer.MAX_VALUE, Math.max(64L * 1024L, usable));
     }
 
     // ================= 帧确认（G） =================

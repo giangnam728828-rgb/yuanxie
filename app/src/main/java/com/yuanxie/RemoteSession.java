@@ -95,6 +95,11 @@ public class RemoteSession extends android.app.Activity {
     private boolean dragging;
     private float lastX, lastY;
 
+    /** G2：分片大小（字节）。对端只有在收到这个声明后才开始切片。 */
+    private static final int CHUNK_SIZE = 8 * 1024;
+    /** G2：分片重组器。字节/帧数/超时都在它内部限死，缺片整帧放弃。 */
+    private final VideoChunkAssembler assembler = new VideoChunkAssembler();
+
     private static final float SWIPE_THRESHOLD = 24f;
     private static final long MOVE_INTERVAL_MS = 33L; // ~30Hz
     private String activeGestureId = "";
@@ -431,6 +436,7 @@ public class RemoteSession extends android.app.Activity {
                 try {
                     JSONObject cap = new JSONObject();
                     cap.put("h264", true);
+                    cap.put("chunk", CHUNK_SIZE);   // G2：声明可分片接收
                     signal.sendTag("videoCap", cap);
                 } catch (Throwable ignored) {}
                 runOnUiThread(() -> { if (tip != null)
@@ -461,6 +467,7 @@ public class RemoteSession extends android.app.Activity {
                     try {
                         JSONObject cap = new JSONObject();
                         cap.put("h264", true);
+                        cap.put("chunk", CHUNK_SIZE);   // G2：声明可分片接收
                         signal.sendTag("videoCap", cap);
                     } catch (Throwable ignored) {}
                 } else if ("videoMode".equals(t)) {
@@ -510,6 +517,20 @@ public class RemoteSession extends android.app.Activity {
         // 画面和声音统一在这里接：画面照旧显示，声音按种类分到两路播放器
         signal.setSink(new Signal.Sink() {
             @Override public void onVideo(JSONObject meta, byte[] payload) {
+                // G2：分片先重组，重组出的整帧再走原来的 JPEG/H.264 通路。
+                // 缺片/超时/旧代次都由 assembler 直接丢弃，不会把半帧交给解码器。
+                if (meta != null && meta.optInt("K", Frames.KIND_FRAME) == Frames.KIND_CHUNK) {
+                    VideoChunkAssembler.Frame whole = assembler.offer(new VideoChunkAssembler.Chunk(
+                            meta.optInt("ci", 0), meta.optInt("cc", 1),
+                            meta.optInt("TS", 0), meta.optInt("off", 0),
+                            meta.optLong("G", 0), meta.optInt("F", 0),
+                            meta.optInt("I", 0) == 1, meta.optInt("C", 0) == 1,
+                            meta.optInt("K0", Frames.KIND_H264), payload));
+                    if (whole == null) return;
+                    recvVideoBytes.addAndGet(whole.packet.length);
+                    deliverVideo(whole.packet);
+                    return;
+                }
                 if (payload != null) recvVideoBytes.addAndGet(payload.length);
                 if (meta != null && meta.optInt("K", Frames.KIND_FRAME) == Frames.KIND_H264) {
                     onH264(meta, payload);
@@ -528,16 +549,60 @@ public class RemoteSession extends android.app.Activity {
         signal.start();
     }
 
+    /**
+     * 一帧完整视频包（重组成整帧后）的派发：解析出 JSON 头，再走原通路。
+     */
+    private void deliverVideo(byte[] packet) {
+        if (packet == null || packet.length < 5 || packet[0] != 0) {
+            showFrame(packet);
+            return;
+        }
+        int jsonLen = ((packet[1] & 0xFF) << 24) | ((packet[2] & 0xFF) << 16)
+                | ((packet[3] & 0xFF) << 8) | (packet[4] & 0xFF);
+        if (jsonLen <= 0 || 5 + jsonLen > packet.length) {
+            showFrame(packet);
+            return;
+        }
+        int off = 5 + jsonLen;
+        byte[] payload = new byte[packet.length - off];
+        System.arraycopy(packet, off, payload, 0, payload.length);
+        JSONObject meta;
+        try {
+            meta = new JSONObject(new String(packet, 5, jsonLen,
+                    java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Throwable t) {
+            return;
+        }
+        int kind = meta.optInt("K", Frames.KIND_FRAME);
+        if (kind == Frames.KIND_H264) {
+            onH264(meta, payload);
+        } else if (kind == Frames.KIND_FRAME) {
+            if (usingH264 || h264 != null) releaseDecoder();
+            showFrame(payload);
+        }
+    }
+
     /** 一帧画面到达（可能来自大包，也可能来自消息里的 base64） */
     public void showFrame(byte[] jpg) {
         if (jpg == null || jpg.length == 0) return;
         decode(jpg);
     }
 
+    /**
+     * I4：JPEG 最新待解码槽位。
+     *
+     * 旧实现「解码忙就直接丢新帧」，结果解码器慢的时候画面停在一个旧帧上，
+     * 新帧全被丢掉，看起来就是卡住。现在忙的时候只保留最新一帧，
+     * 解码线程做完立刻取它，永远显示最新画面，也不会堆积 UI 任务。
+     */
+    private volatile byte[] pendingJpeg;
+
     private void decode(byte[] jpg) {
         if (jpg == null || jpg.length == 0) return;
-        // 上一帧还在解就直接丢掉这帧，永远只显示最新的
-        if (!decoding.compareAndSet(false, true)) return;
+        if (!decoding.compareAndSet(false, true)) {
+            pendingJpeg = jpg;      // 只留最新，旧的自动被覆盖
+            return;
+        }
         final byte[] data = jpg;
         try {
             decoder.execute(() -> {
@@ -570,6 +635,13 @@ public class RemoteSession extends android.app.Activity {
                         else bmp.recycle();
                     }
                     decoding.set(false);
+                    // I4：解码完成立刻取最新待处理帧，不处理过期的一连串画面。
+                    // 这里直接调用 decode：decoding 已经置回 false，由它自己重新占用。
+                    byte[] next = pendingJpeg;
+                    if (next != null) {
+                        pendingJpeg = null;
+                        decode(next);
+                    }
                 }
             });
         } catch (Throwable t) {

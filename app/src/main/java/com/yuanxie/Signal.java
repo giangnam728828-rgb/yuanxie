@@ -653,6 +653,13 @@ public class Signal {
         } catch (Exception ignored) {}
     }
 
+    /** G3：发送一段音频（直连时走音频优先级，其余同上）。 */
+    public boolean sendAudioBytes(byte[] data) {
+        DirectLink d = link;
+        if (d != null) return d.sendAudio(data);
+        return sendBytes(data);
+    }
+
     /** 发送一帧画面；还没连上就丢弃（画面不需要排队，旧帧没意义）。 */
     /**
      * 发一帧二进制数据。

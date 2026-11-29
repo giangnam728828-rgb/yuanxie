@@ -31,8 +31,58 @@ public final class Frames {
     public static final int KIND_GUEST_MIC = 3;
     /** H.264 画面 */
     public static final int KIND_H264 = 4;
+    /** 视频分片（G2）：一个完整视频包被切成多片，接收端重组后再交给解码器 */
+    public static final int KIND_CHUNK = 5;
 
     private Frames() {}
+
+    /**
+     * 一个视频分片。
+     *
+     * @param originalKind   被切分的原始 kind（0 JPEG / 4 H.264）
+     * @param streamGeneration 编码流代次（旧代次的分片接收端直接丢弃）
+     * @param frameId        帧标识（同一代次内唯一）
+     * @param chunkIndex     本片序号（0 起）
+     * @param chunkCount     总片数
+     * @param totalFrameSize 整帧字节数
+     * @param payloadOffset  本片在整帧中的偏移
+     * @param keyFrame       原帧是否关键帧
+     * @param config         原帧是否配置包
+     */
+    public static byte[] chunk(int originalKind, long streamGeneration, int frameId,
+                               int chunkIndex, int chunkCount, int totalFrameSize,
+                               int payloadOffset, boolean keyFrame, boolean config,
+                               byte[] payload) {
+        return frame("{\"K\":" + KIND_CHUNK
+                + ",\"K0\":" + originalKind
+                + ",\"G\":" + streamGeneration
+                + ",\"F\":" + frameId
+                + ",\"ci\":" + chunkIndex
+                + ",\"cc\":" + chunkCount
+                + ",\"TS\":" + totalFrameSize
+                + ",\"off\":" + payloadOffset
+                + ",\"I\":" + (keyFrame ? 1 : 0)
+                + ",\"C\":" + (config ? 1 : 0) + "}", payload);
+    }
+
+    /** 把一条已打包的视频包按 chunkSize 切成分片包列表。 */
+    public static java.util.List<byte[]> chunkify(byte[] packet, int chunkSize,
+                                                  long streamGeneration, int frameId,
+                                                  int originalKind,
+                                                  boolean keyFrame, boolean config) {
+        java.util.ArrayList<byte[]> out = new java.util.ArrayList<>();
+        if (packet == null || packet.length == 0 || chunkSize <= 0) return out;
+        int count = (packet.length + chunkSize - 1) / chunkSize;
+        for (int i = 0; i < count; i++) {
+            int off = i * chunkSize;
+            int len = Math.min(chunkSize, packet.length - off);
+            byte[] part = new byte[len];
+            System.arraycopy(packet, off, part, 0, len);
+            out.add(chunk(originalKind, streamGeneration, frameId, i, count,
+                    packet.length, off, keyFrame, config, part));
+        }
+        return out;
+    }
 
     /** 一帧 JPEG 画面（不带序号，兼容旧版本）。 */
     public static byte[] video(int realW, int realH, byte[] jpg) {
@@ -121,9 +171,14 @@ public final class Frames {
         }
     }
 
-    /** 这个 K 是不是画面（JPEG 或 H.264）。 */
+    /** 这个 K 是不是画面（JPEG / H.264 / 视频分片）。 */
     public static boolean isVideo(int kind) {
-        return kind == KIND_FRAME || kind == KIND_H264;
+        return kind == KIND_FRAME || kind == KIND_H264 || kind == KIND_CHUNK;
+    }
+
+    /** 这个 K 是不是分片（G2）。 */
+    public static boolean isChunk(int kind) {
+        return kind == KIND_CHUNK;
     }
 
     /** 这个 K 是不是声音。 */

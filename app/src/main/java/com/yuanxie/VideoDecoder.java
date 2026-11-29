@@ -49,6 +49,10 @@ public final class VideoDecoder {
     /** 待解码帧严格限到 1，加上 Codec 在途 1 帧，总上限 2。 */
     private static final int MAX_PENDING = 1;
     private static final int MAX_INFLIGHT = 1;
+    /** I1：等待 Surface 显示确认的帧上限（超过就不再提交新帧）。 */
+    private static final int MAX_AWAITING_SURFACE = 2;
+    /** I3：已确认 PTS 的历史上限，避免长时间共享持续增长。 */
+    private static final int MAX_ACK_HISTORY = 64;
 
     private static final class Entry {
         final byte[] data;
@@ -83,7 +87,14 @@ public final class VideoDecoder {
     private volatile int outputW;
     private volatile int outputH;
     private int lastSeq = -1;
+    /** 已提交给 Codec、尚未收到输出缓冲的帧数。 */
     private int inflight;
+    /**
+     * I1：已 releaseOutputBuffer(index, true)、但还没有 Surface 显示确认的帧数。
+     * 旧实现一释放就减 inflight，等于把「已交给 Surface」当成「已显示」，
+     * 结果解码器可以无限往前提，积压全藏在 Surface 后面。
+     */
+    private int awaitingSurface;
     private long ptsCounter;
     private long lastKeyRequestAt;
     private volatile long shownFrames;
@@ -231,7 +242,10 @@ public final class VideoDecoder {
                 decodeCostMs = System.currentTimeMillis() - t0;
                 long pts = info == null ? 0L : info.presentationTimeUs;
                 synchronized (lock) {
-                    if (pts > 0 && ptsSeq.containsKey(pts)) renderedPts.addLast(pts);
+                    if (pts > 0 && ptsSeq.containsKey(pts)) {
+                        renderedPts.addLast(pts);
+                        awaitingSurface++;   // I1：等 Surface 确认，不能提前还额度
+                    }
                     if (inflight > 0) inflight--;
                 }
                 // OnFrameRenderedListener 没接上时，用 TextureView 更新回调兜底确认。
@@ -319,7 +333,11 @@ public final class VideoDecoder {
                     pending.pollFirst();
                     droppedFrames++;
                 }
-                if (freeInputs.isEmpty() || pending.isEmpty() || inflight >= MAX_INFLIGHT) return;
+                // I2：Codec 在途 + 等待 Surface 显示一起限流，
+                // 解码跟不上时不再往 Codec 塞旧帧，而是让上层降目标帧率。
+                if (freeInputs.isEmpty() || pending.isEmpty()
+                        || inflight >= MAX_INFLIGHT
+                        || awaitingSurface >= MAX_AWAITING_SURFACE) return;
                 e = pending.pollFirst();
                 index = freeInputs.pollFirst();
                 if (e.key) needKey = false;
@@ -335,6 +353,14 @@ public final class VideoDecoder {
                 codec.queueInputBuffer(index, 0, e.data.length, e.ptsUs, 0);
                 synchronized (lock) {
                     ptsSeq.put(e.ptsUs, e.seq);
+                    if (ptsSeq.size() > MAX_ACK_HISTORY * 2) {
+                        // 极端情况下（一直收不到确认）也要有硬上限
+                        java.util.Iterator<Long> it = ptsSeq.keySet().iterator();
+                        while (ptsSeq.size() > MAX_ACK_HISTORY && it.hasNext()) {
+                            it.next();
+                            it.remove();
+                        }
+                    }
                     inflight++;
                 }
             } catch (Throwable t) {
@@ -367,9 +393,18 @@ public final class VideoDecoder {
             Integer s = ptsSeq.get(ptsUs);
             if (s == null) return;
             seq = s;
+            // I3：acknowledgedPts 有界，只保留最近一小段，避免长时间共享后无限增长
             acknowledgedPts.add(ptsUs);
+            if (acknowledgedPts.size() > MAX_ACK_HISTORY) {
+                java.util.Iterator<Long> it = acknowledgedPts.iterator();
+                while (acknowledgedPts.size() > MAX_ACK_HISTORY && it.hasNext()) {
+                    it.next();
+                    it.remove();
+                }
+            }
             renderedPts.remove(ptsUs);
             ptsSeq.remove(ptsUs);
+            if (awaitingSurface > 0) awaitingSurface--;
         }
         if (seq >= 0) {
             shownFrames++;
@@ -405,6 +440,8 @@ public final class VideoDecoder {
     public String codecName() { return codecName; }
     public boolean hardwareAccelerated() { return hardwareAccelerated; }
     public long shownFrames() { return shownFrames; }
+    /** I1：等待 Surface 显示确认的帧数（诊断积压用）。 */
+    public int awaitingSurface() { synchronized (lock) { return awaitingSurface; } }
     public long droppedFrames() { return droppedFrames; }
     public long decodeCostMs() { return decodeCostMs; }
 

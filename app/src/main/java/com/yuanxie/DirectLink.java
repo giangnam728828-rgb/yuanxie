@@ -74,12 +74,23 @@ public class DirectLink {
         final byte[] data;
         final long enqueuedAtMs;
         final boolean video;
+        /** G3：控制消息最高优先级，视频分片最低。 */
+        final int priority;
         Item(byte[] data, boolean video) {
+            this(data, video, video ? PRIO_VIDEO : PRIO_CONTROL);
+        }
+        Item(byte[] data, boolean video, int priority) {
             this.data = data;
             this.enqueuedAtMs = System.currentTimeMillis();
             this.video = video;
+            this.priority = priority;
         }
     }
+
+    /** 优先级：数字越小越先发。 */
+    static final int PRIO_CONTROL = 0;   // 触控 / 控制消息
+    static final int PRIO_AUDIO = 1;     // 音频（有界队列）
+    static final int PRIO_VIDEO = 2;     // 视频分片
 
     /** 每条连接一份队列，换连接时整体替换，旧写线程不会拿到新连接的包。 */
     private volatile LinkedBlockingQueue<Item> queue = new LinkedBlockingQueue<>();
@@ -231,10 +242,34 @@ public class DirectLink {
         }
     }
 
+    /**
+     * G3：优先级出队。
+     *
+     * 保持单一 TCP Writer，但每一小段视频写完都回头看有没有控制消息 ——
+     * 不能像以前那样「一个 512KB 视频包完整写完之后才处理触控」。
+     * 由于上层已经把视频切成小块（8KB），这里天然就能在分片之间插队。
+     */
+    private Item takeNext(LinkedBlockingQueue<Item> q) throws InterruptedException {
+        while (true) {
+            Item first = q.peek();
+            if (first == null) return q.take();   // 阻塞等新的
+            Item best = null;
+            // 只在队列里的元素间挑优先级最高的；控制消息数量有限，遍历有界
+            for (Item it : q) {
+                if (best == null || it.priority < best.priority) best = it;
+                if (best != null && best.priority == PRIO_CONTROL) break;
+            }
+            if (best != null && q.remove(best)) return best;
+            // 竞争失败（别的线程取走了），重试一次
+            if (first != null && q.remove(first)) return first;
+        }
+    }
+
     private void writeLoop(Socket s, LinkedBlockingQueue<Item> q, OutputStream mine) {
         try {
             while (running) {
-                Item item = q.take();
+                // G3：每个分片之前都重新挑最高优先级
+                Item item = takeNext(q);
                 OutputStream o = out;
                 // 连接已经换掉或关闭：这条队列里的包不再属于任何活连接，直接丢弃记账。
                 if (o == null || o != mine) {
@@ -286,13 +321,23 @@ public class DirectLink {
         return writeRaw(T_TEXT, s.getBytes(StandardCharsets.UTF_8));
     }
 
-    /** 发一段二进制（一帧画面/一段声音）。返回 false 表示队列已满。 */
+    /** 发一段二进制（视频分片）。返回 false 表示队列已满。 */
     public boolean sendBytes(byte[] data) {
         if (data == null || data.length == 0) return false;
-        return writeRaw(T_BIN, data);
+        return writeRaw(T_BIN, data, PRIO_VIDEO);
+    }
+
+    /** G3：发一段音频，优先级高于视频分片。 */
+    public boolean sendAudio(byte[] data) {
+        if (data == null || data.length == 0) return false;
+        return writeRaw(T_BIN, data, PRIO_AUDIO);
     }
 
     private boolean writeRaw(int type, byte[] payload) {
+        return writeRaw(type, payload, type == T_TEXT ? PRIO_CONTROL : PRIO_VIDEO);
+    }
+
+    private boolean writeRaw(int type, byte[] payload, int priority) {
         int n = payload == null ? 0 : payload.length;
         int total = 5 + n;
         byte[] pkt;
@@ -311,7 +356,7 @@ public class DirectLink {
             pkt[3] = (byte) (n >>> 8);
             pkt[4] = (byte) n;
             if (n > 0) System.arraycopy(payload, 0, pkt, 5, n);
-            if (!queue.offer(new Item(pkt, type == T_BIN))) {
+            if (!queue.offer(new Item(pkt, type == T_BIN, priority))) {
                 queued.addAndGet(-total);
                 rejectedBytes.addAndGet(total);
                 return false;

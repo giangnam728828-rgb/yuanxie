@@ -54,10 +54,27 @@ public class ControlService extends AccessibilityService {
     private final Runnable safetyRelease = () -> enqueueRelease("idle timeout");
     private final Runnable maxAgeRelease = () -> enqueueRelease("gesture timeout");
 
+    /** G5：屏幕尺寸缓存——只在服务启动和屏幕旋转时重读，不再每次 MOVE 都查。 */
+    private volatile long metricsAtMs = 0;
+    private static final long METRICS_TTL_MS = 2000L;
+
     @Override protected void onServiceConnected() {
         super.onServiceConnected();
         instance = this;
         refreshMetrics();
+    }
+
+    /** G5：屏幕尺寸可能变化（旋转/折叠）。只在必要时重读，避免每次 MOVE 都走一次系统查询。 */
+    private void refreshMetricsIfStale() {
+        long now = System.currentTimeMillis();
+        if (now - metricsAtMs < METRICS_TTL_MS) return;
+        refreshMetrics();
+    }
+
+    /** 屏幕旋转时由外部调用：立刻失效缓存。 */
+    public static void invalidateMetrics() {
+        ControlService s = instance;
+        if (s != null) { s.metricsAtMs = 0; s.refreshMetrics(); }
     }
 
     private void refreshMetrics() {
@@ -79,6 +96,7 @@ public class ControlService extends AccessibilityService {
             areaLeft = 0;
             areaTop = 0;
         }
+        metricsAtMs = System.currentTimeMillis();
     }
 
     @Override public void onAccessibilityEvent(AccessibilityEvent e) {}
@@ -166,12 +184,35 @@ public class ControlService extends AccessibilityService {
         return Math.max(lo, Math.min(hi, v));
     }
 
+    /** G5：每个手势已处理到的最大序号，用来拒绝重复/过期的 MOVE。 */
+    private String seqGestureId = null;
+    private int seqLast = -1;
+    /** G5：已有 pump 排队时不再重复提交（MOVE 风暴下这是主要开销）。 */
+    private final java.util.concurrent.atomic.AtomicBoolean pumpScheduled =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
     /** 收到 touchDown/touchMove/touchUp/touchCancel。appSpace=true 表示整屏坐标。 */
     private void handleLive(JSONObject cmd, boolean appSpace) {
-        refreshMetrics();
+        refreshMetricsIfStale();
         String type = cmd.optString("type", "");
         String id = cmd.optString("gestureId", "");
         if (id.isEmpty()) return;
+        // G5：服务端真正校验 sequence —— 重复和过期的 MOVE 直接丢弃。
+        // DOWN 永远处理（新手势重置序号）；UP/CANCEL 不因序号被拒，避免手指卡住。
+        int seq = cmd.optInt("sequence", -1);
+        if ("touchDown".equals(type)) {
+            seqGestureId = id;
+            seqLast = seq;
+        } else if (seq >= 0) {
+            if (!id.equals(seqGestureId)) {
+                // 旧手势的迟到消息：整个忽略
+                if (!"touchUp".equals(type) && !"touchCancel".equals(type)) return;
+            } else if (seq <= seqLast
+                    && !"touchUp".equals(type) && !"touchCancel".equals(type)) {
+                return;   // 重复或过期 MOVE
+            }
+            if (id.equals(seqGestureId)) seqLast = Math.max(seqLast, seq);
+        }
         float nx = (float) cmd.optDouble("x", 0);
         float ny = (float) cmd.optDouble("y", 0);
         float x = clamp(areaLeft + nx * areaW, 1, areaW - 1);
@@ -221,7 +262,20 @@ public class ControlService extends AccessibilityService {
             main.postDelayed(maxAgeRelease, MAX_GESTURE_MS);
         }
         main.postDelayed(safetyRelease, IDLE_RELEASE_MS);
-        dispatcher.execute(this::pump);
+        schedulePump();
+    }
+
+    /** G5：pump 去重——已有排队的 pump 就让它顺带处理最新状态，不再无脑提交。 */
+    private void schedulePump() {
+        if (!pumpScheduled.compareAndSet(false, true)) return;
+        try {
+            dispatcher.execute(() -> {
+                pumpScheduled.set(false);
+                pump();
+            });
+        } catch (Throwable t) {
+            pumpScheduled.set(false);
+        }
     }
 
     private void startDownLocked(JSONObject cmd, String id, float x, float y, long now) {
@@ -385,7 +439,7 @@ public class ControlService extends AccessibilityService {
             dispatcher.execute(() -> handleLive(d, app));
             return;
         }
-        if (again) dispatcher.execute(this::pump);
+        if (again) schedulePump();
     }
 
     private void dispatchReleaseLocked(String why) {
