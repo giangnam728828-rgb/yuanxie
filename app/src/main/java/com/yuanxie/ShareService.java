@@ -1408,6 +1408,10 @@ public class ShareService extends Service {
     private volatile String guestCapSessionId = "";
     private volatile int guestCapVersion = -1;
     private volatile boolean guestDualSupported = false;
+    // ---- v12 C：Worker 能力（host 侧，来自 ready 消息）----
+    private volatile boolean hostWorkerCapVerified = false;
+    private volatile int hostWorkerProtocolVersion = 0;
+    private volatile String hostWorkerCommit = "";
 
     /** v12 B：重发完整 videoHello（dualChannel + sessionId + generation）。 */
     private void sendFullVideoHello() {
@@ -1425,6 +1429,10 @@ public class ShareService extends Service {
 
     private synchronized void openDualChannels() {
         if (!Signal.DUAL_CHANNEL_ENABLED) return;
+        // v12 C：Worker 能力验证是强制门槛（对端 App 声明不算数）。
+        if (!hostWorkerCapVerified) return;
+        // v12 B：guest 能力必须在本次 session 中验证过。
+        if (!guestDualSupported || !hostCapSessionId.equals(guestCapSessionId)) return;
         if (hostDual != null) return;
         Signal s = out == null ? alt : out;
         if (s == null) return;
@@ -1450,7 +1458,13 @@ public class ShareService extends Service {
 
     private void hostMessage(JSONObject obj) {
         String tag = obj.optString("tag", obj.optString("t"));
-        if ("peer".equals(tag)) {
+        if ("ready".equals(tag)) {
+            // v12 C：Worker ready 带真实协议能力 —— host 侧重记录，
+            // 只有明确 dualChannel=true 才允许建立第二条连接。
+            hostWorkerProtocolVersion = obj.optInt("protocolVersion", 0);
+            hostWorkerCapVerified = obj.optBoolean("dualChannel", false);
+            hostWorkerCommit = obj.optString("workerCommit", "");
+        } else if ("peer".equals(tag)) {
             // 协助方上下线。品牌机可能限制后台广播，所以直接回调界面，
             // 广播只作为兜底（界面不在前台时靠它）。
             boolean online = obj.optBoolean("online", false);

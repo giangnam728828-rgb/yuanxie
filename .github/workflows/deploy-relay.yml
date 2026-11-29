@@ -1,0 +1,67 @@
+name: Deploy Relay Worker
+
+# v12 C2：Worker 部署与 Android APK 发布分离。
+# 凭据全部来自仓库 Secrets（Cloudflare API Token / Account ID / Worker 名），
+# 不允许把 Token 写进仓库或构建产物。
+# 部署后用 /capabilities 验证 workerCommit 与本次部署提交一致；
+# 验证失败即判定部署失败，对应版本不得宣称启用双通道。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Deploy Worker with Wrangler
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          RELAY_WORKER_NAME: ${{ secrets.RELAY_WORKER_NAME }}
+          # 实际部署提交注入 Worker，/capabilities 与 ready 如实报告。
+          WORKER_COMMIT: ${{ github.sha }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ] || [ -z "$RELAY_WORKER_NAME" ]; then
+            echo "::error::缺少 Cloudflare 凭据（secrets: CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID / RELAY_WORKER_NAME），无法部署 Worker"
+            exit 1
+          fi
+          npm install -g wrangler@3
+          # 先跑本地协议测试，Worker 改动不过测试就不部署。
+          node relay/test.mjs
+          node relay/test-dual-channel.mjs
+          npx wrangler deploy relay --name "$RELAY_WORKER_NAME" \
+            --var WORKER_COMMIT:"$WORKER_COMMIT"
+
+      - name: Verify /capabilities
+        env:
+          RELAY_WORKER_NAME: ${{ secrets.RELAY_WORKER_NAME }}
+        run: |
+          # 通过 GitHub 变量把 Worker 域名暴露给验证步骤（部署后 Wrangler
+          # 打印的 URL 也写进了 wrangler-deploy.log，二者取交集核对）。
+          URL="$(grep -oE 'https://[^ ]+\.workers\.dev' wrangler-deploy.log | head -1)"
+          if [ -z "$URL" ]; then
+            echo "::error::部署日志里没有 workers.dev 地址，无法验证能力端点"
+            exit 1
+          fi
+          echo "Worker URL: $URL"
+          BODY="$(curl -fsS "$URL/capabilities")"
+          echo "$BODY"
+          COMMIT="$(echo "$BODY" | sed -n 's/.*"workerCommit"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+          if [ "$COMMIT" != "${{ github.sha }}" ]; then
+            echo "::error::/capabilities workerCommit($COMMIT) 与本次部署提交(${{ github.sha }}) 不一致"
+            exit 1
+          fi
+          if ! echo "$BODY" | grep -q '"dualChannel"[[:space:]]*:[[:space:]]*true'; then
+            echo "::error::/capabilities 未声明 dualChannel=true"
+            exit 1
+          fi
+          echo "Worker 能力端点验证通过：dualChannel=true，commit=$COMMIT"

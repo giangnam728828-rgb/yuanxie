@@ -182,5 +182,23 @@ function check(name, cond, detail) {
   }
 }
 
+// ---------- C：/capabilities 能力端点（v12） ----------
+{
+  const mod = await import('./src.js');
+  const resp = await mod.default.fetch(new Request("https://x/capabilities"), {});
+  const body = await resp.json();
+  check("/capabilities 返回 service", body.service === "yuanxie-relay");
+  check("/capabilities 协议版本", body.protocolVersion === 1);
+  check("/capabilities 声明 dualChannel", body.dualChannel === true);
+  check("/capabilities workerCommit 字段存在", typeof body.workerCommit === "string");
+  // legacy ready 也必须带相同能力信息。
+  const ctx = makeCtx();
+  const hc = await connect(ctx, "host", "legacy");
+  const ready = JSON.parse(hc.server.sent.find(s => s.includes('"ready"')));
+  check("legacy ready 带 protocolVersion", ready.protocolVersion === 1);
+  check("legacy ready 带 dualChannel", ready.dualChannel === true);
+  check("legacy ready 带 workerCommit", typeof ready.workerCommit === "string");
+}
+
 console.log(failures === 0 ? "\n全部通过" : `\n${failures} 项失败`);
 process.exit(failures === 0 ? 0 : 1);

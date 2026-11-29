@@ -138,6 +138,12 @@ public class RemoteSession extends android.app.Activity {
     private volatile boolean peerDualSupported = false;
     /** Worker 是否声明支持双通道（由 ready/能力端点写入，阶段 C）。 */
     private volatile boolean workerDualSupported = false;
+    /** v12 C：Worker 声明的协议版本。 */
+    private volatile int workerProtocolVersion = 0;
+    /** v12 C：Worker 能力是否已验证（ready 声明 dualChannel=true）。 */
+    private volatile boolean workerCapVerified = false;
+    /** v12 C：Worker 实际部署提交（来自 ready，诊断面板显示）。 */
+    private volatile String workerCommit = "";
     /** v11 A3：最近一次触控发送失败的时刻与原因（诊断面板用）。 */
     private volatile long lastTouchSendFailureAtMs = 0;
     private volatile int lastTouchSendFailureKind = -1;
@@ -504,6 +510,11 @@ public class RemoteSession extends android.app.Activity {
      */
     private void openDualChannels() {
         if (!Signal.DUAL_CHANNEL_ENABLED) return;
+        // v12 C：Worker 能力验证是强制门槛 —— 只有 Worker 明确声明
+        // dualChannel=true（对端 App 声明不算数）才允许建立第二条连接。
+        if (!workerCapVerified) return;
+        // v12 B：对端能力也必须在本次 session 中验证过。
+        if (!peerDualSupported || !capSessionId.equals(peerCapSessionId)) return;
         if (dual != null) return;
         Signal s = signal;
         if (s == null) return;
@@ -558,12 +569,15 @@ public class RemoteSession extends android.app.Activity {
             @Override public void onMessage(JSONObject obj) {
                 String t = obj.optString("tag", obj.optString("t"));
                 if ("ready".equals(t)) {
-                    // 中继的 ready 里 peers 是写死的 1，指望不上。
-                    // 真正判断「对方在不在」靠后面那条 peer 消息。
-                    // 所以这里把房间号明明白白显示出来 —— 两边房间号对不上时，
-                    // 用户一眼就能发现，不用猜为什么一直等不到画面。
+                    // v12 C：Worker ready 带真实协议能力 —— 记录版本，
+                    // 只有明确 dualChannel=true 才允许后续建立第二条连接。
+                    workerProtocolVersion = obj.optInt("protocolVersion", 0);
+                    workerDualSupported = obj.optBoolean("dualChannel", false);
+                    workerCapVerified = workerDualSupported;
+                    workerCommit = obj.optString("workerCommit", "");
                     runOnUiThread(() -> {
-                        if (tip != null) setTip("已连上房间「" + room + "」\n房间里还没有对方，确认两台手机的房间号是否一致");
+                        if (tip != null) setTip("已连上房间「" + room + "」（若一直没画面，确认两台手机房间号一致）"
+                                + (workerDualSupported ? "\nWorker 支持双通道" : "\nWorker 保持单通道"));
                     });
                 } else if ("hello".equals(t)) {
                     runOnUiThread(() -> {

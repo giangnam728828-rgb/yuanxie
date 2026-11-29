@@ -23,6 +23,19 @@ const ROOM_MAX = 24;
 
 /** 本 Worker 支持的协议版本。 */
 const PROTOCOL_VERSION = 1;
+/**
+ * 实际部署提交。优先取部署时注入的 env.WORKER_COMMIT（deploy-relay.yml
+ * 写入），未注入时报告 unknown —— 绝不写死一个未经核实的提交。
+ */
+const moduleState = { workerCommit: "unknown" };
+
+function workerCommitOf(env) {
+  try {
+    const v = env && env.WORKER_COMMIT;
+    if (typeof v === "string" && v.length > 0) return v;
+  } catch (e) {}
+  return "unknown";
+}
 /** 双通道支持的通道名。 */
 const CHANNEL_CONTROL = "control";
 const CHANNEL_MEDIA = "media";
@@ -172,7 +185,8 @@ export class Room {
     try {
       safeSend(server, {
         t: "ready", tag: "ready", who: role, channel: channel,
-        protocolVersion: PROTOCOL_VERSION, dualChannel: true
+        protocolVersion: PROTOCOL_VERSION, dualChannel: true,
+        workerCommit: moduleState.workerCommit
       });
     } catch (e) {}
 
@@ -252,11 +266,25 @@ export class Room {
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
+    // 部署版本注入：env.WORKER_COMMIT → 模块状态，ready 消息与 /capabilities
+    // 都如实报告实际部署提交。
+    moduleState.workerCommit = workerCommitOf(env);
 
     if (url.pathname === "/" || url.pathname === "/health") {
       return new Response("yuanxie relay ok", {
         headers: { "content-type": "text/plain", "cache-control": "no-store" }
       });
+    }
+
+    // v12 C：公开能力端点 —— 客户端据此确认 Worker 真实协议版本，
+    // 只有明确声明 dualChannel=true 才允许建立第二条连接。
+    if (url.pathname === "/capabilities") {
+      return new Response(JSON.stringify({
+        service: "yuanxie-relay",
+        protocolVersion: PROTOCOL_VERSION,
+        dualChannel: true,
+        workerCommit: workerCommitOf(env)
+      }), { headers: { "content-type": "application/json", "cache-control": "no-store" } });
     }
 
     // 诊断：探测房间节点落在哪个数据中心
