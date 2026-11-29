@@ -122,6 +122,19 @@ public final class DualChannels {
         }, "yx-dual-switch");
         t.setDaemon(true);
         t.start();
+        startControlPingLoop();
+    }
+
+    /** v11 G：控制通道 RTT 采样 —— 统计必须直接来自控制通道，不依赖媒体通道的 vack。 */
+    private void startControlPingLoop() {
+        Thread t = new Thread(() -> {
+            while (state == State.DUAL || state == State.SWITCHING) {
+                try { Thread.sleep(3000); } catch (InterruptedException e) { return; }
+                if (state == State.DUAL) pingControl();
+            }
+        }, "yx-dual-rtp");
+        t.setDaemon(true);
+        t.start();
     }
 
     private String url(String channel) {
@@ -207,7 +220,7 @@ public final class DualChannels {
             long ts = o.optLong("ts", 0);
             if (ts > 0) {
                 long r = System.currentTimeMillis() - ts;
-                if (r >= 0 && r < 60_000) rttMs = r;
+                if (r >= 0 && r < 60_000) noteRtt(r);
             }
             return;
         }
@@ -252,14 +265,50 @@ public final class DualChannels {
         return mediaEgress.enqueueFrame(parts);
     }
 
-    /** 控制通道 RTT（p50/p95/last）。 */
+    /** control 通道 RTT（p50/p95/last）。 */
     public long lastRttMs() { return rttMs; }
+
+    /** v11 G：控制通道 RTT 最近样本（p50/p95/max）。 */
+    private final java.util.ArrayDeque<Long> rttSamples = new java.util.ArrayDeque<>();
+
+    private void noteRtt(long ms) {
+        if (ms < 0) return;
+        rttMs = ms;
+        synchronized (rttSamples) {
+            rttSamples.addLast(ms);
+            while (rttSamples.size() > 100) rttSamples.pollFirst();
+        }
+    }
+
+    public long rttP50Ms() { return percentile(rttSamples, 50); }
+    public long rttP95Ms() { return percentile(rttSamples, 95); }
+    public long rttMaxMs() {
+        synchronized (rttSamples) {
+            long m = -1;
+            for (long v : rttSamples) if (m < 0 || v > m) m = v;
+            return m;
+        }
+    }
+
+    private static long percentile(java.util.ArrayDeque<Long> q, double p) {
+        synchronized (q) {
+            if (q.isEmpty()) return -1;
+            java.util.ArrayList<Long> sorted = new java.util.ArrayList<>(q);
+            java.util.Collections.sort(sorted);
+            int idx = (int) Math.ceil(p / 100.0 * sorted.size()) - 1;
+            if (idx < 0) idx = 0;
+            if (idx >= sorted.size()) idx = sorted.size() - 1;
+            return sorted.get(idx);
+        }
+    }
     public long controlWaitP50Ms() { return controlEgress.p50ControlWaitMs(); }
     public long controlWaitP95Ms() { return controlEgress.p95ControlWaitMs(); }
     public long maxControlWaitMs() { return controlEgress.maxControlWaitMs(); }
     public long coalescedMoveCount() { return controlEgress.coalescedMoveCount(); }
     public long droppedMoveCount() { return controlEgress.droppedMoveCount(); }
     public long droppedControlCount() { return controlEgress.droppedControlCount(); }
+    /** v11 A2：因旧手势未结束 / 终止容量不足被拒的新手势 DOWN。 */
+    public long rejectedNewGestureDownCount() { return controlEgress.rejectedNewGestureDownCount(); }
     public long controlQueueSize() { return controlEgress.p0Size(); }
     public long controlQueueBytes() { return controlEgress.p0Bytes(); }
     /** media 通道应用层等待字节。 */

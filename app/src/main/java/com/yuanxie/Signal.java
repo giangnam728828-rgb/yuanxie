@@ -870,7 +870,18 @@ public class Signal {
     public long droppedControlCount() {
         DirectLink d = link;
         if (d != null) return d.droppedControlCount();
+        DualChannels dc = dual;
+        if (dc != null && dc.state() == DualChannels.State.DUAL) return dc.droppedControlCount();
         return egress.droppedControlCount();
+    }
+
+    /** v11 A2：因旧手势未结束 / 终止容量不足被拒的新手势 DOWN 计数。 */
+    public long rejectedNewGestureDownCount() {
+        DirectLink d = link;
+        if (d != null) return d.rejectedNewGestureDownCount();
+        DualChannels dc = dual;
+        if (dc != null && dc.state() == DualChannels.State.DUAL) return dc.rejectedNewGestureDownCount();
+        return egress.rejectedNewGestureDownCount();
     }
 
     public long controlQueueSize() {

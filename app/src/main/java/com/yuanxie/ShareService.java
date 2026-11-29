@@ -261,6 +261,7 @@ public class ShareService extends Service {
               .append(" · 最后").append(ControlService.lastTouchGestureId())
               .append("/").append(ControlService.lastTouchSeq());
             sb.append(touchDiagLines());
+            sb.append(channelDiagLines());
             sb.append("\n音频 ").append(micOn ? "麦开" : "麦关")
               .append(" · 通道 ").append(active() == null ? "未连接" : "已连接")
               .append(audioStatSuffix());
@@ -292,6 +293,7 @@ public class ShareService extends Service {
           .append(" · 拒绝").append(ControlService.touchRejectedCount())
           .append(" · 派发完成").append(ControlService.touchCompletedCount());
         sb.append(touchDiagLines());
+            sb.append(channelDiagLines());
         sb.append(audioStatSuffix());
         return sb.toString();
     }
@@ -303,17 +305,26 @@ public class ShareService extends Service {
      */
     private String touchDiagLines() {
         StringBuilder sb = new StringBuilder();
+        // v11 G：Touch 全阶段 RTT（RECEIVED/ACCEPTED/APPLIED）+ 终态计数
         sb.append("\n触控分段 接收").append(fmtMs(touchRecvRttMs))
           .append("（p50 ").append(fmtMs(touchRecvP50Ms))
           .append("/p95 ").append(fmtMs(touchRecvP95Ms)).append("）")
           .append(" · 准入").append(fmtMs(touchAccRttMs))
           .append("（p50 ").append(fmtMs(touchAccP50Ms))
           .append("/p95 ").append(fmtMs(touchAccP95Ms)).append("）")
+          .append(" · 已派发APPLIED").append(fmtMs(touchAppliedRttMs))
+          .append("（p50 ").append(fmtMs(touchAppliedP50Ms))
+          .append("/p95 ").append(fmtMs(touchAppliedP95Ms)).append("）")
           .append(" · 完成").append(fmtMs(touchCompRttMs))
           .append("（p50 ").append(fmtMs(touchCompP50Ms))
           .append("/p95 ").append(fmtMs(touchCompP95Ms)).append("）")
           .append(" · 超时").append(touchTimeouts)
-          .append(" · 待确认").append(touchPending);
+          .append(" · 待确认").append(touchPending)
+          .append(" · SUPERSEDED").append(touchSupersededN)
+          .append("（").append(fmtMs(touchSupersededRttMs)).append("）")
+          .append(" · APPLIED").append(touchAppliedN)
+          .append(" · GESTURE_COMPLETED").append(touchGestureDoneN)
+          .append(" · REJECTED").append(touchRejectedN);
         sb.append("\n触控队列 入队").append(fmtMs(inputEnqueueP50Ms))
           .append("（p95 ").append(fmtMs(inputEnqueueP95Ms))
           .append("/最大 ").append(fmtMs(inputEnqueueMaxMs)).append("）")
@@ -324,7 +335,7 @@ public class ShareService extends Service {
           .append("条/").append(controlQueueBytes / 1024).append("KB")
           .append(" · MOVE合并").append(coalescedMoves)
           .append(" · MOVE丢弃").append(droppedMoves)
-          .append(" · 控制丢弃").append(droppedControl)
+          .append(" · 控制拒绝").append(controlRejected)
           .append(" · 底层未知").append(unknownQueueEpisodes);
         sb.append("\n派发 尝试").append(ControlService.dispatchAttemptCount())
           .append(" · 成功").append(ControlService.dispatchOkCount())
@@ -333,7 +344,43 @@ public class ShareService extends Service {
           .append(" · onCancelled").append(ControlService.dispatchCancelledCount())
           .append(" · 耗时p50 ").append(fmtMs(ControlService.p50DispatchMs()))
           .append("/p95 ").append(fmtMs(ControlService.p95DispatchMs()))
-          .append("/最大 ").append(fmtMs(ControlService.maxDispatchMs()));
+          .append("/最大 ").append(fmtMs(ControlService.maxDispatchMs()))
+          .append(" · 被替换").append(ControlService.touchSupersededCount())
+          .append(" · 段成功APPLIED").append(ControlService.touchAppliedCount());
+        return sb.toString();
+    }
+
+    /**
+     * v11 G：通道诊断 —— 明确展示当前实际路径与通道（Legacy / DualChannel）、
+     * ControlChannel 状态与 RTT、MediaChannel 视频队列。RTT 与统计直接来自
+     * 控制通道，不依赖媒体通道的 vack。
+     */
+    private String channelDiagLines() {
+        StringBuilder sb = new StringBuilder();
+        Signal s = out == null ? alt : out;
+        String path = s == null ? "未连接" : (s == alt ? "直连" : "中继");
+        // v11 G：如实反映当前实际通道（双通道就绪即 DualChannel）。
+        dualChannelActive = s != null && s.isDualChannel();
+        sb.append("\n连接 ").append(path)
+          .append(" · 通道 ").append(dualChannelActive ? "DualChannel" : "Legacy");
+        DualChannels d = hostDual;
+        if (d != null && d.state() == DualChannels.State.DUAL) {
+            sb.append(" · ControlChannel ")
+              .append("RTTp50 ").append(fmtMs(d.rttP50Ms()))
+              .append("/p95 ").append(fmtMs(d.rttP95Ms()))
+              .append("/最大 ").append(fmtMs(d.rttMaxMs()))
+              .append(" · 队列 ").append(d.controlQueueSize())
+              .append("条/").append(d.controlQueueBytes() / 1024).append("KB")
+              .append(" · 等待p95 ").append(fmtMs(d.controlWaitP95Ms()))
+              .append(" · MOVE合并 ").append(d.coalescedMoveCount())
+              .append(" · MOVE丢弃 ").append(d.droppedMoveCount());
+            VideoSender snd = sender;
+            if (snd != null) {
+                sb.append("\nMediaChannel 视频队列 ").append(snd.queuedBytes() / 1024).append("KB")
+                  .append(" · 实发 ").append(snd.instantBps() * 8 / 1024).append("kbps")
+                  .append(" · 丢帧 ").append(snd.droppedFrames());
+            }
+        }
         return sb.toString();
     }
 
@@ -428,12 +475,25 @@ public class ShareService extends Service {
     private volatile long coalescedMoves = 0;
     private volatile long droppedMoves = 0;
     private volatile long droppedControl = 0;
+    /** v11 A2：因旧手势未结束/容量不足被拒的新手势 DOWN。 */
+    private volatile long controlRejected = 0;
     private volatile long controlQueueSize = 0;
     private volatile long controlQueueBytes = 0;
     private volatile long unknownQueueEpisodes = 0;
     private volatile long inputEnqueueP50Ms = -1;
     private volatile long inputEnqueueP95Ms = -1;
     private volatile long inputEnqueueMaxMs = -1;
+    /** v11 B/G：APPLIED/SUPERSEDED/GESTURE_COMPLETED/REJECTED 阶段统计（随 vack 捎回）。 */
+    private volatile long touchAppliedRttMs = -1;
+    private volatile long touchAppliedP50Ms = -1;
+    private volatile long touchAppliedP95Ms = -1;
+    private volatile long touchSupersededRttMs = -1;
+    private volatile long touchAppliedN = 0;
+    private volatile long touchSupersededN = 0;
+    private volatile long touchGestureDoneN = 0;
+    private volatile long touchRejectedN = 0;
+    /** v11 E/G：双通道模式（Legacy / DualChannel）。 */
+    private volatile boolean dualChannelActive = false;
     /** v10 P4-2：对端是否报过交付数据、最后一次报告时间（delivered 为 0 的判断用）。 */
     private volatile boolean seenReceiverReport = false;
     private volatile long lastReceiverReportAtMs = 0;
@@ -1450,6 +1510,18 @@ public class ShareService extends Service {
             }
             if (obj.has("tackTimeout")) touchTimeouts = obj.optLong("tackTimeout", 0);
             if (obj.has("tackPending")) touchPending = obj.optLong("tackPending", 0);
+            // v11 B/G：APPLIED（已进派发回调）/ SUPERSEDED（被更新替换）/
+            // GESTURE_COMPLETED / REJECTED 的阶段统计。
+            if (obj.has("tackApplied")) {
+                touchAppliedRttMs = obj.optLong("tackApplied", -1);
+                touchAppliedP50Ms = obj.optLong("tackApplied50", -1);
+                touchAppliedP95Ms = obj.optLong("tackApplied95", -1);
+            }
+            if (obj.has("tackSuperseded")) touchSupersededRttMs = obj.optLong("tackSuperseded", -1);
+            if (obj.has("tackAppliedN")) touchAppliedN = obj.optLong("tackAppliedN", 0);
+            if (obj.has("tackSupersededN")) touchSupersededN = obj.optLong("tackSupersededN", 0);
+            if (obj.has("tackGestureDoneN")) touchGestureDoneN = obj.optLong("tackGestureDoneN", 0);
+            if (obj.has("tackRejectedN")) touchRejectedN = obj.optLong("tackRejectedN", 0);
             if (obj.has("schedWait50")) {
                 schedWaitP50Ms = obj.optLong("schedWait50", -1);
                 schedWaitP95Ms = obj.optLong("schedWait95", -1);
@@ -1459,6 +1531,8 @@ public class ShareService extends Service {
                 coalescedMoves = obj.optLong("coalMoves", 0);
                 droppedMoves = obj.optLong("dropMoves", 0);
                 droppedControl = obj.optLong("dropCtl", 0);
+                // v11 A2：因旧手势未结束 / 容量不足被拒的新手势 DOWN。
+                controlRejected = obj.optLong("rejDown", 0);
                 controlQueueSize = obj.optLong("ctlQ", 0);
                 controlQueueBytes = obj.optLong("ctlQB", 0);
                 unknownQueueEpisodes = obj.optLong("unkQ", 0);

@@ -1018,6 +1018,8 @@ public class RemoteSession extends android.app.Activity {
                 o.put("coalMoves", signal.coalescedMoveCount());
                 o.put("dropMoves", signal.droppedMoveCount());
                 o.put("dropCtl", signal.droppedControlCount());
+                // v11 A2：因旧手势未结束 / 容量不足被拒的新手势 DOWN。
+                o.put("rejDown", signal.rejectedNewGestureDownCount());
                 o.put("ctlQ", signal.controlQueueSize());
                 o.put("ctlQB", signal.controlQueueBytes());
                 o.put("unkQ", signal.unknownQueueEpisodeCount());
