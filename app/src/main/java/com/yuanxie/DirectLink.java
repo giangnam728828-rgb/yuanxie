@@ -326,6 +326,9 @@ public class DirectLink {
                 if (wait > 0) {
                     queuedWaitTotalMs.addAndGet(wait);
                     queuedWaitSamples.incrementAndGet();
+                    // v11 F：控制消息单独记录排队延迟样本（p50/p95/max），
+                    // 不与视频/音频的平均等待混合。
+                    if (item.priority == PRIO_CONTROL) noteControlWait(wait);
                 }
                 inFlightBytes.addAndGet(item.data.length);
                 try {
@@ -650,6 +653,43 @@ public class DirectLink {
         long n = queuedWaitSamples.get();
         return n <= 0 ? -1 : queuedWaitTotalMs.get() / n;
     }
+
+    // ---------- v11 F：控制消息排队延迟的独立样本 ----------
+    /** 只统计控制（非视频）消息的排队延迟：最近 100 条。 */
+    private final java.util.ArrayDeque<Long> controlWaitSamples = new java.util.ArrayDeque<>();
+    private volatile long lastControlWaitMs = -1;
+    private volatile long maxControlWaitMsLocal = -1;
+
+    private void noteControlWait(long waitMs) {
+        if (waitMs < 0) waitMs = 0;
+        lastControlWaitMs = waitMs;
+        if (maxControlWaitMsLocal < 0 || waitMs > maxControlWaitMsLocal) maxControlWaitMsLocal = waitMs;
+        synchronized (controlWaitSamples) {
+            controlWaitSamples.addLast(waitMs);
+            while (controlWaitSamples.size() > 100) controlWaitSamples.pollFirst();
+        }
+    }
+
+    private static long percentileOf(java.util.ArrayDeque<Long> q, double p) {
+        synchronized (q) {
+            if (q.isEmpty()) return -1;
+            java.util.ArrayList<Long> sorted = new java.util.ArrayList<>(q);
+            java.util.Collections.sort(sorted);
+            int idx = (int) Math.ceil(p / 100.0 * sorted.size()) - 1;
+            if (idx < 0) idx = 0;
+            if (idx >= sorted.size()) idx = sorted.size() - 1;
+            return sorted.get(idx);
+        }
+    }
+
+    /** v11 F：控制消息排队延迟 p50（只统计控制消息，不与视频/音频混合）。 */
+    public long p50ControlWaitMs() { return percentileOf(controlWaitSamples, 50); }
+
+    /** v11 F：控制消息排队延迟 p95。 */
+    public long p95ControlWaitMs() { return percentileOf(controlWaitSamples, 95); }
+
+    /** v11 F：控制消息排队延迟最大值。 */
+    public long maxControlWaitMs() { return maxControlWaitMsLocal; }
 
     public boolean connected() {
         Socket s = sock;

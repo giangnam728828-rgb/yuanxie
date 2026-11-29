@@ -830,22 +830,28 @@ public class Signal {
                 egress.sentVideoFragmentCount()};
     }
 
-    /** v10：触控链路诊断 —— 调度等待 / 合并 / 丢弃 / 控制队列（中继走调度器，直连走 DirectLink）。 */
+    /** v11 F：触控链路诊断 —— 调度等待 / 合并 / 丢弃 / 控制队列（中继走调度器，直连走 DirectLink）。 */
     public long controlWaitP50Ms() {
         DirectLink d = link;
-        if (d != null) return d.averageQueuedWaitMs();
+        if (d != null) return d.p50ControlWaitMs();
+        DualChannels dc = dual;
+        if (dc != null && dc.state() == DualChannels.State.DUAL) return dc.controlWaitP50Ms();
         return egress.p50ControlWaitMs();
     }
 
     public long controlWaitP95Ms() {
         DirectLink d = link;
-        if (d != null) return d.averageQueuedWaitMs();
+        if (d != null) return d.p95ControlWaitMs();
+        DualChannels dc = dual;
+        if (dc != null && dc.state() == DualChannels.State.DUAL) return dc.controlWaitP95Ms();
         return egress.p95ControlWaitMs();
     }
 
     public long maxControlWaitMs() {
         DirectLink d = link;
-        if (d != null) return d.averageQueuedWaitMs();
+        if (d != null) return d.maxControlWaitMs();
+        DualChannels dc = dual;
+        if (dc != null && dc.state() == DualChannels.State.DUAL) return dc.maxControlWaitMs();
         return egress.maxControlWaitMs();
     }
 
@@ -870,12 +876,16 @@ public class Signal {
     public long controlQueueSize() {
         DirectLink d = link;
         if (d != null) return d.controlQueueItems();
+        DualChannels dc = dual;
+        if (dc != null && dc.state() == DualChannels.State.DUAL) return dc.controlQueueSize();
         return egress.p0Size();
     }
 
     public long controlQueueBytes() {
         DirectLink d = link;
         if (d != null) return d.controlQueueBytes();
+        DualChannels dc = dual;
+        if (dc != null && dc.state() == DualChannels.State.DUAL) return dc.controlQueueBytes();
         return egress.p0Bytes();
     }
 
@@ -922,6 +932,11 @@ public class Signal {
         if (d != null) {
             if (!d.connected()) return -1L;
             return waiting + d.queuedBytes();
+        }
+        DualChannels dc = dual;
+        if (dc != null && dc.state() == DualChannels.State.DUAL) {
+            long cq = dc.controlQueuedBytes();
+            return cq < 0 ? waiting : waiting + cq + dc.mediaWaitingBytes();
         }
         okhttp3.WebSocket w = ws;
         if (w == null || connectedAt <= 0) return -1L;
