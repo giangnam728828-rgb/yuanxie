@@ -51,6 +51,12 @@ public class Signal {
     private volatile okhttp3.WebSocket ws;
     private volatile boolean running;
     /**
+     * v13.1：独立触控控制通道（第二条 WebSocket，channel=control）。
+     * 只在「中继模式 + Worker 能力确认支持 dualChannel」时创建；
+     * 直连模式与旧 Worker 下始终为 null，行为与 v10 完全一致。
+     */
+    private volatile ControlChannel control;
+    /**
      * v9 阶段 B：中继统一发送调度器（P0 控制 / P1 音频 / P2 视频分片）。
      * 连上之前攒下的消息也在它的队列里（不再另设 pending 队列），
      * onOpen 时由调度器在传输就绪后自行发出。
@@ -120,9 +126,35 @@ public class Signal {
         }
         running = true;
         connect();
+        startControlChannel();
         startWatchdog();
         pingPeer();
         startPingLoop();
+    }
+
+    /**
+     * v13.1：建立独立的触控控制通道。
+     *
+     * 只在「中继模式 + Worker 能力确认支持 dualChannel」时才会真正开第二条连接；
+     * 直连模式、旧 Worker、能力查询失败都保持原来的纯 legacy 行为。
+     * 控制通道的任何失败都不会关闭/重建这里的视频连接。
+     */
+    private void startControlChannel() {
+        if (control != null) return;
+        if (relayBase.isEmpty() || !relayBase.startsWith("ws")) return;
+        try {
+            RelayControlLink link = new RelayControlLink(client, relayBase, room, myRole);
+            ControlChannel c = new ControlChannel(myRole, room, link, obj -> {
+                // 控制通道上的业务消息（触控 / touchAck）复用统一分派入口，
+                // 和 legacy 收到的消息走完全相同的处理逻辑。
+                Listener l = listener;
+                if (l != null) l.onMessage(obj);
+            });
+            control = c;
+            c.start();
+        } catch (Throwable ignored) {
+            // 控制通道建不起来只是没有独立触控通道，legacy 一切照旧
+        }
     }
 
     /** 定期 ping/pong 测 RTT；路径选择必须看实测值，不能只看"是否连上"。 */
@@ -838,9 +870,16 @@ public class Signal {
         return egressWaitingBytes();
     }
 
+    /** v13.1：独立控制通道诊断句柄；可能为 null（直连 / 旧 Worker / 未启动）。 */
+    public ControlChannel controlChannel() { return control; }
+
     public void stop() {
         running = false;
         reconnecting.set(false);
+        // v13.1：先停控制通道，再断 legacy；控制通道失败绝不影响这里
+        ControlChannel c = control;
+        control = null;
+        try { if (c != null) c.stop(); } catch (Throwable ignored) {}
         // v10 P1-3：停掉时待发触控全部作废，绝不留到下次连接重放。
         try { egress.dropPendingTouch(); } catch (Throwable ignored) {}
         try { egress.stop(); } catch (Throwable ignored) {}
