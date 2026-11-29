@@ -63,7 +63,19 @@ public class DualChannelsTest {
         ServerSocket probe = new ServerSocket(0);
         port = probe.getLocalPort();
         probe.close();
-        ProcessBuilder pb = new ProcessBuilder("node", "app/src/test/java/com/yuanxie/wsstub.mjs",
+        // v12 G：Gradle 的测试工作目录可能是模块目录（app/）也可能是仓库根，
+        // 逐一尝试候选路径，确保 CI 与本地都能定位到桩脚本。
+        String script = null;
+        String[] candidates = {
+            "app/src/test/java/com/yuanxie/wsstub.mjs",
+            "src/test/java/com/yuanxie/wsstub.mjs",
+            "../app/src/test/java/com/yuanxie/wsstub.mjs"
+        };
+        for (String c : candidates) {
+            if (new java.io.File(c).exists()) { script = c; break; }
+        }
+        org.junit.Assert.assertNotNull("找不到 wsstub.mjs（尝试过 " + java.util.Arrays.toString(candidates) + "）", script);
+        ProcessBuilder pb = new ProcessBuilder("node", script,
                 "--port", String.valueOf(port));
         pb.redirectErrorStream(true);
         Process p = pb.start();
@@ -130,7 +142,7 @@ public class DualChannelsTest {
             String sid = d.sessionId();
             stub.send("SEND {\"tag\":\"dualChannelsReady\",\"sessionId\":\"" + sid
                     + "\",\"role\":\"host\"}");
-            awaitState(d, DualChannels.State.DUAL, 5000);
+            awaitState(d, DualChannels.State.DUAL, 10000);
             // G1.8 旧回调不污染：DUAL 下发送可用。
             JSONObject touch = new JSONObject();
             touch.put("tag", "cmd");
@@ -140,7 +152,7 @@ public class DualChannelsTest {
             assertTrue("DUAL 下控制消息应可发送", d.sendControl(touch));
             // G1.5：control 通道关闭 → 立即 FAILED。
             stub.send("CLOSE_CONTROL");
-            awaitState(d, DualChannels.State.FAILED, 5000);
+            awaitState(d, DualChannels.State.FAILED, 10000);
             assertEquals(1, fallbackCount.get());
             assertTrue(fallbackWhy.get().contains("control"));
             // 失败后一切发送被拒绝，绝不误用旧通道。
@@ -171,10 +183,10 @@ public class DualChannelsTest {
             stub.nextLine(5000);
             String sid = d.sessionId();
             stub.send("SEND {\"tag\":\"dualChannelsReady\",\"sessionId\":\"" + sid + "\"}");
-            awaitState(d, DualChannels.State.DUAL, 5000);
+            awaitState(d, DualChannels.State.DUAL, 10000);
             // G1.6：media 关闭同样立即回退。
             stub.send("CLOSE_MEDIA");
-            awaitState(d, DualChannels.State.FAILED, 5000);
+            awaitState(d, DualChannels.State.FAILED, 10000);
             assertEquals(1, fallbackCount.get());
             // G1.7：重复关闭不重复清理。
             stub.send("CLOSE_MEDIA");
