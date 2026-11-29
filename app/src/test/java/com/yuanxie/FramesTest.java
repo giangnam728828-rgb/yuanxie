@@ -15,7 +15,7 @@ import java.nio.charset.StandardCharsets;
  */
 public class FramesTest {
 
-    private static JSONObject header(byte[] pkt) {
+    private static JSONObject header(byte[] pkt) throws Exception {
         assertEquals("首字节必须是 0", 0, pkt[0] & 0xff);
         int len = ((pkt[1] & 0xff) << 24) | ((pkt[2] & 0xff) << 16)
                 | ((pkt[3] & 0xff) << 8) | (pkt[4] & 0xff);
@@ -32,7 +32,7 @@ public class FramesTest {
         return out;
     }
 
-    @Test public void h264CarriesPtsAndFlags() {
+    @Test public void h264CarriesPtsAndFlags() throws Exception {
         byte[] data = new byte[]{0, 0, 0, 1, 0x67, 0x42};
         byte[] pkt = Frames.h264(1080, 2400, 720, 1280, 3, 7, 123456L, 33_000L,
                 true, false, data);
@@ -51,7 +51,7 @@ public class FramesTest {
     // ---------- D3：编码尺寸与流代次 ----------
 
     /** 带 w2/h2/G 的帧：编码尺寸与代次必须跟随帧头。 */
-    @Test public void h264GenCarriesEncodedSizeAndGeneration() {
+    @Test public void h264GenCarriesEncodedSizeAndGeneration() throws Exception {
         byte[] data = new byte[]{0, 0, 0, 1, 0x68};
         byte[] pkt = Frames.h264(1080, 2400, 576, 1280, 7, 42, 123456L, 66_000L,
                 false, false, data);
@@ -65,7 +65,7 @@ public class FramesTest {
     }
 
     /** 旧入口（不带尺寸与代次）必须仍然可解析，向后兼容。 */
-    @Test public void h264LegacyEntryRemainsParseable() {
+    @Test public void h264LegacyEntryRemainsParseable() throws Exception {
         byte[] pkt = Frames.h264(1080, 2400, 7, 123456L, 33_000L, true, false,
                 new byte[]{1, 2, 3});
         JSONObject h = header(pkt);
@@ -79,7 +79,7 @@ public class FramesTest {
     }
 
     /** 配置包同样携带代次（D2：新 CSD 必须属于新代次）。 */
-    @Test public void configPacketCarriesGeneration() {
+    @Test public void configPacketCarriesGeneration() throws Exception {
         JSONObject h = header(Frames.h264(1080, 2400, 576, 1280, 9, 0, 1L, 0L,
                 false, true, new byte[]{0x67}));
         assertEquals(1, h.getInt("C"));
@@ -88,14 +88,14 @@ public class FramesTest {
         assertEquals(1280, h.getInt("h2"));
     }
 
-    @Test public void configPacketIsMarkedSeparately() {
+    @Test public void configPacketIsMarkedSeparately() throws Exception {
         byte[] sps = new byte[]{0, 0, 0, 1, 0x67};
         JSONObject h = header(Frames.h264(720, 1280, 720, 1280, 1, 0, 1L, 0L, false, true, sps));
         assertEquals("SPS/PPS 必须单独标记，不能混成普通关键帧", 1, h.getInt("C"));
         assertEquals(0, h.getInt("I"));
     }
 
-    @Test public void jpegFrameKeepsSeqAndTimestamp() {
+    @Test public void jpegFrameKeepsSeqAndTimestamp() throws Exception {
         byte[] jpg = new byte[]{(byte) 0xff, (byte) 0xd8, 1, 2, 3};
         JSONObject h = header(Frames.video(1080, 2400, 9, 777L, jpg));
         assertEquals(Frames.KIND_FRAME, h.getInt("K"));
@@ -104,7 +104,7 @@ public class FramesTest {
         assertArrayEquals(jpg, payload(Frames.video(1080, 2400, 9, 777L, jpg)));
     }
 
-    @Test public void audioCarriesRateAndChannels() {
+    @Test public void audioCarriesRateAndChannels() throws Exception {
         byte[] pcm = new byte[320];
         JSONObject h = header(Frames.audio(Frames.KIND_SYSTEM_AUDIO, 16000, 1, pcm));
         assertEquals(Frames.KIND_SYSTEM_AUDIO, h.getInt("K"));
@@ -113,13 +113,13 @@ public class FramesTest {
         assertEquals(320, payload(Frames.audio(Frames.KIND_SYSTEM_AUDIO, 16000, 1, pcm)).length);
     }
 
-    @Test public void nullPayloadStillProducesValidPacket() {
+    @Test public void nullPayloadStillProducesValidPacket() throws Exception {
         byte[] pkt = Frames.frame("{\"K\":1}", null);
         assertEquals("负载为空时头仍然要能解析", 1, header(pkt).getInt("K"));
         assertEquals(0, payload(pkt).length);
     }
 
-    @Test public void kindPredicates() {
+    @Test public void kindPredicates() throws Exception {
         assertTrue(Frames.isVideo(Frames.KIND_FRAME));
         assertTrue(Frames.isVideo(Frames.KIND_H264));
         assertFalse(Frames.isVideo(Frames.KIND_HOST_MIC));

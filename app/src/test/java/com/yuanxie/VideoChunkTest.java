@@ -22,13 +22,13 @@ public class VideoChunkTest {
         return b;
     }
 
-    private static JSONObject header(byte[] pkt) {
+    private static JSONObject header(byte[] pkt) throws Exception {
         int len = ((pkt[1] & 0xff) << 24) | ((pkt[2] & 0xff) << 16)
                 | ((pkt[3] & 0xff) << 8) | (pkt[4] & 0xff);
         return new JSONObject(new String(pkt, 5, len, StandardCharsets.UTF_8));
     }
 
-    private static VideoChunkAssembler.Chunk toChunk(byte[] pkt) {
+    private static VideoChunkAssembler.Chunk toChunk(byte[] pkt) throws Exception {
         JSONObject h = header(pkt);
         int len = ((pkt[1] & 0xff) << 24) | ((pkt[2] & 0xff) << 16)
                 | ((pkt[3] & 0xff) << 8) | (pkt[4] & 0xff);
@@ -40,7 +40,7 @@ public class VideoChunkTest {
                 h.optInt("K0"), payload);
     }
 
-    @Test public void chunkHeaderCarriesAllFields() {
+    @Test public void chunkHeaderCarriesAllFields() throws Exception {
         byte[] pkt = Frames.chunk(Frames.KIND_H264, 7, 42, 1, 3, 8 * 1024, 8 * 1024 / 3,
                 true, false, new byte[]{1, 2, 3});
         JSONObject h = header(pkt);
@@ -55,7 +55,7 @@ public class VideoChunkTest {
         assertEquals(0, h.getInt("C"));
     }
 
-    @Test public void chunkifySplitsAndReassemblesExactly() {
+    @Test public void chunkifySplitsAndReassemblesExactly() throws Exception {
         byte[] original = new byte[20_000];
         for (int i = 0; i < original.length; i++) original[i] = (byte) (i * 31);
         List<byte[]> parts = Frames.chunkify(original, 8192, 3, 99,
@@ -76,7 +76,7 @@ public class VideoChunkTest {
     }
 
     /** G2：丢一片就放弃整帧，绝不把半帧交给解码器。 */
-    @Test public void missingChunkAbortsWholeFrame() {
+    @Test public void missingChunkAbortsWholeFrame() throws Exception {
         byte[] original = bytes(20_000, 9);
         List<byte[]> parts = Frames.chunkify(original, 8192, 1, 5,
                 Frames.KIND_H264, true, false);
@@ -101,7 +101,7 @@ public class VideoChunkTest {
     }
 
     /** G2：字节上限与帧数上限都必须生效。 */
-    @Test public void limitsAreEnforced() {
+    @Test public void limitsAreEnforced() throws Exception {
         VideoChunkAssembler asm = new VideoChunkAssembler(64 * 1024, 2, 5000);
         // 每帧 40KB、2 片：第三帧时必然触发淘汰
         for (int fid = 0; fid < 5; fid++) {
@@ -117,7 +117,7 @@ public class VideoChunkTest {
     }
 
     /** G2：旧代次的迟到分片必须被拒绝。 */
-    @Test public void staleGenerationChunksAreRejected() {
+    @Test public void staleGenerationChunksAreRejected() throws Exception {
         VideoChunkAssembler asm = new VideoChunkAssembler();
         byte[] pkt = bytes(16 * 1024, 1);
         List<byte[]> newer = Frames.chunkify(pkt, 8192, 5, 1, Frames.KIND_H264, true, false);
@@ -128,7 +128,7 @@ public class VideoChunkTest {
     }
 
     /** 单片帧不需要重组，直接返回。 */
-    @Test public void singleChunkFramePassesThrough() {
+    @Test public void singleChunkFramePassesThrough() throws Exception {
         VideoChunkAssembler asm = new VideoChunkAssembler();
         byte[] original = bytes(4096, 3);
         List<byte[]> parts = Frames.chunkify(original, 8192, 1, 1,
@@ -141,7 +141,7 @@ public class VideoChunkTest {
     }
 
     /** 重复分片被忽略，但不会破坏整帧。 */
-    @Test public void duplicateChunkIsIgnored() {
+    @Test public void duplicateChunkIsIgnored() throws Exception {
         byte[] original = bytes(20_000, 5);
         List<byte[]> parts = Frames.chunkify(original, 8192, 1, 3,
                 Frames.KIND_H264, true, false);
