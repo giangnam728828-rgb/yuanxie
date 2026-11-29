@@ -401,6 +401,31 @@ public class ControlChannelTest {
         ch.stop();
     }
 
+    @Test public void downUpCancelFallBackToLegacyAfterControlDies() throws Exception {
+        FakeClock clock = new FakeClock();
+        FakeLink link = new FakeLink(supportedCaps());
+        ControlChannel ch = new ControlChannel("guest", "room1", link, null, clock);
+        ch.start();
+        becomeReady(link, ch);
+
+        assertTrue("DOWN 先走 control", ch.sendControlMessage(down("g1")));
+        link.fireClose("连接断开");
+
+        // 返回 false = 调用方必须改走 legacy，不能静默吞掉 UP/CANCEL
+        assertFalse(ch.sendControlMessage(touch("touchUp", "g1", 1)));
+        assertFalse(ch.sendControlMessage(touch("touchCancel", "g2", 0)));
+        assertFalse(ch.sendControlMessage(touch("touchMove", "g1", 2)));
+
+        clock.advance(3000);
+        await("重连", () -> link.openCalls == 2);
+        link.fireOpen();
+        await("新 hello", () -> link.countTag("controlHello") == 2);
+        assertEquals("重连后不能补发断线期间的事件", 1, link.countType("touchDown"));
+        assertEquals(0, link.countType("touchUp"));
+        assertEquals(0, link.countType("touchCancel"));
+        ch.stop();
+    }
+
     @Test public void readyChannelNotifiesUnavailableExactlyOnceOnDrop() throws Exception {
         final List<String> reasons = new ArrayList<>();
         ControlChannel.Listener listener = new ControlChannel.Listener() {
