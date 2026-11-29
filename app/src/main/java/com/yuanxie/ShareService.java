@@ -167,6 +167,13 @@ public class ShareService extends Service {
      */
     private volatile AudioSender audioSender;
 
+    /** H2/H3：音频档位策略（网络正常 PCM16，带宽不足降 A-law 8k）。 */
+    private final AudioTierPolicy audioTier = new AudioTierPolicy();
+    /** H3：对端是否声明支持 A-law（老客户端不发 → 永远保持 PCM16）。 */
+    private volatile boolean guestAlawSupported = false;
+    /** G2：分片大小自适应（起始 8KB，健康时放大到 32KB，拥塞时回落）。 */
+    private final ChunkSizePolicy chunkPolicy = new ChunkSizePolicy();
+
     /** 麦克风：让对方听到我说话（语音通话的一半） */
     private MicCapture mic;
     /** 麦克风开关，默认关，要用户按一下才开 */
@@ -211,6 +218,9 @@ public class ShareService extends Service {
             if (waitingKeyframe) sb.append(" · 等关键帧");
             sb.append(" · seq").append(statLastSeq);
             if (ackRttMs >= 0) sb.append(" · 显示往返").append(ackRttMs).append("ms");
+            sb.append("\n分片 ").append(guestChunkSize > 0
+                            ? Math.min(guestChunkSize, chunkPolicy.chunkSize()) + "B" : "关")
+              .append(" · 音频档 ").append(audioTier.formatName());
             sb.append("\n音频 ").append(micOn ? "麦开" : "麦关")
               .append(" · 通道 ").append(active() == null ? "未连接" : "已连接")
               .append(audioStatSuffix());
@@ -437,8 +447,11 @@ public class ShareService extends Service {
                 if (s == null) return false;
                 // G2：协商过的对端走分片，让控制消息能插进分片之间；
                 // 未协商时保持原来的整包发送，老客户端行为不变。
-                if (guestChunkSize > 0) {
-                    return sendFragmented(s, packet);
+                int live = guestChunkSize > 0
+                        ? Math.min(guestChunkSize, chunkPolicy.chunkSize())
+                        : 0;
+                if (live > 0) {
+                    return sendFragmented(s, packet, live);
                 }
                 return s.sendBytes(packet);
             }
@@ -584,8 +597,18 @@ public class ShareService extends Service {
                 try {
                     AudioSender s = audioSender;
                     if (alive.get() && micOn && s != null) {
-                        s.offer(Frames.audio(Frames.KIND_HOST_MIC,
-                                MicCapture.RATE, MicCapture.CHANNELS, pcm));
+                        // H3：麦克风同样按当前音频档位打包
+                        byte[] payload = pcm;
+                        int rate = MicCapture.RATE;
+                        String format = AudioCodec.FORMAT_PCM16;
+                        if (audioTier.tier() == AudioTierPolicy.Tier.ALAW8) {
+                            payload = AudioCodec.pcm16ToAlaw8k(pcm);
+                            if (payload.length == 0) return;
+                            rate = AudioCodec.ALAW_RATE;
+                            format = AudioCodec.FORMAT_ALAW8;
+                        }
+                        s.offer(Frames.audio(Frames.KIND_HOST_MIC, rate,
+                                MicCapture.CHANNELS, format, payload));
                     }
                 } catch (Throwable ignored) {}
             });
@@ -907,12 +930,27 @@ public class ShareService extends Service {
         } catch (Throwable ignored) {}
     }
 
-    /** 声音包比画面小得多，走独立的有界队列；积压只会丢，不会补发。 */
+    /**
+     * 声音包比画面小得多，走独立的有界队列；积压只会丢，不会补发。
+     *
+     * H3：按当前音频档位打包 —— 正常是 PCM16@16k，降档后是 A-law@8k。
+     * 转换在这里做（采集侧不改），所以降档/升档都不需要重启采集，
+     * 也不会打断正在播放的声音。
+     */
     private void sendAudio(byte[] pcm) {
         try {
             AudioSender s = audioSender;
-            if (!alive.get() || s == null) return;
-            s.offer(withAudio(pcm));
+            if (!alive.get() || s == null || pcm == null || pcm.length == 0) return;
+            byte[] payload = pcm;
+            int rate = AUDIO_RATE;
+            String format = AudioCodec.FORMAT_PCM16;
+            if (audioTier.tier() == AudioTierPolicy.Tier.ALAW8) {
+                payload = AudioCodec.pcm16ToAlaw8k(pcm);
+                if (payload.length == 0) return;
+                rate = AudioCodec.ALAW_RATE;
+                format = AudioCodec.FORMAT_ALAW8;
+            }
+            s.offer(Frames.audio(Frames.KIND_SYSTEM_AUDIO, rate, AUDIO_CHANNELS, format, payload));
         } catch (Throwable ignored) {}
     }
 
@@ -934,8 +972,7 @@ public class ShareService extends Service {
      * 每片都是独立的 sendBytes 调用：DirectLink 的写线程每片之间重新挑优先级，
      * WebSocket 也是每次 send 独立入队，所以控制文本能排到分片之间。
      */
-    private boolean sendFragmented(Signal link, byte[] packet) {
-        int size = guestChunkSize;
+    private boolean sendFragmented(Signal link, byte[] packet, int size) {
         if (size <= 0 || packet == null || packet.length <= size) {
             return link.sendBytes(packet);
         }
@@ -1067,6 +1104,10 @@ public class ShareService extends Service {
             @Override public void onOpen() {
                 // 新连接：对方还没声明支持 H.264，关键帧/配置都要重新来一遍
                 guestH264 = false;
+                // 新连接：对端能力未知，音频先回到原始音质、观察窗口清零
+                guestAlawSupported = false;
+                audioTier.setAlawSupported(false);
+                audioTier.resetObservation();
                 waitingKeyframe = true;
                 if (sender != null) sender.resetSync("transport reopened");
                 // 新直连刚建立时，如果中继已经在跑，先别立刻切过去：
@@ -1152,6 +1193,13 @@ public class ShareService extends Service {
             // G2：分片能力协商。旧客户端不发 chunk 字段 → 保持整包发送。
             int chunk = obj.optInt("chunk", 0);
             guestChunkSize = chunk >= 1024 && chunk <= 64 * 1024 ? chunk : 0;
+            // G2：对端愿意接收的最大分片，自适应放大时不得越界
+            int chunkMax = obj.optInt("chunkMax", 0);
+            chunkPolicy.setPeerMax(chunkMax > 0 ? chunkMax : 32 * 1024);
+            // H3：对端能不能解 A-law（老客户端不发 → 永远保持 PCM16）
+            guestAlawSupported = obj.optBoolean("alaw", false);
+            audioTier.setAlawSupported(guestAlawSupported);
+            audioTier.resetObservation();
             if (guestH264) {
                 if (h264Mode) requestKeyFrameAndConfig();
                 else maybeEnableH264();
@@ -1189,6 +1237,18 @@ public class ShareService extends Service {
                 if (kind != Frames.KIND_GUEST_MIC) return;
                 AudioPlay p = voiceIn;
                 if (p != null) p.feed(pcm);
+            }
+
+            @Override public void onAudio(int kind, byte[] pcm, int rate, int channels,
+                                          String format) {
+                if (kind != Frames.KIND_GUEST_MIC) return;
+                // H3：协助方也可能降到 A-law，这里解码回 PCM16 再播
+                byte[] decoded = pcm;
+                if (AudioCodec.FORMAT_ALAW8.equals(format)) {
+                    decoded = AudioCodec.alaw8kToPcm16k(pcm);
+                }
+                AudioPlay p = voiceIn;
+                if (p != null) p.feed(decoded);
             }
         };
     }
@@ -1974,6 +2034,18 @@ public class ShareService extends Service {
 
         boolean congested = queueBackedUp || transportFailing || rttTooHigh || underDelivering;
         long now = System.currentTimeMillis();
+
+        // H2/H3：音频档位（网络正常保持原音质，持续拥塞才降 A-law）
+        boolean audioTierChanged = audioTier.evaluate(congested);
+        if (audioTierChanged) {
+            android.util.Log.i("yuanxie", "音频档位切换 → " + audioTier.formatName()
+                    + "（" + audioTier.frameRate() + "Hz）");
+            applyVideoBudget();
+        }
+        // G2：分片大小自适应（拥塞立刻回落，健康 5 拍后逐级放大）
+        if (chunkPolicy.evaluate(deltaNetwork > 0)) {
+            android.util.Log.i("yuanxie", "分片大小 → " + chunkPolicy.chunkSize() + " 字节");
+        }
         if (congested) {
             congestStreak++;
             cleanStreak = 0;
@@ -2045,13 +2117,29 @@ public class ShareService extends Service {
     private int videoBudgetBytes(int encBytesPerSec) {
         long audioBytes = 0;
         AudioShare share = audio;   // 局部名不要遮蔽字段，否则 audioOn 判断会指向 long
-        if (audioOn && share != null && share.isRunning()) {
-            // 16kHz 单声道 16bit ≈ 32KB/s，加上包头按 36KB/s 估
-            audioBytes = 36L * 1024L;
+        AudioSender as = audioSender;
+        long actual = as == null ? 0 : as.actualBytesPerSec();
+        if (actual > 0) {
+            // H6：优先用实际发出的音频码率（含包头），而不是名义值
+            audioBytes = actual + 1024;
+        } else if (audioOn && share != null && share.isRunning()) {
+            // 还没有样本时退回当前档位的名义码率
+            audioBytes = audioTier.nominalBytesPerSec() + 2 * 1024L;
         }
         long usable = Math.max(64L * 1024L, encBytesPerSec - audioBytes);
         usable = usable * 88L / 100L;   // 控制消息与抖动余量
         return (int) Math.min(Integer.MAX_VALUE, Math.max(64L * 1024L, usable));
+    }
+
+    /** 音频档位变化后立即按新占用重算视频预算（不用等下一次重建编码器）。 */
+    private void applyVideoBudget() {
+        VideoSender snd = sender;
+        if (snd == null) return;
+        if (h264Mode) {
+            snd.setTargetBytesPerSec(videoBudgetBytes(encBitrate / 8));
+        } else {
+            applyJpegPacing();
+        }
     }
 
     // ================= 帧确认（G） =================

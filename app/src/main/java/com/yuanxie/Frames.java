@@ -149,7 +149,19 @@ public final class Frames {
      * @param pcm      纯 PCM 数据（16bit 小端）
      */
     public static byte[] audio(int kind, int rate, int channels, byte[] pcm) {
-        return frame("{\"K\":" + kind + ",\"S\":" + rate + ",\"C\":" + channels + "}", pcm);
+        return audio(kind, rate, channels, AudioCodec.FORMAT_PCM16, pcm);
+    }
+
+    /**
+     * 一段声音，带编码格式（H3）。
+     *
+     * @param format pcm16（16kHz PCM16，旧格式）或 alaw8（8kHz A-law，省 3/4 带宽）。
+     *               旧客户端忽略这个字段、继续按 PCM16 播，所以只有对端声明
+     *               支持 alaw8 时发送端才会用它。
+     */
+    public static byte[] audio(int kind, int rate, int channels, String format, byte[] pcm) {
+        return frame("{\"K\":" + kind + ",\"S\":" + rate + ",\"C\":" + channels
+                + ",\"F\":\"" + (format == null ? AudioCodec.FORMAT_PCM16 : format) + "\"}", pcm);
     }
 
     /** 底层打包。任何异常都退回裸负载，绝不把整条链路搞崩。 */

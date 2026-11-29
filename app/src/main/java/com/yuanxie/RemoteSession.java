@@ -97,6 +97,8 @@ public class RemoteSession extends android.app.Activity {
 
     /** G2：分片大小（字节）。对端只有在收到这个声明后才开始切片。 */
     private static final int CHUNK_SIZE = 8 * 1024;
+    /** G2：本端愿意接收的最大分片（发送端自适应不得越界）。 */
+    private static final int CHUNK_MAX = 32 * 1024;
     /** G2：分片重组器。字节/帧数/超时都在它内部限死，缺片整帧放弃。 */
     private final VideoChunkAssembler assembler = new VideoChunkAssembler();
 
@@ -166,6 +168,18 @@ public class RemoteSession extends android.app.Activity {
      * K=1 是对方手机里播放的声音，K=2 是对方说话的声音。
      * 两路必须分到不同的播放器：混在一个队列里，一边放视频一边说话就会互相顶掉。
      */
+    public void onAudio(int kind, byte[] pcm, int rate, int channels, String format) {
+        // H3：A-law 8k → 解码并上采样回播放器要求的 16k PCM16；
+        // 其他（含旧客户端不带 F 字段）按原样当 PCM16 播。
+        byte[] decoded = pcm;
+        int playRate = rate;
+        if (AudioCodec.FORMAT_ALAW8.equals(format)) {
+            decoded = AudioCodec.alaw8kToPcm16k(pcm);
+            playRate = MicCapture.RATE;
+        }
+        onAudio(kind, decoded, playRate, channels);
+    }
+
     public void onAudio(int kind, byte[] pcm, int rate, int channels) {
         if (kind == Frames.KIND_SYSTEM_AUDIO) {
             if (!soundOn || player == null) return;
@@ -436,7 +450,9 @@ public class RemoteSession extends android.app.Activity {
                 try {
                     JSONObject cap = new JSONObject();
                     cap.put("h264", true);
-                    cap.put("chunk", CHUNK_SIZE);   // G2：声明可分片接收
+                    cap.put("chunk", CHUNK_SIZE);      // G2：声明可分片接收
+                    cap.put("chunkMax", CHUNK_MAX);    // G2：愿意接收的最大分片
+                    cap.put("alaw", true);             // H3：能解 A-law 8k 低带宽音频
                     signal.sendTag("videoCap", cap);
                 } catch (Throwable ignored) {}
                 runOnUiThread(() -> { if (tip != null)
@@ -467,7 +483,9 @@ public class RemoteSession extends android.app.Activity {
                     try {
                         JSONObject cap = new JSONObject();
                         cap.put("h264", true);
-                        cap.put("chunk", CHUNK_SIZE);   // G2：声明可分片接收
+                        cap.put("chunk", CHUNK_SIZE);      // G2：声明可分片接收
+                        cap.put("chunkMax", CHUNK_MAX);    // G2：愿意接收的最大分片
+                        cap.put("alaw", true);             // H3：能解 A-law 8k 低带宽音频
                         signal.sendTag("videoCap", cap);
                     } catch (Throwable ignored) {}
                 } else if ("videoMode".equals(t)) {
@@ -543,6 +561,11 @@ public class RemoteSession extends android.app.Activity {
 
             @Override public void onAudio(int kind, byte[] pcm, int rate, int channels) {
                 RemoteSession.this.onAudio(kind, pcm, rate, channels);
+            }
+
+            @Override public void onAudio(int kind, byte[] pcm, int rate, int channels,
+                                          String format) {
+                RemoteSession.this.onAudio(kind, pcm, rate, channels, format);
             }
         });
         if (direct) signal.useDirectConnect(dAddr, dPort, dCode);

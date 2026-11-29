@@ -45,6 +45,11 @@ public final class AudioSender {
     private final Object lock = new Object();
     private final ArrayDeque<Packet> queue = new ArrayDeque<>();
     private final AtomicLong sent = new AtomicLong();
+    /** H6：最近一个窗口内实际发出的音频字节速率（含包头），用于扣减视频预算。 */
+    private final AtomicLong sentBytes = new AtomicLong();
+    private volatile long windowStartMs;
+    private volatile long windowBytes;
+    private volatile long actualBytesPerSec;
     private final AtomicLong droppedFull = new AtomicLong();
     private final AtomicLong droppedStale = new AtomicLong();
     private final AtomicLong failed = new AtomicLong();
@@ -119,13 +124,34 @@ public final class AudioSender {
                 continue;
             }
             try {
-                if (transport.sendAudio(p.data)) sent.incrementAndGet();
-                else failed.incrementAndGet();
+                if (transport.sendAudio(p.data)) {
+                    sent.incrementAndGet();
+                    sentBytes.addAndGet(p.data.length);
+                    noteBytes(p.data.length);
+                } else failed.incrementAndGet();
             } catch (Throwable t) {
                 failed.incrementAndGet();
             }
         }
     }
+
+    /** 记一次发送，按 1 秒窗口滚动计算真实音频码率。 */
+    private void noteBytes(int n) {
+        long now = System.currentTimeMillis();
+        synchronized (lock) {
+            if (windowStartMs == 0) windowStartMs = now;
+            windowBytes += n;
+            long dt = now - windowStartMs;
+            if (dt >= 1000) {
+                actualBytesPerSec = windowBytes * 1000L / dt;
+                windowBytes = 0;
+                windowStartMs = now;
+            }
+        }
+    }
+
+    /** H6：实际音频码率（字节/秒）；0 表示还没有足够样本。 */
+    public long actualBytesPerSec() { return actualBytesPerSec; }
 
     public long sentPackets() { return sent.get(); }
 

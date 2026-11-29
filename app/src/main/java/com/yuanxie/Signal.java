@@ -28,6 +28,14 @@ public class Signal {
 
         /** 一段声音。kind 见 {@link Frames}：1 系统声音 / 2 被帮助方麦克风 / 3 协助方麦克风 */
         void onAudio(int kind, byte[] pcm, int rate, int channels);
+
+        /**
+         * 一段声音，带编码格式（H3）。
+         * format 为 null 或未知时按 PCM16 处理（旧客户端默认行为）。
+         */
+        default void onAudio(int kind, byte[] pcm, int rate, int channels, String format) {
+            onAudio(kind, pcm, rate, channels);
+        }
     }
 
     private final String room;
@@ -498,6 +506,7 @@ public class Signal {
         int kind = Frames.KIND_FRAME;
         int rate = AudioShare.RATE;
         int channels = AudioShare.CHANNELS;
+        String audioFormat = AudioCodec.FORMAT_PCM16;
         JSONObject meta = null;
 
         if (jsonLen > 0) {
@@ -507,6 +516,7 @@ public class Signal {
                 kind = meta.optInt("K", Frames.KIND_FRAME);
                 rate = meta.optInt("S", AudioShare.RATE);
                 channels = meta.optInt("C", AudioShare.CHANNELS);
+                audioFormat = meta.optString("F", AudioCodec.FORMAT_PCM16);
                 // K=0（JPEG）和 K=4（H.264）都带 M=[真实宽,真实高]，
                 // 触控坐标换算两边都要用，所以两种画面都要把 meta 交过去。
                 if (Frames.isVideo(kind)) {
@@ -532,7 +542,7 @@ public class Signal {
                 if (Frames.isVideo(kind)) {
                     sink.onVideo(meta, payload);
                 } else if (Frames.isAudio(kind)) {
-                    sink.onAudio(kind, payload, rate, channels);
+                    sink.onAudio(kind, payload, rate, channels, audioFormat);
                 }
             } catch (Throwable ignored) {}
             return;
