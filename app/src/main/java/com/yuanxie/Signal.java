@@ -729,6 +729,61 @@ public class Signal {
                 egress.sentVideoFragmentCount()};
     }
 
+    /** v10：触控链路诊断 —— 调度等待 / 合并 / 丢弃 / 控制队列（中继走调度器，直连走 DirectLink）。 */
+    public long controlWaitP50Ms() {
+        DirectLink d = link;
+        if (d != null) return d.averageQueuedWaitMs();
+        return egress.p50ControlWaitMs();
+    }
+
+    public long controlWaitP95Ms() {
+        DirectLink d = link;
+        if (d != null) return d.averageQueuedWaitMs();
+        return egress.p95ControlWaitMs();
+    }
+
+    public long maxControlWaitMs() {
+        DirectLink d = link;
+        if (d != null) return d.averageQueuedWaitMs();
+        return egress.maxControlWaitMs();
+    }
+
+    public long coalescedMoveCount() {
+        DirectLink d = link;
+        if (d != null) return d.coalescedMoveCount();
+        return egress.coalescedMoveCount();
+    }
+
+    public long droppedMoveCount() {
+        DirectLink d = link;
+        if (d != null) return d.droppedMoveCount();
+        return egress.droppedMoveCount();
+    }
+
+    public long droppedControlCount() {
+        DirectLink d = link;
+        if (d != null) return d.droppedControlCount();
+        return egress.droppedControlCount();
+    }
+
+    public long controlQueueSize() {
+        DirectLink d = link;
+        if (d != null) return d.controlQueueItems();
+        return egress.p0Size();
+    }
+
+    public long controlQueueBytes() {
+        DirectLink d = link;
+        if (d != null) return d.controlQueueBytes();
+        return egress.p0Bytes();
+    }
+
+    public long unknownQueueEpisodeCount() {
+        DirectLink d = link;
+        if (d != null) return 0;
+        return egress.unknownQueueEpisodeCount();
+    }
+
     /** 调度器应用层等待字节（阶段 H 诊断：区分应用层排队与底层排队）。 */
     public long egressWaitingBytesPublic() { return egressWaitingBytes(); }
 
@@ -786,6 +841,8 @@ public class Signal {
     public void stop() {
         running = false;
         reconnecting.set(false);
+        // v10 P1-3：停掉时待发触控全部作废，绝不留到下次连接重放。
+        try { egress.dropPendingTouch(); } catch (Throwable ignored) {}
         try { egress.stop(); } catch (Throwable ignored) {}
         DirectLink d = link;
         link = null;

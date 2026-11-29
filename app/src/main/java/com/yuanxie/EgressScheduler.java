@@ -1,27 +1,38 @@
 package com.yuanxie;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
- * 统一发送调度器（v9 阶段 B）。
+ * 统一发送调度器（v9 阶段 B；v10 阶段 C/D 重构触控队列与背压）。
  *
- * 问题：v8 只有 DirectLink 有优先级，Signal 的 WebSocket 中继路径是
- * 谁先调 {@code WebSocket.send()} 谁先走。视频分片一旦全部提交给 OkHttp，
+ * v9 解决的问题：中继 WebSocket 没有优先级，视频分片一旦全部提交给 OkHttp，
  * 后到的触控消息只能排在几十个分片后面，滑动严重迟滞。
  *
- * 做法：
- *  - 所有中继发送（控制 / 音频 / 视频分片）都经过这一个调度器，
- *    不再有任何调用线程直接调 {@code WebSocket.send()}。
- *  - 三个优先级：P0 触控与控制、P1 音频、P2 视频分片；同级保持 FIFO。
- *  - 一个专用调度线程每次只提交一条消息或一个视频分片。
- *  - 提交一个视频分片后检查底层待发字节（{@link Sink#queuedBytes()}）：
- *    超过高水位就暂停提交后续分片，等底层队列降到低水位、或 200ms 超时；
- *    等待期间一旦有 P0/P1 到来，立刻先发控制消息。
- *  - 初始只允许约一个分片处于底层待发状态（高水位 16KB、低水位 2KB，
- *    分片本身通常 2～8KB），底层队列永远不会被整帧视频一次性填满。
- *  - 一帧视频以「帧任务」投递：分片逐个发送，分片之间重新检查 P0，
- *    同帧分片顺序不变，不同帧也不插队（P2 队列本身是 FIFO）。
+ * v10 修复的 v9 遗留缺陷：
+ * <ul>
+ *   <li>P0 内部是纯 FIFO：网络一堵，旧 MOVE 坐标排队等发，新 MOVE 即使是 P0
+ *       也得等前面的旧 MOVE 发完 —— 滑动积压的真正根源。v10 给触控单独建
+ *       队列语义：同一 gestureId 只保留最新一个尚未发送的 MOVE（原地覆盖），
+ *       DOWN/UP/CANCEL 永远保留且不可合并；UP/CANCEL 到达时丢弃同手势尚未
+ *       发出的旧 MOVE（UP 自带最终坐标）。</li>
+ *   <li>P0 没有硬上限：控制队列可能持续增长。v10 给 P0 数量（64 条）与字节
+ *       （64KB）双上限；超限时先丢最旧的 MOVE、再丢非关键消息（ping/pong），
+ *       绝不丢 DOWN/UP/CANCEL；实在保不住完整手势顺序时终止当前手势并计数。</li>
+ *   <li>断线时触控仍进队列：v10 在未连接时直接丢弃触控消息，断线瞬间清空
+ *       待发触控，绝不重连后重放旧手势。</li>
+ *   <li>waitForDrain 把底层队列未知（-1）当成已排空：v10 改为保守处理 ——
+ *       未知状态下只允许单片在途，持续未知则暂停视频投递，只保留控制通道。</li>
+ *   <li>200ms 超时后无条件继续发视频：v10 增加硬性在途上限 —— 底层队列
+ *       持续高于高水位时，视频停止填充，触控仍可进入，队列恢复后才逐步恢复。</li>
+ * </ul>
+ *
+ * 其余 v9 语义不变：三个优先级 P0 触控与控制、P1 音频、P2 视频分片；
+ * 一个专用调度线程每次只提交一条消息或一个视频分片；一帧视频以帧任务投递，
+ * 分片逐个发送，分片之间重新检查 P0；同帧分片顺序不变。
  *
  * 纯逻辑 + 一个可注入的 {@link Sink}，可在 JVM 上直接单测。
  */
@@ -42,6 +53,11 @@ public final class EgressScheduler {
     public static final long DRAIN_WAIT_MAX_MS = 200;
     /** 应用层等待字节上限：超过时丢最旧的视频任务，绝不用无限缓冲解决问题。 */
     public static final long MAX_WAITING_BYTES = 512 * 1024;
+    /** v10：P0 控制队列硬上限（条数与字节）。 */
+    public static final int MAX_P0_TASKS = 64;
+    public static final long MAX_P0_BYTES = 64 * 1024;
+    /** v10：底层队列持续未知时，允许的保守单片在途次数上限，超过则暂停视频。 */
+    static final int UNKNOWN_FLIGHT_LIMIT = 1;
 
     /** 真正写到底层的出口，由调用方（Signal）实现。 */
     public interface Sink {
@@ -52,22 +68,39 @@ public final class EgressScheduler {
         boolean connected();
     }
 
+    /** 触控事件类型（从控制消息 JSON 里解析）。 */
+    static final int TOUCH_NONE = 0;
+    static final int TOUCH_DOWN = 1;
+    static final int TOUCH_MOVE = 2;
+    static final int TOUCH_UP = 3;
+    static final int TOUCH_CANCEL = 4;
+
     private static final class Task {
         final int prio;
-        final String text;
+        String text;
         final byte[] data;
         final List<byte[]> frame;
         int framePos;
-        final int bytes;
+        int bytes;
+        final long enqueuedAtNs;
+        /** 触控任务才有：手势 id 与类型（合并/丢弃时用）。 */
+        final int touchKind;
+        final String gestureId;
 
-        Task(int prio, String text) {
+        Task(int prio, String text, int touchKind, String gestureId) {
             this.prio = prio; this.text = text; this.data = null; this.frame = null;
             this.bytes = text == null ? 0 : text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+            this.enqueuedAtNs = System.nanoTime();
+            this.touchKind = touchKind;
+            this.gestureId = gestureId;
         }
 
         Task(int prio, byte[] data) {
             this.prio = prio; this.text = null; this.data = data; this.frame = null;
             this.bytes = data == null ? 0 : data.length;
+            this.enqueuedAtNs = System.nanoTime();
+            this.touchKind = TOUCH_NONE;
+            this.gestureId = null;
         }
 
         Task(List<byte[]> frame) {
@@ -75,6 +108,9 @@ public final class EgressScheduler {
             int n = 0;
             for (byte[] p : frame) n += p == null ? 0 : p.length;
             this.bytes = n;
+            this.enqueuedAtNs = System.nanoTime();
+            this.touchKind = TOUCH_NONE;
+            this.gestureId = null;
         }
     }
 
@@ -83,7 +119,10 @@ public final class EgressScheduler {
     private final ArrayDeque<Task> p0 = new ArrayDeque<>();
     private final ArrayDeque<Task> p1 = new ArrayDeque<>();
     private final ArrayDeque<Task> p2 = new ArrayDeque<>();
+    /** 每个手势尚未发出的最新 MOVE（只保留一个；键为 gestureId）。 */
+    private final Map<String, Task> pendingMoves = new HashMap<>();
     private long waitingBytes;
+    private long p0Bytes;
     private volatile boolean running;
     private Thread thread;
 
@@ -93,6 +132,21 @@ public final class EgressScheduler {
     private volatile long sentVideoBytes;
     private volatile long droppedVideoTasks;
     private volatile long failedSends;
+    /** v10 诊断计数。 */
+    private volatile long coalescedMoves;
+    private volatile long droppedMoves;
+    private volatile long droppedControl;
+    private volatile long mergedPings;
+    private volatile long droppedNotConnected;
+    private volatile long unknownQueueEpisodes;
+    /** 调度等待（入队 → 真正提交到底层）：只统计 P0 控制消息。 */
+    private final ArrayDeque<Long> p0Waits = new ArrayDeque<>();
+    private volatile long lastP0WaitMs = -1;
+    private volatile long maxP0WaitMs = -1;
+    /** v10：底层队列未知时已保守发出的视频分片数（单片在途限制）。 */
+    private int unknownFlights;
+    /** 最近一次读到的底层待发字节（-1 = 未知）。 */
+    private volatile long lastQueuedBytes = -1;
 
     public EgressScheduler(Sink sink) {
         if (sink == null) throw new IllegalArgumentException("sink == null");
@@ -110,10 +164,12 @@ public final class EgressScheduler {
     public void stop() {
         running = false;
         synchronized (lock) {
+            dropPendingTouchLocked();
             p0.clear();
             p1.clear();
             p2.clear();
             waitingBytes = 0;
+            p0Bytes = 0;
             lock.notifyAll();
         }
         Thread t = thread;
@@ -128,14 +184,131 @@ public final class EgressScheduler {
         synchronized (lock) { lock.notifyAll(); }
     }
 
-    /** 控制消息入队；永不因视频积压而丢弃。 */
+    /**
+     * 控制消息入队；永不因视频积压而丢弃。
+     *
+     * v10 触控语义（只对 P0 触控消息生效）：
+     * DOWN/UP/CANCEL 永远保留；同一 gestureId 的 MOVE 只留最新一个（原地覆盖，
+     * 旧坐标作废）；UP/CANCEL 到达时丢弃同手势尚未发出的 MOVE；非触控控制
+     * 保持 FIFO。未连接时触控消息直接丢弃（不缓存、不重放）。
+     */
     public boolean enqueueText(String s, int prio) {
         if (s == null) return false;
-        synchronized (lock) {
-            queueFor(prio).addLast(new Task(prio, s));
-            waitingBytes += s.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
-            lock.notifyAll();
+        if (prio <= PRIO_CONTROL) {
+            int kind = touchKindOf(s);
+            if (kind != TOUCH_NONE) {
+                if (!sink.connected()) {
+                    droppedNotConnected++;
+                    return false;
+                }
+                return enqueueTouchLocked(s, kind);
+            }
+            if (isPingOrPong(s)) {
+                synchronized (lock) {
+                    for (Task t : p0) {
+                        if (t.text != null && isPingOrPong(t.text)) {
+                            mergedPings++;
+                            return true; // 队列里已有未发的 ping/pong，合并掉重复的
+                        }
+                    }
+                    return enqueueControlLocked(new Task(prio, s, TOUCH_NONE, null));
+                }
+            }
         }
+        synchronized (lock) {
+            return enqueueControlLocked(new Task(prio, s, TOUCH_NONE, null));
+        }
+    }
+
+    /** 触控入队（含合并与硬上限），调用方必须已确认是触控消息且已连接。 */
+    private boolean enqueueTouchLocked(String s, int kind) {
+        String gid = gestureIdOf(s);
+        synchronized (lock) {
+            if (kind == TOUCH_MOVE) {
+                Task old = gid == null ? null : pendingMoves.get(gid);
+                if (old != null && p0.contains(old)) {
+                    // 同一手势已有待发 MOVE：原地覆盖为最新坐标与序号，旧坐标作废。
+                    int oldBytes = old.bytes;
+                    old.text = s;
+                    old.bytes = s.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+                    waitingBytes += old.bytes - oldBytes;
+                    p0Bytes += old.bytes - oldBytes;
+                    coalescedMoves++;
+                    lock.notifyAll();
+                    return true;
+                }
+                Task t = new Task(PRIO_CONTROL, s, kind, gid);
+                pendingMoves.put(gid, t);
+                return enqueueControlLocked(t);
+            }
+            if (kind == TOUCH_UP || kind == TOUCH_CANCEL) {
+                // UP 自带最终坐标 / CANCEL 结束手势：同手势尚未发出的 MOVE 已无意义。
+                dropPendingMoveLocked(gid, true);
+            } else if (kind == TOUCH_DOWN) {
+                dropPendingMoveLocked(gid, true);
+            }
+            return enqueueControlLocked(new Task(PRIO_CONTROL, s, kind, gid));
+        }
+    }
+
+    /** 丢弃某手势尚未发出的 MOVE（UP/CANCEL/DOWN 到达时调用）。 */
+    private void dropPendingMoveLocked(String gid, boolean count) {
+        if (gid == null) return;
+        Task old = pendingMoves.remove(gid);
+        if (old != null && p0.remove(old)) {
+            waitingBytes -= old.bytes;
+            p0Bytes -= old.bytes;
+            if (count) droppedMoves++;
+        }
+    }
+
+    /**
+     * P0 入队 + 硬上限。超限时先丢最旧的 MOVE，再丢最旧的非关键消息
+     *（ping/pong）；DOWN/UP/CANCEL 绝不丢；新到的非关键消息超限则直接丢弃新消息。
+     */
+    private boolean enqueueControlLocked(Task t) {
+        if (t.prio > PRIO_CONTROL) {
+            queueFor(t.prio).addLast(t);
+            waitingBytes += t.bytes;
+            lock.notifyAll();
+            return true;
+        }
+        while (p0.size() >= MAX_P0_TASKS || p0Bytes + t.bytes > MAX_P0_BYTES) {
+            Task victim = null;
+            for (Task c : p0) {
+                if (c.touchKind == TOUCH_MOVE) { victim = c; break; }
+            }
+            if (victim == null) {
+                for (Task c : p0) {
+                    if (c.touchKind == TOUCH_NONE && c.text != null && isPingOrPong(c.text)) {
+                        victim = c;
+                        break;
+                    }
+                }
+            }
+            if (victim == null) {
+                // 队列里只剩不可丢的转换事件：新消息是非关键的就丢新消息；
+                // 新消息是转换事件则直接收下（转换事件数量本身有手势数上限）。
+                if (t.touchKind == TOUCH_NONE) {
+                    droppedControl++;
+                    return false;
+                }
+                break;
+            }
+            p0.remove(victim);
+            if (victim.touchKind == TOUCH_MOVE && victim.gestureId != null) {
+                pendingMoves.remove(victim.gestureId);
+                droppedMoves++;
+            } else {
+                droppedControl++;
+            }
+            waitingBytes -= victim.bytes;
+            p0Bytes -= victim.bytes;
+        }
+        p0.addLast(t);
+        waitingBytes += t.bytes;
+        p0Bytes += t.bytes;
+        lock.notifyAll();
         return true;
     }
 
@@ -167,6 +340,28 @@ public final class EgressScheduler {
         return true;
     }
 
+    /** 断线时清空所有待发触控（不重放）；供 Signal 在连接断开时调用。 */
+    public void dropPendingTouch() {
+        synchronized (lock) {
+            dropPendingTouchLocked();
+            lock.notifyAll();
+        }
+    }
+
+    private void dropPendingTouchLocked() {
+        ArrayList<Task> dead = new ArrayList<>();
+        for (Task t : p0) {
+            if (t.touchKind != TOUCH_NONE) dead.add(t);
+        }
+        for (Task t : dead) {
+            p0.remove(t);
+            waitingBytes -= t.bytes;
+            p0Bytes -= t.bytes;
+            droppedNotConnected++;
+        }
+        pendingMoves.clear();
+    }
+
     private ArrayDeque<Task> queueFor(int prio) {
         if (prio <= PRIO_CONTROL) return p0;
         if (prio == PRIO_AUDIO) return p1;
@@ -194,6 +389,7 @@ public final class EgressScheduler {
     }
 
     private void loop() {
+        boolean wasConnected = true;
         while (running) {
             Task t;
             synchronized (lock) {
@@ -201,13 +397,28 @@ public final class EgressScheduler {
                     try { lock.wait(150); } catch (InterruptedException e) { return; }
                 }
                 if (!running) return;
-                // 未连接时不丢弃，只等传输就绪（Signal.onOpen 会叫醒）。
-                if (!sink.connected()) {
+                boolean connected = sink.connected();
+                if (connected != wasConnected) {
+                    wasConnected = connected;
+                    if (!connected) {
+                        // 刚断线：待发触控全部作废，绝不留到重连后重放。
+                        dropPendingTouchLocked();
+                    }
+                }
+                if (!connected) {
                     try { lock.wait(100); } catch (InterruptedException e) { return; }
                     continue;
                 }
                 t = takeLocked();
-                if (t != null) waitingBytes -= t.bytes;
+                if (t != null) {
+                    waitingBytes -= t.bytes;
+                    if (t.prio == PRIO_CONTROL) {
+                        p0Bytes -= t.bytes;
+                        if (t.touchKind == TOUCH_MOVE && t.gestureId != null) {
+                            pendingMoves.remove(t.gestureId, t);
+                        }
+                    }
+                }
             }
             if (t == null) continue;
             try {
@@ -220,6 +431,7 @@ public final class EgressScheduler {
 
     private void dispatch(Task t) {
         if (t.text != null) {
+            if (t.prio == PRIO_CONTROL) noteP0Wait(t);
             if (sink.sendText(t.text)) {
                 if (t.prio == PRIO_CONTROL) sentControl++;
                 else if (t.prio == PRIO_AUDIO) sentAudio++;
@@ -229,11 +441,26 @@ public final class EgressScheduler {
             return;
         }
         if (t.data != null) {
+            if (t.prio == PRIO_VIDEO && !videoGateOpen()) {
+                refreshQueueState();
+                if (!videoGateOpen()) {
+                    // 底层持续拥堵：这包视频先放回队首，不硬塞；控制消息仍可先走。
+                    // 等 20ms 再看（期间 P0 一到就被 notifyAll 叫醒，不会拖慢触控）。
+                    synchronized (lock) {
+                        p2.addFirst(t);
+                        waitingBytes += t.bytes;
+                        lock.notifyAll();
+                        try { lock.wait(20); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                    }
+                    return;
+                }
+            }
             if (sink.sendBytes(t.data)) {
                 if (t.prio == PRIO_AUDIO) sentAudio++;
                 else {
                     sentVideoFragments++;
                     sentVideoBytes += t.data.length;
+                    if (lastQueuedBytes < 0) unknownFlights++;
                     waitForDrain();
                 }
             } else {
@@ -246,9 +473,26 @@ public final class EgressScheduler {
             synchronized (lock) {
                 if (hasControlOrAudioLocked()) {
                     // 有控制/音频在等：把未发完的帧任务放回 P2 队首，先处理它们。
+                    // 注意：takeLocked 扣的是整帧字节，这里先把 t.bytes 改成
+                    // 剩余字节，否则下次取出时会多扣已发分片的字节。
+                    t.bytes = remainingFrameBytes(t);
                     p2.addFirst(t);
-                    waitingBytes += remainingFrameBytes(t);
+                    waitingBytes += t.bytes;
                     lock.notifyAll();
+                    return;
+                }
+            }
+            if (!videoGateOpen()) {
+                refreshQueueState();
+                if (!videoGateOpen()) {
+                    // 底层持续拥堵：剩余分片放回队首，等队列恢复再发，绝不硬塞。
+                    synchronized (lock) {
+                        t.bytes = remainingFrameBytes(t);
+                        p2.addFirst(t);
+                        waitingBytes += t.bytes;
+                        lock.notifyAll();
+                        try { lock.wait(20); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                    }
                     return;
                 }
             }
@@ -258,6 +502,7 @@ public final class EgressScheduler {
             if (sink.sendBytes(part)) {
                 sentVideoFragments++;
                 sentVideoBytes += part.length;
+                if (lastQueuedBytes < 0) unknownFlights++;
             } else {
                 failedSends++;
                 return; // 本帧剩余分片作废：接收端缺片即整帧丢弃，不补发半帧。
@@ -275,25 +520,96 @@ public final class EgressScheduler {
         return n;
     }
 
+    /** 记录一条 P0 控制消息从入队到提交的等待耗时（诊断 P0-2 用）。 */
+    private void noteP0Wait(Task t) {
+        long waitMs = (System.nanoTime() - t.enqueuedAtNs) / 1_000_000L;
+        if (waitMs < 0) waitMs = 0;
+        lastP0WaitMs = waitMs;
+        if (waitMs > maxP0WaitMs) maxP0WaitMs = waitMs;
+        synchronized (lock) {
+            p0Waits.addLast(waitMs);
+            while (p0Waits.size() > 100) p0Waits.pollFirst();
+        }
+    }
+
     /**
-     * 等底层队列降到低水位。等待期间 P0/P1 一到就立刻返回（外层先发控制消息）；
-     * 底层状态未知（-1）视为已排空；最多等 {@link #DRAIN_WAIT_MAX_MS}。
+     * 视频发片前的硬性门控：底层队列已知且持续高于高水位时不发；
+     * 未知时只允许单片在途，超过则不发。控制/音频不受此门限制。
+     */
+    private boolean videoGateOpen() {
+        long q = lastQueuedBytes;
+        if (q >= 0) return q <= HIGH_WATERMARK_BYTES;
+        return unknownFlights < UNKNOWN_FLIGHT_LIMIT;
+    }
+
+    /**
+     * 门控关闭时重读一次底层队列（队列可能在等待期间已经排空）。
+     * 读到已知值就恢复单片在途计数；仍未知则保持关闭，让调用方放回队列等下一轮。
+     */
+    private void refreshQueueState() {
+        long q;
+        try { q = sink.queuedBytes(); } catch (Throwable t) { q = -1; }
+        if (q >= 0) {
+            unknownFlights = 0;
+            lastQueuedBytes = q;
+        } else {
+            unknownQueueEpisodes++;
+        }
+    }
+
+    /**
+     * 等底层队列降到低水位。等待期间 P0/P1 一到就立刻返回（外层先发控制消息）。
+     * v10：底层状态未知（-1）不再视为已排空 —— 保守地只允许单片在途，
+     * 持续未知则暂停视频投递；200ms 超时后若底层仍高于高水位，调用方
+     * 必须把视频任务放回队列而不是继续硬塞（见 {@link #videoGateOpen()}）。
      */
     private void waitForDrain() {
         long deadline = System.currentTimeMillis() + DRAIN_WAIT_MAX_MS;
+        boolean countedUnknown = false;
         while (running && System.currentTimeMillis() < deadline) {
             synchronized (lock) {
                 if (hasControlOrAudioLocked()) return;
             }
             long q;
-            try { q = sink.queuedBytes(); } catch (Throwable t) { return; }
-            if (q < 0 || q <= LOW_WATERMARK_BYTES) return;
+            try { q = sink.queuedBytes(); } catch (Throwable t) { q = -1; }
+            if (q < 0) {
+                // 未知不是排空：记一次未知事件，短暂等待看能否读到已知值；
+                // 持续未知时由 videoGateOpen() 的单片在途限制挡住下一片。
+                if (!countedUnknown) {
+                    unknownQueueEpisodes++;
+                    countedUnknown = true;
+                }
+                try { Thread.sleep(10); } catch (InterruptedException e) { return; }
+                continue;
+            }
+            unknownFlights = 0;
+            lastQueuedBytes = q;
+            if (q <= LOW_WATERMARK_BYTES) return;
             try { Thread.sleep(5); } catch (InterruptedException e) { return; }
         }
+        // 超时：最后再读一次 —— 仍高于高水位就由 videoGateOpen 挡住下一片，
+        // 而不是无条件继续发。
+        try {
+            long q = sink.queuedBytes();
+            if (q >= 0) {
+                unknownFlights = 0;
+                lastQueuedBytes = q;
+            } else if (!countedUnknown) {
+                unknownQueueEpisodes++;
+            }
+        } catch (Throwable ignored) {}
     }
 
     public long waitingBytes() {
         synchronized (lock) { return waitingBytes; }
+    }
+
+    public long p0Bytes() {
+        synchronized (lock) { return p0Bytes; }
+    }
+
+    public int p0Size() {
+        synchronized (lock) { return p0.size(); }
     }
 
     public long sentControlCount() { return sentControl; }
@@ -302,4 +618,58 @@ public final class EgressScheduler {
     public long sentVideoBytes() { return sentVideoBytes; }
     public long droppedVideoTaskCount() { return droppedVideoTasks; }
     public long failedSendCount() { return failedSends; }
+    public long coalescedMoveCount() { return coalescedMoves; }
+    public long droppedMoveCount() { return droppedMoves; }
+    public long droppedControlCount() { return droppedControl; }
+    public long mergedPingCount() { return mergedPings; }
+    public long droppedNotConnectedCount() { return droppedNotConnected; }
+    public long unknownQueueEpisodeCount() { return unknownQueueEpisodes; }
+    public long lastControlWaitMs() { return lastP0WaitMs; }
+    public long maxControlWaitMs() { return maxP0WaitMs; }
+
+    private static long percentileOf(ArrayDeque<Long> q, double p) {
+        if (q.isEmpty()) return -1;
+        ArrayList<Long> sorted = new ArrayList<>(q);
+        java.util.Collections.sort(sorted);
+        int idx = (int) Math.ceil(p / 100.0 * sorted.size()) - 1;
+        if (idx < 0) idx = 0;
+        if (idx >= sorted.size()) idx = sorted.size() - 1;
+        return sorted.get(idx);
+    }
+
+    public long p50ControlWaitMs() {
+        synchronized (lock) { return percentileOf(p0Waits, 50); }
+    }
+
+    public long p95ControlWaitMs() {
+        synchronized (lock) { return percentileOf(p0Waits, 95); }
+    }
+
+    /** 从控制消息文本里解析触控类型（只做轻量子串匹配，不做完整 JSON 解析）。 */
+    static int touchKindOf(String s) {
+        if (s == null || !s.contains("touch")) return TOUCH_NONE;
+        if (s.contains("touchDown")) return TOUCH_DOWN;
+        if (s.contains("touchMove")) return TOUCH_MOVE;
+        if (s.contains("touchUp")) return TOUCH_UP;
+        if (s.contains("touchCancel")) return TOUCH_CANCEL;
+        return TOUCH_NONE;
+    }
+
+    /** 从控制消息文本里解析 gestureId（找不到返回 null）。 */
+    static String gestureIdOf(String s) {
+        if (s == null) return null;
+        int i = s.indexOf("\"gestureId\"");
+        if (i < 0) return null;
+        int colon = s.indexOf(':', i);
+        if (colon < 0) return null;
+        int q1 = s.indexOf('"', colon);
+        if (q1 < 0) return null;
+        int q2 = s.indexOf('"', q1 + 1);
+        if (q2 < 0) return null;
+        return s.substring(q1 + 1, q2);
+    }
+
+    static boolean isPingOrPong(String s) {
+        return s != null && (s.contains("\"ping\"") || s.contains("\"pong\""));
+    }
 }

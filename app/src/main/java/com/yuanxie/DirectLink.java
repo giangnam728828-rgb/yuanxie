@@ -76,14 +76,22 @@ public class DirectLink {
         final boolean video;
         /** G3：控制消息最高优先级，视频分片最低。 */
         final int priority;
+        /** v10：触控文本才有（合并 MOVE / 保护 DOWN/UP/CANCEL 时用）。 */
+        final int touchKind;
+        final String gestureId;
         Item(byte[] data, boolean video) {
-            this(data, video, video ? PRIO_VIDEO : PRIO_CONTROL);
+            this(data, video, video ? PRIO_VIDEO : PRIO_CONTROL, EgressScheduler.TOUCH_NONE, null);
         }
         Item(byte[] data, boolean video, int priority) {
+            this(data, video, priority, EgressScheduler.TOUCH_NONE, null);
+        }
+        Item(byte[] data, boolean video, int priority, int touchKind, String gestureId) {
             this.data = data;
             this.enqueuedAtMs = System.currentTimeMillis();
             this.video = video;
             this.priority = priority;
+            this.touchKind = touchKind;
+            this.gestureId = gestureId;
         }
     }
 
@@ -111,6 +119,17 @@ public class DirectLink {
     private final AtomicLong queuedWaitTotalMs = new AtomicLong();
     private final AtomicLong queuedWaitSamples = new AtomicLong();
     private final AtomicBoolean notified = new AtomicBoolean(false);
+    /** v10 P2-3：与中继调度器一致的触控语义 —— 每个手势只保留最新一个待发 MOVE。 */
+    private final java.util.Map<String, Item> pendingMoves = new java.util.HashMap<>();
+    private long controlItems;
+    private long controlBytes;
+    private final AtomicLong coalescedMoves = new AtomicLong();
+    private final AtomicLong droppedMoves = new AtomicLong();
+    private final AtomicLong droppedControl = new AtomicLong();
+    private final AtomicLong droppedNotConnected = new AtomicLong();
+    /** v10：控制队列硬上限（与 EgressScheduler 的 P0 上限一致）。 */
+    static final int MAX_CONTROL_ITEMS = 64;
+    static final long MAX_CONTROL_BYTES = 64 * 1024;
 
     public DirectLink(boolean host, String addr, int port, String code, Callback cb) {
         this.host = host;
@@ -284,6 +303,17 @@ public class DirectLink {
                     }
                     break;
                 }
+                synchronized (gate) {
+                    if (!item.video) {
+                        controlItems--;
+                        controlBytes -= item.data.length;
+                        if (controlItems < 0) controlItems = 0;
+                        if (controlBytes < 0) controlBytes = 0;
+                    }
+                    if (item.touchKind == EgressScheduler.TOUCH_MOVE && item.gestureId != null) {
+                        pendingMoves.remove(item.gestureId, item);
+                    }
+                }
                 long wait = System.currentTimeMillis() - item.enqueuedAtMs;
                 if (wait > 0) {
                     queuedWaitTotalMs.addAndGet(wait);
@@ -347,9 +377,42 @@ public class DirectLink {
     private boolean writeRaw(int type, byte[] payload, int priority) {
         int n = payload == null ? 0 : payload.length;
         int total = 5 + n;
+        // v10 P2-3：文本消息先解析触控类型（锁外做，不占 gate）。
+        int touchKind = EgressScheduler.TOUCH_NONE;
+        String gestureId = null;
+        String text = null;
+        if (type == T_TEXT && payload != null) {
+            text = new String(payload, StandardCharsets.UTF_8);
+            touchKind = EgressScheduler.touchKindOf(text);
+            if (touchKind != EgressScheduler.TOUCH_NONE) {
+                gestureId = EgressScheduler.gestureIdOf(text);
+            }
+        }
         byte[] pkt;
         synchronized (gate) {
-            if (!running || out == null) return false;
+            if (!running || out == null) {
+                if (type == T_TEXT) droppedNotConnected.incrementAndGet();
+                return false;
+            }
+            if (type == T_TEXT && touchKind != EgressScheduler.TOUCH_NONE) {
+                if (touchKind == EgressScheduler.TOUCH_MOVE && gestureId != null) {
+                    // 同一手势已有待发 MOVE：原地替换为最新坐标，旧坐标作废。
+                    Item old = pendingMoves.get(gestureId);
+                    if (old != null && queue.remove(old)) {
+                        queued.addAndGet(-old.data.length);
+                        controlItems--;
+                        controlBytes -= old.data.length;
+                        coalescedMoves.incrementAndGet();
+                    }
+                } else {
+                    // DOWN/UP/CANCEL：同手势尚未发出的 MOVE 已无意义，先清掉。
+                    dropPendingMoveLocked(gestureId, true);
+                }
+            }
+            if (type == T_TEXT && !ensureControlCapacityLocked(total, touchKind)) {
+                droppedControl.incrementAndGet();
+                return false;
+            }
             // 容量检查和字节预留必须和入队在同一把锁里完成：
             // 否则两条线程同时通过检查，队列就会超出上限。
             if (!reserve(total)) {
@@ -363,13 +426,81 @@ public class DirectLink {
             pkt[3] = (byte) (n >>> 8);
             pkt[4] = (byte) n;
             if (n > 0) System.arraycopy(payload, 0, pkt, 5, n);
-            if (!queue.offer(new Item(pkt, type == T_BIN, priority))) {
+            Item item = new Item(pkt, type == T_BIN, priority, touchKind, gestureId);
+            if (!queue.offer(item)) {
                 queued.addAndGet(-total);
                 rejectedBytes.addAndGet(total);
                 return false;
             }
+            if (type == T_TEXT) {
+                controlItems++;
+                controlBytes += total;
+                if (touchKind == EgressScheduler.TOUCH_MOVE && gestureId != null) {
+                    pendingMoves.put(gestureId, item);
+                }
+            }
         }
         return true;
+    }
+
+    /** 丢弃某手势尚未发出的 MOVE（调用方必须持有 gate 锁）。 */
+    private void dropPendingMoveLocked(String gid, boolean count) {
+        if (gid == null) return;
+        Item old = pendingMoves.remove(gid);
+        if (old != null && queue.remove(old)) {
+            queued.addAndGet(-old.data.length);
+            controlItems--;
+            controlBytes -= old.data.length;
+            if (count) droppedMoves.incrementAndGet();
+        }
+    }
+
+    /**
+     * 控制队列硬上限（调用方必须持有 gate 锁）：超限时先丢最旧的 MOVE，
+     * 再丢最旧的 ping/pong；DOWN/UP/CANCEL 绝不丢；新到的非关键消息
+     * 超限则返回 false（由调用方丢弃新消息并计数）。
+     */
+    private boolean ensureControlCapacityLocked(int incomingBytes, int touchKind) {
+        while (controlItems >= MAX_CONTROL_ITEMS || controlBytes + incomingBytes > MAX_CONTROL_BYTES) {
+            Item victim = null;
+            for (Item it : queue) {
+                if (!it.video && it.touchKind == EgressScheduler.TOUCH_MOVE) { victim = it; break; }
+            }
+            if (victim == null) {
+                // 文本消息都带原始 JSON 文本吗？Item 只存了包体，这里用包体判断 ping。
+                for (Item it : queue) {
+                    if (!it.video && it.touchKind == EgressScheduler.TOUCH_NONE && isPingPacket(it.data)) {
+                        victim = it;
+                        break;
+                    }
+                }
+            }
+            if (victim == null) {
+                if (touchKind == EgressScheduler.TOUCH_NONE) return false;
+                return true; // 只剩不可丢的转换事件：新到的转换事件直接收下
+            }
+            if (queue.remove(victim)) {
+                queued.addAndGet(-victim.data.length);
+                controlItems--;
+                controlBytes -= victim.data.length;
+                if (victim.touchKind == EgressScheduler.TOUCH_MOVE && victim.gestureId != null) {
+                    pendingMoves.remove(victim.gestureId);
+                    droppedMoves.incrementAndGet();
+                } else {
+                    droppedControl.incrementAndGet();
+                }
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** 文本包体是否 ping/pong（包体 = 5 字节头 + JSON 文本）。 */
+    private static boolean isPingPacket(byte[] pkt) {
+        if (pkt == null || pkt.length <= 5) return false;
+        String s = new String(pkt, 5, pkt.length - 5, StandardCharsets.UTF_8);
+        return EgressScheduler.isPingOrPong(s);
     }
 
     private boolean reserve(int total) {
@@ -401,6 +532,18 @@ public class DirectLink {
 
     public long rejectedBytes() {
         return rejectedBytes.get();
+    }
+
+    /** v10 P2-3：与中继调度器一致的触控合并/丢弃计数，供诊断核对直连语义。 */
+    public long coalescedMoveCount() { return coalescedMoves.get(); }
+    public long droppedMoveCount() { return droppedMoves.get(); }
+    public long droppedControlCount() { return droppedControl.get(); }
+    public long droppedNotConnectedCount() { return droppedNotConnected.get(); }
+    public long controlQueueItems() {
+        synchronized (gate) { return controlItems; }
+    }
+    public long controlQueueBytes() {
+        synchronized (gate) { return controlBytes; }
     }
 
     /** 断开/换连接时被清掉的字节，其中视频部分单独统计。 */
@@ -449,6 +592,10 @@ public class DirectLink {
             opened = false;
             old = queue;
             queue = new LinkedBlockingQueue<>();
+            // v10：连接已换，旧队列里的控制状态全部作废（待发触控不重放）。
+            pendingMoves.clear();
+            controlItems = 0;
+            controlBytes = 0;
         }
         try { if (s != null) s.close(); } catch (Throwable ignored) {}
         // 只清掉还在等待的包，并把它们的字节从 queued 里扣掉；
