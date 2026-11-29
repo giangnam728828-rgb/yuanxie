@@ -52,4 +52,62 @@ public class TouchAckTrackerTest {
         assertTrue("p95 应 >= p50", t.p95Ms() >= t.p50Ms());
         assertTrue("p95 应捕捉到慢样本", t.p95Ms() >= 50);
     }
+
+    /** v10 P0-1：RECEIVED 不能删记录，后面的 ACCEPTED/COMPLETED 必须还能算 RTT。 */
+    @Test public void receivedDoesNotRemoveRecord() throws Exception {
+        TouchAckTracker t = new TouchAckTracker();
+        t.noteSent("g1", 0);
+        Thread.sleep(10);
+        long rRecv = t.recordAck("g1", 0, TouchAckTracker.STAGE_RECEIVED);
+        assertTrue("RECEIVED 应算出 RTT", rRecv >= 10);
+        Thread.sleep(10);
+        long rAcc = t.recordAck("g1", 0, TouchAckTracker.STAGE_ACCEPTED);
+        assertTrue("ACCEPTED 必须还能算 RTT（不能因 RECEIVED 已删记录而返回 -1），实际 " + rAcc,
+                rAcc >= 20);
+        Thread.sleep(10);
+        long rComp = t.recordAck("g1", 0, TouchAckTracker.STAGE_COMPLETED);
+        assertTrue("COMPLETED 必须还能算 RTT，实际 " + rComp, rComp >= 30);
+        assertTrue("完成 RTT 应 >= 接收 RTT", rComp >= rRecv);
+        assertEquals(1, t.completedCount());
+        // 终态之后记录已删，再来的确认找不到记录。
+        assertEquals(-1, t.recordAck("g1", 0, TouchAckTracker.STAGE_COMPLETED));
+        assertEquals(0, t.pendingCount());
+    }
+
+    /** v10 P0-1：各阶段分别有 p50/p95，且完成 RTT 晚于接收 RTT。 */
+    @Test public void perStagePercentilesAreSeparate() throws Exception {
+        TouchAckTracker t = new TouchAckTracker();
+        for (int i = 0; i < 3; i++) {
+            t.noteSent("g" + i, i);
+            Thread.sleep(5);
+            t.recordAck("g" + i, i, TouchAckTracker.STAGE_RECEIVED);
+            Thread.sleep(5);
+            t.recordAck("g" + i, i, TouchAckTracker.STAGE_ACCEPTED);
+            Thread.sleep(5);
+            t.recordAck("g" + i, i, TouchAckTracker.STAGE_COMPLETED);
+        }
+        assertTrue(t.p50ReceivedMs() >= 0);
+        assertTrue(t.p50AcceptedMs() >= 0);
+        assertTrue(t.p50CompletedMs() >= 0);
+        assertTrue("完成 p50 应 >= 接收 p50",
+                t.p50CompletedMs() >= t.p50ReceivedMs());
+        assertEquals(3, t.completedCount());
+        assertEquals(3, t.acceptedCount());
+    }
+
+    /** v10 P0-1：REJECTED 是终态，带原因删除记录；超时/超限记录单独计数。 */
+    @Test public void rejectedIsTerminalAndPendingCapEvictsOldest() {
+        TouchAckTracker t = new TouchAckTracker();
+        t.noteSent("g1", 0);
+        long rtt = t.recordAck("g1", 0, TouchAckTracker.STAGE_REJECTED, "dispatch failed");
+        assertTrue(rtt >= 0);
+        assertEquals(1, t.rejectedCount());
+        assertEquals(0, t.pendingCount());
+        // 塞满 200 条未完成记录后再加一条：最旧的被清理，超时计数 +1。
+        for (int i = 0; i < 200; i++) t.noteSent("fill" + i, i);
+        assertEquals(200, t.pendingCount());
+        t.noteSent("overflow", 0);
+        assertEquals(200, t.pendingCount());
+        assertEquals(1, t.timeoutCount());
+    }
 }
