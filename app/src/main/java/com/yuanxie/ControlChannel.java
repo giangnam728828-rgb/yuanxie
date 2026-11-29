@@ -234,14 +234,16 @@ public final class ControlChannel {
     /** 一行诊断：RTT、底层待发、调度等待、回退次数、Worker 版本。 */
     public String detailLine() {
         synchronized (lock) {
+            long qb = queuedBytesLocked();
             StringBuilder sb = new StringBuilder();
             sb.append(usableLocked(clock.getAsLong()) ? "CONTROL" : "LEGACY")
               .append(" · RTT ").append(fmt(lastRttMs))
               .append("（p50 ").append(fmt(percentileOf(rtts, 50)))
               .append("/p95 ").append(fmt(percentileOf(rtts, 95))).append("）")
-              .append(" · 底层待发 ").append(queuedBytesLocked()).append("B")
+              .append(" · 底层待发 ").append(qb >= 0 ? qb + "B" : "未知")
               .append(" · 调度等 ").append(fmt(percentileOf(sendWaits, 50)))
-              .append("（p95 ").append(fmt(percentileOf(sendWaits, 95))).append("）")
+              .append("（p95 ").append(fmt(percentileOf(sendWaits, 95)))
+              .append("/最大 ").append(fmt(maxSendWaitMs)).append("）")
               .append(" · 已发 ").append(sendCount)
               .append(" · 失败 ").append(sendFailCount)
               .append(" · 回退 ").append(fallbackCount)
