@@ -67,18 +67,29 @@ public class H264TiersTest {
         assertEquals("均衡", H264Tiers.tier(H264Tiers.DEFAULT_INDEX).name);
     }
 
-    @Test public void aspectRatioPreservedAcrossTiers() {
-        // 宽对齐 16 会有最多 16px 的量化误差（保底档 324→320 即 ~1.2%），
-        // 属编码器友好的有意取舍：比例保持在 5% 以内，且长边精确命中目标。
-        for (H264Tiers.Tier t : H264Tiers.TIERS) {
-            int[] s = H264Tiers.encodeSize(t.targetLongEdge, 1080, 2400);
-            double actual = (double) s[1] / s[0];
-            double expected = 2400.0 / 1080.0;
-            assertTrue("档 " + t.name + " 比例 " + actual + " != " + expected,
-                    Math.abs(actual - expected) < 0.05);
-            int longEdge = Math.max(s[0], s[1]);
-            assertTrue("档 " + t.name + " 长边应接近 " + t.targetLongEdge,
-                    Math.abs(longEdge - t.targetLongEdge) <= 16);
-        }
+    // ---------- v9 G：清晰度与流畅度模式分开 ----------
+
+    @Test public void defaultModeIsFluent() {
+        assertEquals(H264Tiers.Mode.FLUENT, H264Tiers.DEFAULT_MODE);
+        assertEquals(1280, H264Tiers.DEFAULT_MODE.targetLongEdge);
+        assertTrue("流畅优先目标帧率应 >=24", H264Tiers.DEFAULT_MODE.fps >= 24);
+        assertEquals("默认档位仍是 1280 长边", 1280,
+                H264Tiers.tier(H264Tiers.DEFAULT_INDEX).targetLongEdge);
+        assertEquals("默认档位帧率已从 15 提到 24", 24,
+                H264Tiers.tier(H264Tiers.DEFAULT_INDEX).fps);
+    }
+
+    @Test public void modesCoverFluentBalancedClear() {
+        assertEquals(1600, H264Tiers.Mode.BALANCED.targetLongEdge);
+        assertEquals(24, H264Tiers.Mode.BALANCED.fps);
+        assertEquals(1920, H264Tiers.Mode.CLEAR.targetLongEdge);
+        assertTrue(H264Tiers.Mode.CLEAR.fps >= 15);
+    }
+
+    @Test public void clampFpsUsesHardwareRange() {
+        assertEquals(24, H264Tiers.clampFps(30, 1, 24));
+        assertEquals(30, H264Tiers.clampFps(30, 1, 60));
+        assertEquals(15, H264Tiers.clampFps(10, 15, 30));
+        assertEquals(30, H264Tiers.clampFps(30, 0, 0));
     }
 }

@@ -70,4 +70,35 @@ public class TouchGateTest {
                 g.accept("touchDown", "g1", -1));
         assertTrue(g.accept("touchMove", "g1", -1));
     }
+
+    // ---------- v9 F3：旧手势的 UP/CANCEL 不能结束新手势 ----------
+
+    @Test public void staleCancelCannotEndNewGesture() {
+        TouchGate g = new TouchGate();
+        assertTrue(g.accept("touchDown", "g1", 0));
+        assertTrue(g.accept("touchDown", "g2", 0));   // 新手势抢占
+        assertFalse("旧手势的迟到 CANCEL 必须拒绝，不能掐断新手势",
+                g.accept("touchCancel", "g1", 3));
+        assertTrue("新手势的 MOVE 必须还能继续", g.accept("touchMove", "g2", 1));
+        assertTrue(g.accept("touchCancel", "g2", 2));
+    }
+
+    @Test public void staleUpCannotEndNewGesture() {
+        TouchGate g = new TouchGate();
+        g.accept("touchDown", "g1", 0);
+        g.accept("touchDown", "g2", 0);
+        assertFalse("旧手势的迟到 UP 必须拒绝", g.accept("touchUp", "g1", 5));
+        assertTrue(g.accept("touchMove", "g2", 1));
+    }
+
+    @Test public void upClearsGestureSoLateMovesAreIgnored() {
+        TouchGate g = new TouchGate();
+        g.accept("touchDown", "g1", 0);
+        assertTrue(g.accept("touchUp", "g1", 1));
+        assertFalse("手势结束后同 id 的迟到 MOVE 必须忽略",
+                g.accept("touchMove", "g1", 2));
+        assertFalse("手势结束后重复 UP 也不再接受",
+                g.accept("touchUp", "g1", 1));
+        assertTrue("新的 DOWN 可以重用同一 id", g.accept("touchDown", "g1", 0));
+    }
 }

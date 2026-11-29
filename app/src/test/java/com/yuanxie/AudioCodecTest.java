@@ -134,24 +134,37 @@ public class AudioCodecTest {
 
     // ---------- 分片大小自适应 ----------
 
-    @Test public void chunkStartsAt8kAndGrowsSlowly() {
+    @Test public void chunkStartsAt2kAndGrowsByRate() {
+        // v9 C：初始 2KB；放大按实测速率定，不再是「健康 5 拍就翻倍到 32KB」。
+        ChunkSizePolicy.growCooldownMs = 0;
         ChunkSizePolicy p = new ChunkSizePolicy();
         p.setPeerMax(32 * 1024);
         assertEquals(ChunkSizePolicy.START_CHUNK, p.chunkSize());
-        for (int i = 0; i < 4; i++) assertFalse("放大需要连续健康", p.evaluate(false));
-        assertTrue("第 5 拍健康放大", p.evaluate(false));
-        assertEquals(16 * 1024, p.chunkSize());
+        assertEquals(2 * 1024, p.chunkSize());
+        assertFalse("速率未知时不放大", p.evaluate(false));
+        p.setMeasuredBytesPerSec(2 * 1024 * 1024);
+        assertTrue("快速链路放大一档", p.evaluate(2 * 1024 * 1024, false));
+        assertEquals(4 * 1024, p.chunkSize());
+        assertTrue(p.evaluate(2 * 1024 * 1024, false));
+        assertEquals(8 * 1024, p.chunkSize());
+        ChunkSizePolicy.growCooldownMs = 2000;
     }
 
     @Test public void chunkShrinksImmediatelyOnTrouble() {
+        ChunkSizePolicy.growCooldownMs = 0;
         ChunkSizePolicy p = new ChunkSizePolicy();
         p.setPeerMax(32 * 1024);
+        p.setMeasuredBytesPerSec(2 * 1024 * 1024);
+        p.evaluate(2 * 1024 * 1024, false);
+        p.evaluate(2 * 1024 * 1024, false);
+        assertEquals(8 * 1024, p.chunkSize());
         assertTrue("出现网络问题立刻回落", p.evaluate(true));
         assertEquals(4 * 1024, p.chunkSize());
         p.evaluate(true);
         assertEquals(2 * 1024, p.chunkSize());
         p.evaluate(true);
         assertEquals("不能低于下限", ChunkSizePolicy.MIN_CHUNK, p.chunkSize());
+        ChunkSizePolicy.growCooldownMs = 2000;
     }
 
     @Test public void chunkNeverExceedsPeerMaximum() {
