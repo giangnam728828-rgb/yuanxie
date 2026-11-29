@@ -96,16 +96,14 @@ public class ShareService extends Service {
 
     /**
      * 画质分档：从清楚到省流量。
-     * 网络好的时候用高清，卡了就自动往下退，不用手动调。
+     * v8（C3）：JPEG 独立画质策略 —— 默认长边 1280、质量 75 起步；
+     * 动态降质单次最多 8 点；网络拥塞优先限制发送频率，长边最后才动，
+     * 且长边低于 720 时不再当作「清晰画面」。
      */
-    private static final int[] QUALITY_LONG   = { 1080, 810, 720, 540, 432 };
-    private static final int[] QUALITY_JPEG   = {   70,  60,  55,  45,  35 };
-    /**
-     * 画面在动的时候用的质量下限。
-     * 快速滚动/放动画时人眼顾不上细节，把质量压下来换帧率，观感反而更顺。
-     * 静止画面（看字、看文档）仍然用满质量，所以不会糊。
-     */
-    private static final int MOTION_JPEG_MIN  = 42;
+    private static final int[] QUALITY_LONG   = { 1280, 1080, 960, 810, 720 };
+    private static final int[] QUALITY_JPEG   = {   75,   65,  58,  55,  52 };
+    /** 动态画面降质下限：保文字可读。 */
+    private static final int MOTION_JPEG_MIN  = H264Tiers.JPEG_QUALITY_FLOOR;
 
     /** 自适应帧率区间：网络好时快，差了自动降。 */
     private static final long MIN_INTERVAL_MS = 42;     // 最快约 24 帧/秒，观感更顺
@@ -199,7 +197,9 @@ public class ShareService extends Service {
             sb.append(" · ").append(encW).append("x").append(encH)
               .append(" ").append(encFps).append("fps")
               .append(" 目标").append(encBitrate / 1000).append("kbps")
-              .append(" 档").append(h264Tier);
+              .append(" 档").append(H264Tiers.tier(h264Tier).name)
+              .append(" 长边").append(H264Tiers.tier(h264Tier).targetLongEdge)
+              .append(" 代次").append(streamGeneration);
             if (snd != null) {
                 sb.append(" · 实发").append(snd.instantBps() * 8 / 1024).append("kbps")
                   .append(" · 队列").append(snd.queuedBytes() / 1024).append("KB")
@@ -259,14 +259,9 @@ public class ShareService extends Service {
     /** 累计发出去的画面帧数，用来判断画面到底有没有在传 */
     private volatile long framesSent = 0;
     /**
-     * 起步画质档位。0 最清楚（1080p）。
-     *
-     * 为什么默认从 2（720p）起步：大陆手机上行 + 跨境中继链路带宽有限，
-     * 一上来就 1080p/质量70，单帧动辄 150~200KB，头几帧就把发送队列堵死，
-     * 用户看到的就是「刚连上时狂卡、要等好一会才顺」。从 720p 起步，
-     * 单帧小得多、传得快，观感立刻跟手；链路好时 upgrade() 会再慢慢升回 1080p。
+     * 起步画质档位。0 = 1280 长边最清楚（C3：JPEG 默认长边 1280、质量 75）。
      */
-    private static final int START_QUALITY_LEVEL = 2;
+    private static final int START_QUALITY_LEVEL = 0;
     private volatile int qualityLevel = START_QUALITY_LEVEL;
     /** 需要按新画质重建虚拟屏幕（由抓帧循环执行，避免并发抢资源） */
     private volatile boolean needRebuild = false;
@@ -296,18 +291,20 @@ public class ShareService extends Service {
             new java.util.concurrent.atomic.AtomicInteger(0);
     /** 最近一次编码目标的参数（重建编码器时复用） */
     private volatile int encW, encH, encFps = 15, encBitrate = 1500 * 1000;
-    /** H.264 自适应档位：{长边, 帧率, 目标码率 kbps}，从清楚到省流量 */
-    private static final int[][] H264_TIERS = {
-            {1080, 20, 4000},   // 0 高清
-            { 720, 20, 2600},   // 1
-            { 720, 15, 1600},   // 2 默认
-            { 540, 15, 1100},   // 3
-            { 480, 12,  800},   // 4 保底（再低就看不清字了）
-    };
-    private volatile int h264Tier = 2;
+    /** 编码器挂到 VirtualDisplay 时用的密度（由档位长边换算） */
+    private volatile int encDpi = 0;
+    /** H.264 自适应档位索引（H264Tiers.java，默认「均衡」1280 长边）。 */
+    private volatile int h264Tier = H264Tiers.DEFAULT_INDEX;
     /** 同一档内的码率微调系数（1.0 → 0.6），先动它，不动帧率和分辨率 */
     private volatile double h264BitrateFactor = 1.0;
     private volatile long lastTierChangeAt = 0;
+
+    // ================= D：编码流代次 =================
+    // 每次真正的编码流重建（分辨率变化 / 编码器更换 / H.264 重新初始化）
+    // 都递增 streamGeneration；双方靠它区分新旧码流，旧代次的迟到帧一律拒绝。
+    private volatile long streamGeneration = 1;
+    /** 新代次配置已发出但尚未确认对端收到（用于确保 CSD 不早于 videoMode 处理）。 */
+    private volatile boolean newGenerationConfigPending = false;
 
     /** 编码器重建次数、关键帧等待次数、H.264 帧数、缩图次数 */
     public volatile long statEncoderRebuild = 0;
@@ -1159,10 +1156,11 @@ public class ShareService extends Service {
                     if (bmp != null && !sendable) statSkip++;
                     if (sendable) {
                         int q = qualityJpeg();
-                        // 画面快速移动时降一点质量换帧率，静止看字时仍然是满质量
+                        // 画面快速移动时降一点质量换帧率，静止看字时仍然是满质量。
+                        // C3：动态画面一次最多降 8 个质量点（旧版直接 -20，文字瞬间发虚）。
                         int d = lastDiffBits;
-                        if (d > 20)      q = Math.max(MOTION_JPEG_MIN, q - 20);
-                        else if (d > 8)  q = Math.max(MOTION_JPEG_MIN + 6, q - 8);
+                        if (d > 20)      q = Math.max(MOTION_JPEG_MIN, q - H264Tiers.JPEG_MOTION_DROP_MAX);
+                        else if (d > 8)  q = Math.max(MOTION_JPEG_MIN, q - 4);
 
                         byte[] jpg = encodeBounded(bmp, q);
                         if (jpg != null) {
@@ -1587,19 +1585,10 @@ public class ShareService extends Service {
 
     private void enableH264OnMain() {
         if (h264Mode || vd == null || !alive.get() || projection == null) return;
-        int[] tier = H264_TIERS[Math.min(h264Tier, H264_TIERS.length - 1)];
-        DisplayMetrics dm = new DisplayMetrics();
-        WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-        wm.getDefaultDisplay().getRealMetrics(dm);
-        realW = dm.widthPixels;
-        realH = dm.heightPixels;
-        int longSide = Math.max(1, Math.max(dm.widthPixels, dm.heightPixels));
-        double scale = (double) tier[0] / longSide;
-        encW = Math.max(16, (int) (dm.widthPixels * scale) & ~15);
-        encH = Math.max(16, (int) (dm.heightPixels * scale) & ~1);
-        encFps = tier[1];
-        encBitrate = (int) (tier[2] * 1000 * h264BitrateFactor);
-
+        applyTierSize();
+        // D2：新编码流 = 新代次。videoMode（含，代次）→ CSD → IDR 的顺序由下面的调用保证：
+        // 先 sendVideoMode，再由编码器回调发配置和关键帧。
+        streamGeneration++;
         VideoEncoder enc = VideoEncoder.create(encW, encH, encFps, encBitrate, encoderSink());
         if (enc == null) {
             // 没有可用的硬件编码器：继续走 JPEG，绝不把这种情况当启动失败
@@ -1613,8 +1602,7 @@ public class ShareService extends Service {
         waitingKeyframe = true;
         lastCsd = null;
         if (sender != null) sender.resetSync("h264 enable");
-        applyDisplay(encW, encH,
-                Math.max(1, (int) (dm.densityDpi * scale)), encoderSurface);
+        applyDisplay(encW, encH, encDpi, encoderSurface);
         // JPEG 的 ImageReader 这时已经不再被 VirtualDisplay 使用，可以关掉省内存
         ImageReader old = reader;
         reader = null;
@@ -1624,12 +1612,31 @@ public class ShareService extends Service {
             sender.setH264(true);
             sender.setTargetBytesPerSec(encBitrate / 8);
         }
+        // 代次和模式先到，CSD/IDR 随编码器输出到达（顺序天然正确）
         sendVideoMode();
         android.util.Log.i("yuanxie", "切到 H.264：" + enc.codecName()
                 + (enc.isHardwareAccelerated() ? "（硬件加速）" : "（非硬件，当前模式应回退 JPEG）")
                 + " " + encW + "x" + encH
                 + " " + encFps + "fps " + (encBitrate / 1000) + "kbps"
+                + " 代次" + streamGeneration
                 + (enc.acceptedParams().isEmpty() ? "" : " [" + enc.acceptedParams() + "]"));
+    }
+
+    /** 按当前 H.264 档位计算编码尺寸/帧率/码率/密度（保持原始宽高比，宽对齐 16）。 */
+    private void applyTierSize() {
+        H264Tiers.Tier t = H264Tiers.tier(h264Tier);
+        DisplayMetrics dm = new DisplayMetrics();
+        WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+        wm.getDefaultDisplay().getRealMetrics(dm);
+        realW = dm.widthPixels;
+        realH = dm.heightPixels;
+        int[] size = H264Tiers.encodeSize(t.targetLongEdge, realW, realH);
+        encW = size[0];
+        encH = size[1];
+        encFps = t.fps;
+        encBitrate = (int) (t.bitrateKbps * 1000 * h264BitrateFactor);
+        encDpi = Math.max(1, (int) (dm.densityDpi * (double) t.targetLongEdge
+                / Math.max(1, Math.max(dm.widthPixels, dm.heightPixels))));
     }
 
     /** 编码器输出回调：配置包 → 先发；关键帧 → 从它开始恢复；普通帧 → 排队。 */
@@ -1735,6 +1742,10 @@ public class ShareService extends Service {
             o.put("h", realH);
             o.put("w2", encW);
             o.put("h2", encH);
+            // D2：模式包携带完整参数 + 代次。代次变化 = 解码器必须重建。
+            o.put("fps", h264Mode ? encFps : 0);
+            o.put("bitrate", h264Mode ? encBitrate : 0);
+            o.put("generation", streamGeneration);
             Signal a = out;
             Signal b = alt;
             if (a != null) a.sendTag("videoMode", o);
@@ -1776,19 +1787,9 @@ public class ShareService extends Service {
         VideoEncoder old = encoder;
         encoder = null;
 
-        int[] tier = H264_TIERS[Math.min(h264Tier, H264_TIERS.length - 1)];
-        DisplayMetrics dm = new DisplayMetrics();
-        WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-        wm.getDefaultDisplay().getRealMetrics(dm);
-        realW = dm.widthPixels;
-        realH = dm.heightPixels;
-        int longSide = Math.max(1, Math.max(dm.widthPixels, dm.heightPixels));
-        double scale = (double) tier[0] / longSide;
-        encW = Math.max(16, (int) (dm.widthPixels * scale) & ~15);
-        encH = Math.max(16, (int) (dm.heightPixels * scale) & ~1);
-        encFps = tier[1];
-        encBitrate = (int) (tier[2] * 1000 * h264BitrateFactor);
-
+        applyTierSize();
+        // D2：真正的编码流重建 = 新代次 videoMode 先发，CSD/IDR 随后
+        streamGeneration++;
         VideoEncoder enc = VideoEncoder.create(encW, encH, encFps, encBitrate, encoderSink());
         if (enc == null) {
             disableH264OnMain(why + "：编码器重建失败");
@@ -1800,15 +1801,17 @@ public class ShareService extends Service {
         waitingKeyframe = true;
         lastKeyframeRequestAt = 0;
         // 新 Surface 先挂上去，再停旧编码器，避免中间有一段时间没有画面源
-        applyDisplay(encW, encH, Math.max(1, (int) (dm.densityDpi * scale)), encoderSurface);
+        applyDisplay(encW, encH, encDpi, encoderSurface);
         if (old != null) { try { old.stop(); } catch (Throwable ignored) {} }
         if (sender != null) {
             sender.setH264(true);
             sender.setTargetBytesPerSec(encBitrate / 8);
         }
+        // 顺序：videoMode（新代次+尺寸）→ CSD（编码器 onConfig）→ IDR（requestKeyFrame 触发）
+        sendVideoMode();
         enc.requestKeyFrame();
         android.util.Log.i("yuanxie", "编码器重建（" + why + "）：" + encW + "x" + encH
-                + " " + encFps + "fps " + (encBitrate / 1000) + "kbps");
+                + " " + encFps + "fps " + (encBitrate / 1000) + "kbps 代次" + streamGeneration);
     }
 
     /** 停止视频链路（编码器 + 发送器）。可以重复调用。 */
@@ -1885,7 +1888,7 @@ public class ShareService extends Service {
             applyH264Bitrate();
             return;
         }
-        if (h264Tier < H264_TIERS.length - 1) {
+        if (h264Tier < H264Tiers.TIERS.length - 1) {
             h264Tier++;
             h264BitrateFactor = 1.0;
             lastTierChangeAt = System.currentTimeMillis();
@@ -1909,8 +1912,8 @@ public class ShareService extends Service {
     }
 
     private void applyH264Bitrate() {
-        int[] tier = H264_TIERS[Math.min(h264Tier, H264_TIERS.length - 1)];
-        encBitrate = (int) (tier[2] * 1000 * h264BitrateFactor);
+        H264Tiers.Tier t = H264Tiers.tier(h264Tier);
+        encBitrate = (int) (t.bitrateKbps * 1000 * h264BitrateFactor);
         VideoEncoder enc = encoder;
         if (enc != null) {
             // 能动态改就动态改，不改 MediaProjection、也不重建编码器
