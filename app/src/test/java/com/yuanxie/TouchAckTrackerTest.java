@@ -110,4 +110,59 @@ public class TouchAckTrackerTest {
         assertEquals(200, t.pendingCount());
         assertEquals(1, t.timeoutCount());
     }
+
+    // ---------------- v11 阶段 B ----------------
+
+    /** v11 B1：MOVE 在派发前被替换记 SUPERSEDED 并终结记录。 */
+    @Test public void supersededIsTerminalForMove() throws Exception {
+        TouchAckTracker t = new TouchAckTracker();
+        t.noteSent("g1", 5);
+        Thread.sleep(10);
+        long r = t.recordAck("g1", 5, TouchAckTracker.STAGE_SUPERSEDED, "replaced by newer move");
+        assertTrue(r >= 10);
+        assertEquals(1, t.supersededCount());
+        assertEquals(0, t.pendingCount());
+        assertEquals(-1, t.recordAck("g1", 5, TouchAckTracker.STAGE_SUPERSEDED));
+        assertTrue(t.p50SupersededMs() >= 0);
+    }
+
+    /** v11 B1：APPLIED（已进派发回调）不是终态；GESTURE_COMPLETED 才是。 */
+    @Test public void appliedIsNotTerminalUntilGestureCompleted() throws Exception {
+        TouchAckTracker t = new TouchAckTracker();
+        t.noteSent("g1", 3);
+        Thread.sleep(10);
+        assertTrue(t.recordAck("g1", 3, TouchAckTracker.STAGE_APPLIED) >= 10);
+        assertEquals(1, t.appliedCount());
+        assertEquals("APPLIED 不能删记录", 1, t.pendingCount());
+        Thread.sleep(10);
+        assertTrue(t.recordAck("g1", 3, TouchAckTracker.STAGE_GESTURE_COMPLETED) >= 20);
+        assertEquals(1, t.completedCount());
+        assertEquals(0, t.pendingCount());
+    }
+
+    /** v11 B2：同一个 segment 的终态确认重复到达只认一次。 */
+    @Test public void duplicateTerminalAckIsIgnored() throws Exception {
+        TouchAckTracker t = new TouchAckTracker();
+        t.noteSent("g1", 2);
+        Thread.sleep(10);
+        t.recordAck("g1", 2, TouchAckTracker.STAGE_REJECTED, "dispatch failed");
+        // 重复的 REJECTED：记录已删，直接返回 -1，不重复计数。
+        assertEquals(-1, t.recordAck("g1", 2, TouchAckTracker.STAGE_REJECTED, "again"));
+        assertEquals(1, t.rejectedCount());
+        t.noteSent("g2", 1);
+        Thread.sleep(10);
+        t.recordAck("g2", 1, TouchAckTracker.STAGE_COMPLETED);
+        assertEquals(-1, t.recordAck("g2", 1, TouchAckTracker.STAGE_GESTURE_COMPLETED));
+        assertEquals(1, t.completedCount());
+    }
+
+    /** v11 B1：旧名 COMPLETED 按 GESTURE_COMPLETED 处理，兼容升级期混用。 */
+    @Test public void legacyCompletedStageTreatedAsGestureCompleted() throws Exception {
+        TouchAckTracker t = new TouchAckTracker();
+        t.noteSent("g1", 0);
+        Thread.sleep(10);
+        t.recordAck("g1", 0, TouchAckTracker.STAGE_COMPLETED);
+        assertEquals(1, t.completedCount());
+        assertEquals(0, t.pendingCount());
+    }
 }

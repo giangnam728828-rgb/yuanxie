@@ -195,6 +195,8 @@ public class ControlService extends AccessibilityService {
     private int pendingSeq = -1;
     private String segmentGestureId = "";
     private int segmentSeq = -1;
+    /** v11 B1：最近一次被采样确认的 MOVE 序号（用于在派发前发 SUPERSEDED）。 */
+    private int lastSampledMoveSeq = -1;
     /** MOVE 采样确认计数（无序号的旧客户端用它节流）。 */
     private int moveAckCounter = 0;
 
@@ -223,6 +225,14 @@ public class ControlService extends AccessibilityService {
             new java.util.concurrent.atomic.AtomicLong();
     private static final java.util.concurrent.atomic.AtomicLong dispatchCancelledCb =
             new java.util.concurrent.atomic.AtomicLong();
+    /** v11 B：中间段派发成功（对应 APPLIED 确认）的计数。 */
+    private static final java.util.concurrent.atomic.AtomicLong touchApplied =
+            new java.util.concurrent.atomic.AtomicLong();
+    /** v11 B1：MOVE 在派发前被更新的 MOVE 替换（SUPERSEDED）的计数。 */
+    private static final java.util.concurrent.atomic.AtomicLong touchSuperseded =
+            new java.util.concurrent.atomic.AtomicLong();
+    /** v11 B2：段令牌 —— 防止旧段回调写新手势的 ACK。 */
+    private long dispatchToken = 0;
     private static final java.util.ArrayDeque<Long> dispatchMsSamples = new java.util.ArrayDeque<>();
     private static volatile long lastDispatchMs = -1;
     private static volatile long maxDispatchMs = -1;
@@ -233,6 +243,12 @@ public class ControlService extends AccessibilityService {
     public static long touchAcceptedCount() { return touchAccepted.get(); }
     public static long touchRejectedCount() { return touchRejected.get(); }
     public static long touchCompletedCount() { return touchCompleted.get(); }
+    /** v11 B：中间段派发成功（对应 APPLIED 确认）的累计次数。 */
+    public static long touchAppliedCount() { return touchApplied.get(); }
+    /** v11 B：被更新的 MOVE 替换（SUPERSEDED）的累计次数。 */
+    public static long touchSupersededCount() {
+        return touchSuperseded.get();
+    }
     public static String lastTouchGestureId() { return lastAckGestureId; }
     public static int lastTouchSeq() { return lastAckSeq; }
     public static long dispatchAttemptCount() { return dispatchAttempts.get(); }
@@ -298,15 +314,9 @@ public class ControlService extends AccessibilityService {
         boolean ack = shouldAck(type, seq);
         // v9 F1：先回 RECEIVED（收到），再由 TouchGate 决定 ACCEPTED/REJECTED。
         if (ack) sendAck(id, seq, TouchAckTracker.STAGE_RECEIVED, "");
-        // v9 F4：准入规则统一走 TouchGate（生产逻辑本身）。
-        // 旧手势迟到 MOVE/CANCEL、重复序号一律拒绝；新 DOWN 重置；
-        // 只有当前手势的 UP/CANCEL 能释放（TouchGate 内已清身份）。
-        if (!gate.accept(type, id, seq)) {
-            touchRejected.incrementAndGet();
-            if (ack) sendAck(id, seq, TouchAckTracker.STAGE_REJECTED,
-                    "stale gesture or duplicate sequence");
-            return;
-        }
+        // v9 F4：准入规则统一走 TouchGate（生产逻辑本身）。旧手势迟到
+        // MOVE/CANCEL、重复序号一律拒绝；新 DOWN 重置；只有当前手势的
+        // UP/CANCEL 能释放（TouchGate 内已清身份）。
         float nx = (float) cmd.optDouble("x", 0);
         float ny = (float) cmd.optDouble("y", 0);
         float x = clamp(areaLeft + nx * areaW, 1, areaW - 1);
@@ -324,6 +334,15 @@ public class ControlService extends AccessibilityService {
         // 仍会提前 return —— 对方以为已准入，实际上根本没进派发流程。
         boolean stateOk = false;
         synchronized (lock) {
+            // v11 B3：TouchGate.accept 与 activeId/live 等状态更新在同一把
+            // 锁里执行 —— 网络回调线程 A 接受 DOWN 与线程 B 接受旧 MOVE
+            // 不可能交错，旧 CANCEL 也不可能覆盖新手势。
+            if (!gate.accept(type, id, seq)) {
+                touchRejected.incrementAndGet();
+                if (ack) sendAck(id, seq, TouchAckTracker.STAGE_REJECTED,
+                        "stale gesture or duplicate sequence");
+                return;
+            }
             if ("touchDown".equals(type)) {
                 // 上一段（含首段）还在派发时不要覆盖状态，先请求释放，回调后再开始，保证 DOWN 不丢。
                 if (live && busy) {
@@ -340,6 +359,13 @@ public class ControlService extends AccessibilityService {
                 stateOk = true;
             } else if ("touchMove".equals(type)) {
                 if (live && (activeId == null || activeId.equals(id))) {
+                    // v11 B1：被采样确认的 MOVE 若在派发前被更新的 MOVE 替换，
+                    // 必须记 SUPERSEDED —— 不能让它一直等 COMPLETED。
+                    if (ack && lastSampledMoveSeq >= 0 && seq > lastSampledMoveSeq) {
+                        sendAck(id, lastSampledMoveSeq, TouchAckTracker.STAGE_SUPERSEDED,
+                                "replaced by newer move before dispatch");
+                    }
+                    if (ack) lastSampledMoveSeq = seq;
                     pendingX = x;
                     pendingY = y;
                     hasPending = true;
@@ -348,6 +374,7 @@ public class ControlService extends AccessibilityService {
                     stateOk = true;
                 }
             } else if ("touchUp".equals(type)) {
+                lastSampledMoveSeq = -1;
                 if (live && (activeId == null || activeId.equals(id))) {
                     pendingX = x;
                     pendingY = y;
@@ -420,6 +447,7 @@ public class ControlService extends AccessibilityService {
         pendingY = lastY = y;
         gestureStartAt = lastEventAt = now;
         pendingDown = null;
+        lastSampledMoveSeq = -1;
     }
 
     private void endCurrentLocked(String why) {
@@ -443,6 +471,7 @@ public class ControlService extends AccessibilityService {
         hasPending = false;
         pendingUp = false;
         pendingDown = null;
+        lastSampledMoveSeq = -1;
         main.removeCallbacks(safetyRelease);
         main.removeCallbacks(maxAgeRelease);
     }
@@ -486,6 +515,12 @@ public class ControlService extends AccessibilityService {
     private void dispatchSegment(GestureDescription.StrokeDescription prev,
                                  float sx, float sy, float ex, float ey,
                                  boolean begin, boolean up) {
+        String id = segmentGestureId;
+        int seq = segmentSeq;
+        // v11 B2：段令牌 —— 派发开始、返回、回调完成三处共用同一个令牌；
+        // 迟到的旧段回调（手势已换新）不能往新 gestureId 的状态上写 ACK。
+        final long token = ++dispatchToken;
+        final boolean lastSegment = up;
         try {
             // 零长度路径某些系统不接受，补一个极小位移
             if (Math.abs(ex - sx) < 0.1f && Math.abs(ey - sy) < 0.1f) {
@@ -508,16 +543,30 @@ public class ControlService extends AccessibilityService {
             boolean ok = dispatchGesture(new GestureDescription.Builder().addStroke(seg).build(),
                     new GestureResultCallback() {
                         @Override public void onCompleted(GestureDescription d) {
+                            if (token != dispatchToken) return; // 旧段的迟到回调
                             dispatchCompletedCb.incrementAndGet();
-                            onSegmentDone(seg, fx, fy, willContinue, true);
+                            onSegmentDone(seg, fx, fy, willContinue, true, token, lastSegment, null);
                         }
                         @Override public void onCancelled(GestureDescription d) {
+                            if (token != dispatchToken) return; // 旧段的迟到回调
                             dispatchCancelledCb.incrementAndGet();
-                            onSegmentDone(seg, fx, fy, willContinue, false);
+                            // v11 B2：onCancelled 记录失败原因，与派发拒绝区分。
+                            onSegmentDone(seg, fx, fy, willContinue, false, token, lastSegment,
+                                    "dispatch cancelled by system");
                         }
                     }, null);
-            if (!ok) onSegmentDone(seg, fx, fy, willContinue, false);
+            if (!ok) {
+                // v11 B2：dispatchGesture 返回 false = 系统拒绝派发，
+                // 必须回 REJECTED，不能静默丢失让协助端永远等 COMPLETED。
+                onSegmentDone(seg, fx, fy, willContinue, false, token, lastSegment,
+                        "dispatch rejected by system");
+            }
         } catch (Throwable t) {
+            // v11 B2：同步异常（构造 StrokeDescription、派发提交等）也要
+            // 回 REJECTED 并计数，不能只清本地状态让对端干等。
+            noteDispatchResult(false, -1);
+            touchRejected.incrementAndGet();
+            sendAck(id, seq, TouchAckTracker.STAGE_REJECTED, "dispatch sync exception");
             synchronized (lock) {
                 busy = false;
                 activeId = null;
@@ -529,6 +578,14 @@ public class ControlService extends AccessibilityService {
 
     private void onSegmentDone(GestureDescription.StrokeDescription next,
                                float x, float y, boolean willContinue, boolean ok) {
+        onSegmentDone(next, x, y, willContinue, ok, -1, false, null);
+    }
+
+    private void onSegmentDone(GestureDescription.StrokeDescription next,
+                               float x, float y, boolean willContinue, boolean ok,
+                               long token, boolean lastSegment, String failReason) {
+        // v11 B2：旧段的迟到回调不能清除新 gestureId 的状态 —— 令牌不匹配直接忽略。
+        if (token > 0 && token != dispatchToken) return;
         // v10 P3-2：记录本次派发从提交到回调的耗时与结果（p50/p95 进诊断面板）。
         long startNs = segmentStartNs;
         if (startNs > 0) {
@@ -537,16 +594,24 @@ public class ControlService extends AccessibilityService {
         } else {
             noteDispatchResult(ok, -1);
         }
-        // v9 F：手势派发完成（最后一段）才发 COMPLETED；派发失败发 REJECTED。
+        // v9 F：手势派发完成（最后一段）才发 COMPLETED；派发失败发 REJECTED；
+        // 中间段派发成功 = 该位置更新已进 Android 手势派发回调，记 APPLIED。
         // 段的 gestureId/seq 是 pump 取段时记下的，不用事后猜。
         String doneId = segmentGestureId;
         int doneSeq = segmentSeq;
-        if (!willContinue && ok && doneId != null && !doneId.isEmpty()) {
-            touchCompleted.incrementAndGet();
-            sendAck(doneId, doneSeq, TouchAckTracker.STAGE_COMPLETED, "");
-        } else if (!ok && doneId != null && !doneId.isEmpty()) {
-            touchRejected.incrementAndGet();
-            sendAck(doneId, doneSeq, TouchAckTracker.STAGE_REJECTED, "dispatch failed");
+        if (doneId != null && !doneId.isEmpty()) {
+            if (!ok) {
+                touchRejected.incrementAndGet();
+                sendAck(doneId, doneSeq, TouchAckTracker.STAGE_REJECTED,
+                        failReason == null ? "dispatch failed" : failReason);
+            } else if (lastSegment) {
+                touchCompleted.incrementAndGet();
+                sendAck(doneId, doneSeq, TouchAckTracker.STAGE_GESTURE_COMPLETED, "");
+            } else {
+                // 中间段派发成功：位置更新已进回调（等价于 APPLIED）。
+                touchApplied.incrementAndGet();
+                sendAck(doneId, doneSeq, TouchAckTracker.STAGE_APPLIED, "");
+            }
         }
         boolean again = false;
         JSONObject queuedDown = null;

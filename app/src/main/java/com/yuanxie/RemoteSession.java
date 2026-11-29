@@ -128,6 +128,11 @@ public class RemoteSession extends android.app.Activity {
     /** v11 A3：最近一次触控发送失败的时刻与原因（诊断面板用）。 */
     private volatile long lastTouchSendFailureAtMs = 0;
     private volatile int lastTouchSendFailureKind = -1;
+
+    /** v11 A3：触控发送失败计数（队列满/未连接/底层失败）。 */
+    public long touchSendFailureCount() { return touchSendFailures.get(); }
+    /** v11 A3：最近一次触控发送失败的原因码（Signal.SEND_*）。 */
+    public int lastTouchSendFailureKind() { return lastTouchSendFailureKind; }
     private float pendingMoveX, pendingMoveY;
     private boolean pendingMove;
     private long lastMoveSentAt;
@@ -935,6 +940,26 @@ public class RemoteSession extends android.app.Activity {
                 o.put("tackAcc50", touchAckTracker.p50AcceptedMs());
                 o.put("tackAcc95", touchAckTracker.p95AcceptedMs());
             }
+            // v11 B：APPLIED（位置更新已进 Android 手势派发回调）与 SUPERSEDED
+            // （MOVE 在派发前被更新替换）的阶段统计。
+            long rap = touchAckTracker.lastAppliedRttMs();
+            if (rap >= 0) {
+                o.put("tackApplied", rap);
+                o.put("tackApplied50", touchAckTracker.p50AppliedMs());
+                o.put("tackApplied95", touchAckTracker.p95AppliedMs());
+            }
+            long rsup = touchAckTracker.lastSupersededRttMs();
+            if (rsup >= 0) {
+                o.put("tackSuperseded", rsup);
+                o.put("tackSup50", touchAckTracker.p50SupersededMs());
+                o.put("tackSup95", touchAckTracker.p95SupersededMs());
+            }
+            o.put("tackAppliedN", touchAckTracker.appliedCount());
+            o.put("tackSupersededN", touchAckTracker.supersededCount());
+            o.put("tackGestureDoneN", touchAckTracker.completedCount());
+            o.put("tackAppliedDispN", ControlService.touchAppliedCount());
+            o.put("tackSupersededDispN", ControlService.touchSupersededCount());
+            o.put("tackRejectedN", touchAckTracker.rejectedCount());
             long rc = touchAckTracker.lastCompletedRttMs();
             if (rc >= 0) {
                 o.put("tackComp", rc);
