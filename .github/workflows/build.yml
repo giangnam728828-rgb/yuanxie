@@ -77,10 +77,15 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
+          # v10 A：标签必须指向本次实际构建的提交。默认不填时 action 会把标签
+          # 建在默认分支上（build-69 的标签就错指到了 main 的 e870d3a，
+          # 而实际构建用的是 v8 分支的 54d8a5d），导致源码标签与 APK 代码不一致。
+          target_commitish: ${{ github.sha }}
           name: 远协 build ${{ github.run_number }}
           body: |
             直接覆盖安装即可，不用先卸载（已改用固定签名）。
 
+            构建来源：分支 ${{ github.ref_name }} · 提交 ${{ github.sha }} · Run ${{ github.run_number }}
             如果是从 build-21 或更早的版本升级，这一次需要先卸载旧版再装；
             从本版本开始，以后都不用再卸载了。
           files: app/build/outputs/apk/debug/*.apk
