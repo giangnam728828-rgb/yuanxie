@@ -21,7 +21,12 @@ public class Signal {
      * 关闭时：不创建 control/media WebSocket、不发 dualChannelReady、
      * 原有控制/音视频全部走 legacy 通道。
      */
-    public static final boolean DUAL_CHANNEL_ENABLED = false;
+    public static volatile boolean DUAL_CHANNEL_ENABLED = false;
+
+    /** v12 G：仅测试使用 —— 双通道状态机测试需要临时开启总开关。 */
+    static void setDualChannelEnabledForTest(boolean enabled) {
+        DUAL_CHANNEL_ENABLED = enabled;
+    }
 
     public interface Listener {
         void onOpen();

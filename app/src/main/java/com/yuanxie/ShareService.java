@@ -1450,6 +1450,12 @@ public class ShareService extends Service {
                             android.util.Log.i("yuanxie", "双通道状态 " + st + "：" + why);
                         } catch (Throwable ignored) {}
                     }
+                    @Override public void onFallbackToLegacy(String why) {
+                        // v12 D：Signal.send 检查 State.DUAL，FAILED 后自动回退。
+                        try {
+                            android.util.Log.i("yuanxie", "回退 legacy：" + why);
+                        } catch (Throwable ignored) {}
+                    }
                 });
         hostDual = d;
         try { s.setDualChannels(d); } catch (Throwable ignored) {}

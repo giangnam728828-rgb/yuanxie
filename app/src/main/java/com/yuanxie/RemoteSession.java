@@ -536,6 +536,13 @@ public class RemoteSession extends android.app.Activity {
                             }
                         });
                     }
+                    @Override public void onFallbackToLegacy(String why) {
+                        // v12 D：上层无需额外动作 —— Signal.send 检查
+                        // State.DUAL，FAILED 后自动全部回退 legacy。
+                        runOnUiThread(() -> {
+                            if (tip != null) setTip("已回退普通通道（" + why + "），触控继续可用");
+                        });
+                    }
                 });
         dual = d;
         s.setDualChannels(d);
