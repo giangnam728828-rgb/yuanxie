@@ -303,13 +303,16 @@ public class ShareService extends Service {
      */
     private String touchDiagLines() {
         StringBuilder sb = new StringBuilder();
-        sb.append("\n触控分段 接收").append(fmtMs(touchRecvRttMs))
+        sb.append("\n触控分段 RECEIVED").append(fmtMs(touchRecvRttMs))
           .append("（p50 ").append(fmtMs(touchRecvP50Ms))
           .append("/p95 ").append(fmtMs(touchRecvP95Ms)).append("）")
-          .append(" · 准入").append(fmtMs(touchAccRttMs))
+          .append(" · ACCEPTED ").append(fmtMs(touchAccRttMs))
           .append("（p50 ").append(fmtMs(touchAccP50Ms))
           .append("/p95 ").append(fmtMs(touchAccP95Ms)).append("）")
-          .append(" · 完成").append(fmtMs(touchCompRttMs))
+          .append(" · APPLIED ").append(fmtMs(touchApplyRttMs))
+          .append("（p50 ").append(fmtMs(touchApplyP50Ms))
+          .append("/p95 ").append(fmtMs(touchApplyP95Ms)).append("）")
+          .append(" · GESTURE_COMPLETED ").append(fmtMs(touchCompRttMs))
           .append("（p50 ").append(fmtMs(touchCompP50Ms))
           .append("/p95 ").append(fmtMs(touchCompP95Ms)).append("）")
           .append(" · 超时").append(touchTimeouts)
@@ -331,14 +334,44 @@ public class ShareService extends Service {
           .append(" · 失败").append(ControlService.dispatchFailCount())
           .append(" · onCompleted").append(ControlService.dispatchCompletedCount())
           .append(" · onCancelled").append(ControlService.dispatchCancelledCount())
-          .append(" · 耗时p50 ").append(fmtMs(ControlService.p50DispatchMs()))
+          .append(" · Android派发耗时p50 ").append(fmtMs(ControlService.p50DispatchMs()))
           .append("/p95 ").append(fmtMs(ControlService.p95DispatchMs()))
           .append("/最大 ").append(fmtMs(ControlService.maxDispatchMs()));
+        sb.append("\n控制通道 被控端 ").append(hostControlLine());
+        sb.append("\n控制通道 协助端 ").append(guestControlLine());
         return sb.toString();
     }
 
     private static String fmtMs(long ms) {
         return ms >= 0 ? ms + "ms" : "-";
+    }
+
+    /**
+     * v13.2：本机（被控端）控制通道的实测状态。
+     * 明确给出当前触控路径 CONTROL / LEGACY，以及回退原因。
+     */
+    private String hostControlLine() {
+        Signal link = active();
+        ControlChannel c = link == null ? null : link.controlChannel();
+        if (c == null) return "未启用（直连或 Worker 不支持）· 触控路径 LEGACY";
+        return c.detailLine();
+    }
+
+    /** v13.2：协助端控制通道状态（来自对方 vack，判断两端是否都切到 CONTROL）。 */
+    private String guestControlLine() {
+        if (guestCtlPath == null || guestCtlPath.isEmpty()) return "-";
+        StringBuilder sb = new StringBuilder();
+        sb.append(guestCtlPath)
+          .append(" · RTT p50 ").append(fmtMs(guestCtlRtt50Ms))
+          .append("/p95 ").append(fmtMs(guestCtlRtt95Ms))
+          .append(" · 底层待发 ").append(guestCtlQueueBytes >= 0 ? guestCtlQueueBytes + "B" : "-")
+          .append(" · 调度等 p50 ").append(fmtMs(guestCtlWait50Ms))
+          .append("/p95 ").append(fmtMs(guestCtlWait95Ms))
+          .append(" · 已发 ").append(guestCtlSent)
+          .append(" · 不可用 ").append(guestCtlUnavailable)
+          .append(" · 回退 ").append(guestCtlFallback)
+          .append(" · Worker ").append(guestCtlWorker.isEmpty() ? "-" : guestCtlWorker);
+        return sb.toString();
     }
 
     /**
@@ -434,6 +467,21 @@ public class ShareService extends Service {
     private volatile long inputEnqueueP50Ms = -1;
     private volatile long inputEnqueueP95Ms = -1;
     private volatile long inputEnqueueMaxMs = -1;
+    /** v13.2：APPLIED（首个分段被 Android 接受）端到端统计。 */
+    private volatile long touchApplyRttMs = -1;
+    private volatile long touchApplyP50Ms = -1;
+    private volatile long touchApplyP95Ms = -1;
+    /** v13.2：协助端独立控制通道的实测状态（随 vack 捎带回来）。 */
+    private volatile String guestCtlPath = "";
+    private volatile long guestCtlRtt50Ms = -1;
+    private volatile long guestCtlRtt95Ms = -1;
+    private volatile long guestCtlQueueBytes = -1;
+    private volatile long guestCtlWait50Ms = -1;
+    private volatile long guestCtlWait95Ms = -1;
+    private volatile long guestCtlFallback = 0;
+    private volatile long guestCtlSent = 0;
+    private volatile long guestCtlUnavailable = 0;
+    private volatile String guestCtlWorker = "";
     /** v10 P4-2：对端是否报过交付数据、最后一次报告时间（delivered 为 0 的判断用）。 */
     private volatile boolean seenReceiverReport = false;
     private volatile long lastReceiverReportAtMs = 0;
@@ -1319,6 +1367,12 @@ public class ShareService extends Service {
 
             @Override public void onMessage(JSONObject obj) { hostMessage(obj); }
 
+            @Override public void onControlChannelClosed(String why) {
+                // v13.2：控制通道失效（断线/确认超时）。立即释放远端手势，
+                // 但绝不能把它当成 legacy 断开：视频连接与界面提示都不动。
+                try { ControlService.releaseAll("control channel lost"); } catch (Throwable ignored) {}
+            }
+
             @Override public void onClosed(String why) {
                 // 通道断开：释放远端正在进行的连续手势，避免手指卡在屏幕上。
                 try { ControlService.releaseAll("transport closed"); } catch (Throwable ignored) {}
@@ -1411,6 +1465,11 @@ public class ShareService extends Service {
                 touchAccP50Ms = obj.optLong("tackAcc50", -1);
                 touchAccP95Ms = obj.optLong("tackAcc95", -1);
             }
+            if (obj.has("tackApply")) {
+                touchApplyRttMs = obj.optLong("tackApply", -1);
+                touchApplyP50Ms = obj.optLong("tackApply50", -1);
+                touchApplyP95Ms = obj.optLong("tackApply95", -1);
+            }
             if (obj.has("tackComp")) {
                 touchCompRttMs = obj.optLong("tackComp", -1);
                 touchCompP50Ms = obj.optLong("tackComp50", -1);
@@ -1435,6 +1494,18 @@ public class ShareService extends Service {
                 inputEnqueueP50Ms = obj.optLong("inEnq50", -1);
                 inputEnqueueP95Ms = obj.optLong("inEnq95", -1);
                 inputEnqueueMaxMs = obj.optLong("inEnqMax", -1);
+            }
+            if (obj.has("ctlPath")) {
+                guestCtlPath = obj.optString("ctlPath", "");
+                guestCtlRtt50Ms = obj.optLong("ctlRtt50", -1);
+                guestCtlRtt95Ms = obj.optLong("ctlRtt95", -1);
+                guestCtlQueueBytes = obj.optLong("ctlQB", -1);
+                guestCtlWait50Ms = obj.optLong("ctlWait50", -1);
+                guestCtlWait95Ms = obj.optLong("ctlWait95", -1);
+                guestCtlFallback = obj.optLong("ctlFallback", 0);
+                guestCtlSent = obj.optLong("ctlSent", 0);
+                guestCtlUnavailable = obj.optLong("ctlUnavail", 0);
+                if (obj.has("ctlWorker")) guestCtlWorker = obj.optString("ctlWorker", "");
             }
         }
     }

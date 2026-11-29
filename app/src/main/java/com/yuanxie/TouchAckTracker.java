@@ -27,6 +27,8 @@ public final class TouchAckTracker {
 
     public static final String STAGE_RECEIVED = "RECEIVED";
     public static final String STAGE_ACCEPTED = "ACCEPTED";
+    /** v13.2：Android 已接受这次手势（首个分段派发成功）。 */
+    public static final String STAGE_APPLIED = "APPLIED";
     public static final String STAGE_COMPLETED = "COMPLETED";
     public static final String STAGE_REJECTED = "REJECTED";
 
@@ -40,6 +42,7 @@ public final class TouchAckTracker {
         final long sentAtNs;
         long receivedAtNs = -1;
         long acceptedAtNs = -1;
+        long appliedAtNs = -1;
         long completedAtNs = -1;
         long rejectedAtNs = -1;
         String rejectedReason = "";
@@ -51,12 +54,15 @@ public final class TouchAckTracker {
     private final ArrayDeque<Long> rtts = new ArrayDeque<>();
     private final ArrayDeque<Long> rttsReceived = new ArrayDeque<>();
     private final ArrayDeque<Long> rttsAccepted = new ArrayDeque<>();
+    private final ArrayDeque<Long> rttsApplied = new ArrayDeque<>();
     private final ArrayDeque<Long> rttsCompleted = new ArrayDeque<>();
     private long lastRttMs = -1;
     private long lastReceivedRttMs = -1;
     private long lastAcceptedRttMs = -1;
+    private long lastAppliedRttMs = -1;
     private long lastCompletedRttMs = -1;
     private long accepted;
+    private long applied;
     private long rejected;
     private long completed;
     private long timeouts;
@@ -96,6 +102,7 @@ public final class TouchAckTracker {
 
     public synchronized long recordAck(String gestureId, int seq, String stage, String reason) {
         if (STAGE_ACCEPTED.equals(stage)) accepted++;
+        else if (STAGE_APPLIED.equals(stage)) applied++;
         else if (STAGE_REJECTED.equals(stage)) rejected++;
         else if (STAGE_COMPLETED.equals(stage)) completed++;
         if (gestureId == null) return -1;
@@ -116,6 +123,10 @@ public final class TouchAckTracker {
             if (r.acceptedAtNs < 0) r.acceptedAtNs = now;
             lastAcceptedRttMs = rtt;
             addSample(rttsAccepted, rtt);
+        } else if (STAGE_APPLIED.equals(stage)) {
+            if (r.appliedAtNs < 0) r.appliedAtNs = now;
+            lastAppliedRttMs = rtt;
+            addSample(rttsApplied, rtt);
         } else if (STAGE_COMPLETED.equals(stage)) {
             if (r.completedAtNs < 0) r.completedAtNs = now;
             lastCompletedRttMs = rtt;
@@ -155,6 +166,7 @@ public final class TouchAckTracker {
     public synchronized long lastRttMs() { return lastRttMs; }
     public synchronized long lastReceivedRttMs() { return lastReceivedRttMs; }
     public synchronized long lastAcceptedRttMs() { return lastAcceptedRttMs; }
+    public synchronized long lastAppliedRttMs() { return lastAppliedRttMs; }
     public synchronized long lastCompletedRttMs() { return lastCompletedRttMs; }
 
     private static long percentileOf(ArrayDeque<Long> q, double p) {
@@ -174,10 +186,13 @@ public final class TouchAckTracker {
     public synchronized long p95ReceivedMs() { return percentileOf(rttsReceived, 95); }
     public synchronized long p50AcceptedMs() { return percentileOf(rttsAccepted, 50); }
     public synchronized long p95AcceptedMs() { return percentileOf(rttsAccepted, 95); }
+    public synchronized long p50AppliedMs() { return percentileOf(rttsApplied, 50); }
+    public synchronized long p95AppliedMs() { return percentileOf(rttsApplied, 95); }
     public synchronized long p50CompletedMs() { return percentileOf(rttsCompleted, 50); }
     public synchronized long p95CompletedMs() { return percentileOf(rttsCompleted, 95); }
 
     public synchronized long acceptedCount() { return accepted; }
+    public synchronized long appliedCount() { return applied; }
     public synchronized long rejectedCount() { return rejected; }
     public synchronized long completedCount() { return completed; }
     public synchronized long timeoutCount() { return timeouts; }

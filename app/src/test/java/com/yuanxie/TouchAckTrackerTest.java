@@ -95,6 +95,27 @@ public class TouchAckTrackerTest {
         assertEquals(3, t.acceptedCount());
     }
 
+    /** v13.2：APPLIED 是首个分段被系统接受，非终态；必须与其它阶段分开统计。 */
+    @Test public void appliedStageIsSeparateAndNonTerminal() throws Exception {
+        TouchAckTracker t = new TouchAckTracker();
+        t.noteSent("g1", 0);
+        Thread.sleep(10);
+        long rRecv = t.recordAck("g1", 0, TouchAckTracker.STAGE_RECEIVED);
+        Thread.sleep(10);
+        t.recordAck("g1", 0, TouchAckTracker.STAGE_ACCEPTED);
+        Thread.sleep(10);
+        long rApply = t.recordAck("g1", 0, TouchAckTracker.STAGE_APPLIED);
+        assertTrue("APPLIED 应算出 RTT，实际 " + rApply, rApply >= 20);
+        assertEquals(1, t.appliedCount());
+        assertTrue(t.p50AppliedMs() >= 0);
+        assertEquals("APPLIED 不能删记录，后续 COMPLETED 还要用", 1, t.pendingCount());
+        Thread.sleep(10);
+        long rComp = t.recordAck("g1", 0, TouchAckTracker.STAGE_COMPLETED);
+        assertTrue("GESTURE_COMPLETED 应晚于 APPLIED", rComp >= rApply);
+        assertTrue("各阶段必须能分开观察", rApply > rRecv);
+        assertEquals(0, t.pendingCount());
+    }
+
     /** v10 P0-1：REJECTED 是终态，带原因删除记录；超时/超限记录单独计数。 */
     @Test public void rejectedIsTerminalAndPendingCapEvictsOldest() {
         TouchAckTracker t = new TouchAckTracker();

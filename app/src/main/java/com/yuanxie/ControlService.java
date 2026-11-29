@@ -516,6 +516,12 @@ public class ControlService extends AccessibilityService {
                             onSegmentDone(seg, fx, fy, willContinue, false);
                         }
                     }, null);
+            // v13.2：首个分段（DOWN）被系统接受就回一次 APPLIED。
+            // 每段都回会把确认流量放大 50 倍，只按手势回一次即可；
+            // 纯 Android 派发耗时另有 dispatchMsSamples 统计，两者分开看。
+            if (ok && begin && segmentGestureId != null && !segmentGestureId.isEmpty()) {
+                sendAck(segmentGestureId, segmentSeq, TouchAckTracker.STAGE_APPLIED, "");
+            }
             if (!ok) onSegmentDone(seg, fx, fy, willContinue, false);
         } catch (Throwable t) {
             synchronized (lock) {

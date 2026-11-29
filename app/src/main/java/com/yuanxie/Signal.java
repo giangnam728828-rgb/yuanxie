@@ -14,6 +14,13 @@ public class Signal {
         void onOpen();
         void onMessage(JSONObject obj);
         void onClosed(String why);
+
+        /**
+         * v13.2：独立控制通道失效（从就绪变成不可用）。
+         * 只用于释放远端手势 / 更新诊断，绝不能当成 legacy 断开 ——
+         * 视频和原有协议仍在原连接上正常运行。
+         */
+        default void onControlChannelClosed(String why) {}
     }
 
     /**
@@ -144,11 +151,18 @@ public class Signal {
         if (relayBase.isEmpty() || !relayBase.startsWith("ws")) return;
         try {
             RelayControlLink link = new RelayControlLink(client, relayBase, room, myRole);
-            ControlChannel c = new ControlChannel(myRole, room, link, obj -> {
-                // 控制通道上的业务消息（触控 / touchAck）复用统一分派入口，
-                // 和 legacy 收到的消息走完全相同的处理逻辑。
-                Listener l = listener;
-                if (l != null) l.onMessage(obj);
+            ControlChannel c = new ControlChannel(myRole, room, link, new ControlChannel.Listener() {
+                @Override public void onMessage(JSONObject obj) {
+                    // 控制通道上的业务消息（触控 / touchAck）复用统一分派入口，
+                    // 和 legacy 收到的消息走完全相同的处理逻辑。
+                    Listener l = listener;
+                    if (l != null) l.onMessage(obj);
+                }
+
+                @Override public void onUnavailable(String why) {
+                    Listener l = listener;
+                    if (l != null) l.onControlChannelClosed(why);
+                }
             });
             control = c;
             c.start();
@@ -215,8 +229,17 @@ public class Signal {
         return rejectedBytes.get() + (d == null ? 0 : d.rejectedBytes());
     }
 
-    private static boolean isTouchEvent(JSONObject o) {
+    /**
+     * v13.2：必须走独立控制通道的消息。
+     *
+     * 只有触控事件与触控确认：touchDown / touchMove / touchUp / touchCancel / touchAck。
+     * 其余协议消息（视频、音频、vack、ping/pong、能力协商…）继续走 legacy，
+     * 不扩大本次改动范围。
+     */
+    public static boolean isControlMessage(JSONObject o) {
+        if (o == null) return false;
         String tag = o.optString("tag", o.optString("t", ""));
+        if ("touchAck".equals(tag)) return true;
         if (!("cmd".equals(tag) || "tapScreen".equals(tag))) return false;
         return o.has("type") && o.optString("type", "").startsWith("touch");
     }
@@ -681,20 +704,24 @@ public class Signal {
      * 触控事件只对当下有效：未连接时不排队重放，丢弃（否则断线后重放旧手势
      * 会让远端手指「卡住再动一下」）。
      */
-    public void send(JSONObject o) {
+    public boolean send(JSONObject o) {
         String s = o.toString();
-        boolean touch = isTouchEvent(o);
         DirectLink d = link;
         if (d != null) {
-            if (!d.sendText(s)) noteSendFailure(s.length());
-            return;
+            // 直连是点对点 TCP，没有独立 control 连接可用；行为与 v10 一致
+            boolean ok = d.sendText(s);
+            if (!ok) noteSendFailure(s.length());
+            return ok;
         }
-        if (touch) {
-            egress.enqueueText(s, EgressScheduler.PRIO_CONTROL);
-            return;
-        }
+        // v13.2：触控与触控确认优先走独立控制通道。
+        // sendControlMessage 返回 true 表示「已经交给控制连接」，此时绝不再进 legacy，
+        // 同一条事件绝不双发；返回 false（未就绪/断线/发送失败）才回退到 legacy。
+        ControlChannel c = control;
+        if (c != null && isControlMessage(o) && c.sendControlMessage(o)) return true;
         // 非触控控制消息：连上之前攒在调度器里（上限见调度器内部），连上后补发。
-        egress.enqueueText(s, EgressScheduler.PRIO_CONTROL);
+        // 触控消息在未连接时由调度器直接丢弃并返回 false —— 调用方据此判断
+        // 「这次触控并没有真的登记发送」，不会把它算进 TouchAck 统计。
+        return egress.enqueueText(s, EgressScheduler.PRIO_CONTROL);
     }
 
     private void noteSendFailure(long bytes) {
@@ -702,13 +729,16 @@ public class Signal {
         rejectedBytes.addAndGet(Math.max(0, bytes));
     }
 
-    public void sendTag(String tag, JSONObject payload) {
+    /** @return true 表示这条消息至少被一条通道接受（控制或 legacy 队列）。 */
+    public boolean sendTag(String tag, JSONObject payload) {
         try {
             JSONObject o = new JSONObject(payload.toString());
             o.put("tag", tag);
             o.put("role", myRole);
-            send(o);
-        } catch (Exception ignored) {}
+            return send(o);
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     /** G3：发送一段音频（直连时走音频优先级，中继时走调度器 P1）。 */

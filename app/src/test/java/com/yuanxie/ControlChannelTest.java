@@ -362,6 +362,92 @@ public class ControlChannelTest {
         ch.stop();
     }
 
+    @Test public void allTouchFramesAndAckUseControlWhenReady() throws Exception {
+        FakeLink link = new FakeLink(supportedCaps());
+        ControlChannel ch = new ControlChannel("guest", "room1", link, null, new FakeClock());
+        ch.start();
+        becomeReady(link, ch);
+
+        assertTrue(ch.sendControlMessage(down("g1")));
+        assertTrue(ch.sendControlMessage(touch("touchMove", "g1", 1)));
+        assertTrue(ch.sendControlMessage(touch("touchUp", "g1", 2)));
+        assertTrue(ch.sendControlMessage(touch("touchCancel", "g2", 0)));
+        assertTrue(ch.sendControlMessage(touchAck("g1", 0)));
+
+        assertEquals(1, link.countType("touchDown"));
+        assertEquals(1, link.countType("touchMove"));
+        assertEquals(1, link.countType("touchUp"));
+        assertEquals(1, link.countType("touchCancel"));
+        assertEquals(1, link.countTag("touchAck"));
+        assertEquals(5, ch.sendCount());
+        ch.stop();
+    }
+
+    @Test public void touchAckKeepsDownWatchdogHappy() throws Exception {
+        FakeClock clock = new FakeClock();
+        FakeLink link = new FakeLink(supportedCaps());
+        ControlChannel ch = new ControlChannel("guest", "room1", link, null, clock);
+        ch.start();
+        becomeReady(link, ch);
+
+        assertTrue(ch.sendControlMessage(down("g1")));
+        link.fireText(touchAck("g1", 0));
+        clock.advance(ControlChannel.ACK_TIMEOUT_MS + 500);
+
+        // 给看门狗至少两个 tick 的时间，确认不会误判
+        Thread.sleep(600);
+        assertTrue("收到 touchAck 后不能因为 DOWN 超时而回退", ch.ready());
+        assertEquals(0, ch.fallbackCount());
+        ch.stop();
+    }
+
+    @Test public void readyChannelNotifiesUnavailableExactlyOnceOnDrop() throws Exception {
+        final List<String> reasons = new ArrayList<>();
+        ControlChannel.Listener listener = new ControlChannel.Listener() {
+            @Override public void onMessage(JSONObject obj) {}
+            @Override public void onUnavailable(String why) {
+                synchronized (reasons) { reasons.add(why); }
+            }
+        };
+        FakeLink link = new FakeLink(supportedCaps());
+        ControlChannel ch = new ControlChannel("guest", "room1", link, listener, new FakeClock());
+        ch.start();
+        becomeReady(link, ch);
+
+        link.fireClose("连接断开");
+        await("通知上层控制通道失效", () -> {
+            synchronized (reasons) { return reasons.size() == 1; }
+        });
+        // 之后再来的关闭回调不能重复通知
+        link.fireClose("又断一次");
+        Thread.sleep(450);
+        synchronized (reasons) {
+            assertEquals(1, reasons.size());
+            assertTrue(reasons.get(0).contains("断开"));
+        }
+        ch.stop();
+    }
+
+    private static JSONObject touch(String type, String gid, int seq) throws Exception {
+        JSONObject o = new JSONObject();
+        o.put("tag", "cmd");
+        o.put("type", type);
+        o.put("gestureId", gid);
+        o.put("sequence", seq);
+        o.put("x", 0.5);
+        o.put("y", 0.5);
+        return o;
+    }
+
+    private static JSONObject touchAck(String gid, int seq) throws Exception {
+        JSONObject o = new JSONObject();
+        o.put("tag", "touchAck");
+        o.put("gestureId", gid);
+        o.put("sequence", seq);
+        o.put("stage", "RECEIVED");
+        return o;
+    }
+
     private static JSONObject down(String gid) throws Exception {
         JSONObject o = new JSONObject();
         o.put("type", "touchDown");

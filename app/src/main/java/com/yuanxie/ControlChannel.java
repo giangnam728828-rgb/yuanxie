@@ -77,6 +77,13 @@ public final class ControlChannel {
     /** 控制通道上收到的业务消息（触控、touchAck），交给统一分派入口。 */
     public interface Listener {
         void onMessage(JSONObject obj);
+
+        /**
+         * 控制通道从「就绪」变成不可用（断线 / 确认超时 / 无响应）。
+         * 上层据此立即释放远端手势，避免断线后手指卡在屏幕上。
+         * 只在确实就绪过之后回调，且不影响 legacy。
+         */
+        default void onUnavailable(String why) {}
     }
 
     private final String role;
@@ -122,6 +129,8 @@ public final class ControlChannel {
     private final ArrayDeque<Long> sendWaits = new ArrayDeque<>();
     private final ArrayDeque<Long> rtts = new ArrayDeque<>();
     private long lastRttMs = -1;
+    /** 待通知上层的「控制通道失效」原因；在锁外分发，避免回调重入死锁。 */
+    private String pendingUnavailable = null;
 
     public ControlChannel(String role, String room, Link link, Listener listener) {
         this(role, room, link, listener, System::currentTimeMillis);
@@ -254,6 +263,7 @@ public final class ControlChannel {
     public long unavailableCount() { synchronized (lock) { return unavailableCount; } }
     public long sendWaitP50Ms() { synchronized (lock) { return percentileOf(sendWaits, 50); } }
     public long sendWaitP95Ms() { synchronized (lock) { return percentileOf(sendWaits, 95); } }
+    public long queuedBytes() { synchronized (lock) { return queuedBytesLocked(); } }
     public String workerCommit() { synchronized (lock) { return caps == null ? "" : caps.workerCommit; } }
     public String lastReason() { synchronized (lock) { return stateReason; } }
     public String lastFallbackReason() { synchronized (lock) { return lastFallbackReason; } }
@@ -317,6 +327,21 @@ public final class ControlChannel {
             if (ping != null) {
                 try { link.send(pingGen, ping.toString()); } catch (Throwable ignored) {}
             }
+            notifyUnavailableIfAny();
+        }
+    }
+
+    /** 把「从就绪变成不可用」通知给上层；一次失效只通知一次。 */
+    private void notifyUnavailableIfAny() {
+        String why;
+        synchronized (lock) {
+            why = pendingUnavailable;
+            pendingUnavailable = null;
+        }
+        if (why == null) return;
+        Listener l = listener;
+        if (l != null) {
+            try { l.onUnavailable(why); } catch (Throwable ignored) {}
         }
     }
 
@@ -376,6 +401,7 @@ public final class ControlChannel {
         if (wasReady) {
             fallbackCount++;
             lastFallbackReason = why;
+            pendingUnavailable = why;
         }
         handshake.fail(why);
         open = false;
@@ -482,6 +508,7 @@ public final class ControlChannel {
             if (wasReady) {
                 fallbackCount++;
                 lastFallbackReason = why == null ? "控制连接断开" : why;
+                pendingUnavailable = lastFallbackReason;
             }
             handshake.fail(why == null ? "控制连接断开" : why);
             open = false;

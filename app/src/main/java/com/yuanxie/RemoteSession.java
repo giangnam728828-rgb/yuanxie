@@ -545,6 +545,14 @@ public class RemoteSession extends android.app.Activity {
                     });
                 }
             }
+            @Override public void onControlChannelClosed(String why) {
+                // v13.2：控制通道失效：作废当前手势的 MOVE 插槽，不重放旧手势。
+                // legacy 视频连接不受影响，也不打扰用户。
+                ui.removeCallbacks(moveFlush);
+                pendingMove = false;
+                activeGestureId = "";
+            }
+
             @Override public void onClosed(String why) {
                 // 断线：丢弃通道上尚未发出的 MOVE 插槽；默认不重放旧手势，
                 // 重连后由新的 touchDown 生成新的 gestureId。
@@ -929,6 +937,13 @@ public class RemoteSession extends android.app.Activity {
                 o.put("tackAcc50", touchAckTracker.p50AcceptedMs());
                 o.put("tackAcc95", touchAckTracker.p95AcceptedMs());
             }
+            // v13.2：APPLIED —— 首个分段被 Android 接受（端到端）。
+            long ap = touchAckTracker.lastAppliedRttMs();
+            if (ap >= 0) {
+                o.put("tackApply", ap);
+                o.put("tackApply50", touchAckTracker.p50AppliedMs());
+                o.put("tackApply95", touchAckTracker.p95AppliedMs());
+            }
             long rc = touchAckTracker.lastCompletedRttMs();
             if (rc >= 0) {
                 o.put("tackComp", rc);
@@ -955,6 +970,21 @@ public class RemoteSession extends android.app.Activity {
                 o.put("inEnq50", ie50);
                 o.put("inEnq95", p95InputEnqueueMs());
                 o.put("inEnqMax", maxInputEnqueueMs);
+            }
+            // v13.2：协助端独立控制通道的实测状态（被控端诊断面板据此显示）。
+            ControlChannel ctl = signal == null ? null : signal.controlChannel();
+            o.put("ctlPath", ctl == null ? "LEGACY" : ctl.pathLabel());
+            if (ctl != null) {
+                o.put("ctlRtt50", ctl.rttP50Ms());
+                o.put("ctlRtt95", ctl.rttP95Ms());
+                o.put("ctlQB", ctl.queuedBytes());
+                o.put("ctlWait50", ctl.sendWaitP50Ms());
+                o.put("ctlWait95", ctl.sendWaitP95Ms());
+                o.put("ctlFallback", ctl.fallbackCount());
+                o.put("ctlSent", ctl.sendCount());
+                o.put("ctlUnavail", ctl.unavailableCount());
+                String wc = ctl.workerCommit();
+                if (!wc.isEmpty()) o.put("ctlWorker", wc);
             }
         } catch (Throwable ignored) {}
     }
@@ -1291,9 +1321,11 @@ public class RemoteSession extends android.app.Activity {
             o.put("x", a[0]);
             o.put("y", a[1]);
             o.put("coordinateSpace", lastIsAppFrame ? "app" : "screen");
-            signal.sendTag(lastIsAppFrame ? "tapScreen" : "cmd", o);
+            boolean sent = signal.sendTag(lastIsAppFrame ? "tapScreen" : "cmd", o);
             // v9 F：记下本地发送时刻，收到 touchAck 后用自己时钟算往返耗时。
-            touchAckTracker.noteSent(activeGestureId, seq);
+            // v13.2：只有真的被某条通道接受才登记 —— 控制通道未就绪、legacy 也断线时
+            // 这条事件根本没发出去，不能算进 TouchAck 待确认/超时统计。
+            if (sent) touchAckTracker.noteSent(activeGestureId, seq);
             // v10 P0-2：手指事件 → 发送入队的耗时（MotionEvent 到进调度器）。
             if (lastInputEventAtNs > 0) {
                 long ms = (System.nanoTime() - lastInputEventAtNs) / 1_000_000L;
