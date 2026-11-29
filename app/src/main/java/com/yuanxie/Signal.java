@@ -134,14 +134,19 @@ public class Signal {
     }
 
     /**
-     * v11 E：双通道的 control 通道收到文本时，复用 legacy 通路的完整处理
-     * （ping/pong 计时、setMeta、listener.onMessage）。
+     * v12 E1：统一控制消息处理入口 —— legacy 与双通道 control 收到的文本
+     * 都走这里，杜绝两端分别处理导致 ping/pong 或连接控制逻辑遗漏。
      */
-    public void relayText(JSONObject o) {
+    public void handleControlMessage(JSONObject o) {
         try {
             detectEnd(o);
             if (listener != null) listener.onMessage(o);
         } catch (Throwable ignored) {}
+    }
+
+    /** v11 E：双通道的 control 通道收到文本时，复用统一控制处理。 */
+    public void relayText(JSONObject o) {
+        handleControlMessage(o);
     }
 
     /**
@@ -264,9 +269,7 @@ public class Signal {
                     @Override public void onText(String s) {
                         lastRecvAt = System.currentTimeMillis();
                         try {
-                            JSONObject o = new JSONObject(s);
-                            detectEnd(o);
-                            if (listener != null) listener.onMessage(o);
+                            handleControlMessage(new JSONObject(s));
                         } catch (Throwable ignored) {}
                     }
 
@@ -390,9 +393,7 @@ public class Signal {
             @Override public void onMessage(okhttp3.WebSocket w, String text) {
                 lastRecvAt = System.currentTimeMillis();
                 try {
-                    JSONObject o = new JSONObject(text);
-                    detectEnd(o);
-                    if (listener != null) listener.onMessage(o);
+                    handleControlMessage(new JSONObject(text));
                 } catch (Exception ignored) {}
             }
 
