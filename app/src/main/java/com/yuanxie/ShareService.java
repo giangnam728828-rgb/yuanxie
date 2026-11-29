@@ -260,6 +260,7 @@ public class ShareService extends Service {
               .append(" · 派发完成").append(ControlService.touchCompletedCount())
               .append(" · 最后").append(ControlService.lastTouchGestureId())
               .append("/").append(ControlService.lastTouchSeq());
+            sb.append(touchDiagLines());
             sb.append("\n音频 ").append(micOn ? "麦开" : "麦关")
               .append(" · 通道 ").append(active() == null ? "未连接" : "已连接")
               .append(audioStatSuffix());
@@ -290,8 +291,54 @@ public class ShareService extends Service {
           .append(" p95 ").append(touchAckP95Ms >= 0 ? touchAckP95Ms + "ms" : "-")
           .append(" · 拒绝").append(ControlService.touchRejectedCount())
           .append(" · 派发完成").append(ControlService.touchCompletedCount());
+        sb.append(touchDiagLines());
         sb.append(audioStatSuffix());
         return sb.toString();
+    }
+
+    /**
+     * v10 第七阶段：触控链路分段诊断（H.264 与 JPEG 两路共用）。
+     * 每一行都能直接定位卡在哪一环：手指→入队、调度等待、控制 RTT 分阶段、
+     * MOVE 合并/丢弃、Android 派发耗时 —— 不再只看视频 FPS 猜触控。
+     */
+    private String touchDiagLines() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("\n触控分段 接收").append(fmtMs(touchRecvRttMs))
+          .append("（p50 ").append(fmtMs(touchRecvP50Ms))
+          .append("/p95 ").append(fmtMs(touchRecvP95Ms)).append("）")
+          .append(" · 准入").append(fmtMs(touchAccRttMs))
+          .append("（p50 ").append(fmtMs(touchAccP50Ms))
+          .append("/p95 ").append(fmtMs(touchAccP95Ms)).append("）")
+          .append(" · 完成").append(fmtMs(touchCompRttMs))
+          .append("（p50 ").append(fmtMs(touchCompP50Ms))
+          .append("/p95 ").append(fmtMs(touchCompP95Ms)).append("）")
+          .append(" · 超时").append(touchTimeouts)
+          .append(" · 待确认").append(touchPending);
+        sb.append("\n触控队列 入队").append(fmtMs(inputEnqueueP50Ms))
+          .append("（p95 ").append(fmtMs(inputEnqueueP95Ms))
+          .append("/最大 ").append(fmtMs(inputEnqueueMaxMs)).append("）")
+          .append(" · 调度等").append(fmtMs(schedWaitP50Ms))
+          .append("（p95 ").append(fmtMs(schedWaitP95Ms))
+          .append("/最大 ").append(fmtMs(schedWaitMaxMs)).append("）")
+          .append(" · 控制队列").append(controlQueueSize)
+          .append("条/").append(controlQueueBytes / 1024).append("KB")
+          .append(" · MOVE合并").append(coalescedMoves)
+          .append(" · MOVE丢弃").append(droppedMoves)
+          .append(" · 控制丢弃").append(droppedControl)
+          .append(" · 底层未知").append(unknownQueueEpisodes);
+        sb.append("\n派发 尝试").append(ControlService.dispatchAttemptCount())
+          .append(" · 成功").append(ControlService.dispatchOkCount())
+          .append(" · 失败").append(ControlService.dispatchFailCount())
+          .append(" · onCompleted").append(ControlService.dispatchCompletedCount())
+          .append(" · onCancelled").append(ControlService.dispatchCancelledCount())
+          .append(" · 耗时p50 ").append(fmtMs(ControlService.p50DispatchMs()))
+          .append("/p95 ").append(fmtMs(ControlService.p95DispatchMs()))
+          .append("/最大 ").append(fmtMs(ControlService.maxDispatchMs()));
+        return sb.toString();
+    }
+
+    private static String fmtMs(long ms) {
+        return ms >= 0 ? ms + "ms" : "-";
     }
 
     /**
@@ -363,6 +410,33 @@ public class ShareService extends Service {
     private volatile long touchAckRttMs = -1;
     private volatile long touchAckP50Ms = -1;
     private volatile long touchAckP95Ms = -1;
+    /** v10 B/C/D：分阶段 TouchAck RTT、调度等待、合并/丢弃计数（随 vack 捎带回来）。 */
+    private volatile long touchRecvRttMs = -1;
+    private volatile long touchRecvP50Ms = -1;
+    private volatile long touchRecvP95Ms = -1;
+    private volatile long touchAccRttMs = -1;
+    private volatile long touchAccP50Ms = -1;
+    private volatile long touchAccP95Ms = -1;
+    private volatile long touchCompRttMs = -1;
+    private volatile long touchCompP50Ms = -1;
+    private volatile long touchCompP95Ms = -1;
+    private volatile long touchTimeouts = 0;
+    private volatile long touchPending = 0;
+    private volatile long schedWaitP50Ms = -1;
+    private volatile long schedWaitP95Ms = -1;
+    private volatile long schedWaitMaxMs = -1;
+    private volatile long coalescedMoves = 0;
+    private volatile long droppedMoves = 0;
+    private volatile long droppedControl = 0;
+    private volatile long controlQueueSize = 0;
+    private volatile long controlQueueBytes = 0;
+    private volatile long unknownQueueEpisodes = 0;
+    private volatile long inputEnqueueP50Ms = -1;
+    private volatile long inputEnqueueP95Ms = -1;
+    private volatile long inputEnqueueMaxMs = -1;
+    /** v10 P4-2：对端是否报过交付数据、最后一次报告时间（delivered 为 0 的判断用）。 */
+    private volatile boolean seenReceiverReport = false;
+    private volatile long lastReceiverReportAtMs = 0;
 
     /**
      * v9 G：按目标帧率建编码器，硬件不支持该帧率时逐档降帧率重试
@@ -653,9 +727,13 @@ public class ShareService extends Service {
         // H1：音频有界队列 + 优先通道（直连时排在视频分片之前）。
         // H6：视频码率预算从目标码率里扣掉实际音频流量（见 applyAssistantAudioBudget）。
         audioSender = new AudioSender(new AudioSender.Transport() {
+            // v10 P4-3：音频两条发送口必须一致走 P1。以前 send() 调 sendBytes
+            //（P2 视频优先级），虽然 AudioSender 实际调的是 sendAudio()，
+            // 但只要有任何路径走 send()，音频就会和视频分片抢同一优先级。
+            // 现在 send() 也改走 sendAudioBytes，直连/中继都一样。
             @Override public boolean send(byte[] packet) {
                 Signal link = active();
-                return link != null && link.sendBytes(packet);
+                return link != null && link.sendAudioBytes(packet);
             }
 
             @Override public boolean sendAudio(byte[] packet) {
@@ -1321,6 +1399,42 @@ public class ShareService extends Service {
                 touchAckRttMs = obj.optLong("tack", -1);
                 touchAckP50Ms = obj.optLong("tack50", -1);
                 touchAckP95Ms = obj.optLong("tack95", -1);
+            }
+            // v10 B/C/D：分阶段 RTT、调度等待、合并/丢弃计数（老客户端没有这些字段就保持旧值）。
+            if (obj.has("tackRecv")) {
+                touchRecvRttMs = obj.optLong("tackRecv", -1);
+                touchRecvP50Ms = obj.optLong("tackRecv50", -1);
+                touchRecvP95Ms = obj.optLong("tackRecv95", -1);
+            }
+            if (obj.has("tackAcc")) {
+                touchAccRttMs = obj.optLong("tackAcc", -1);
+                touchAccP50Ms = obj.optLong("tackAcc50", -1);
+                touchAccP95Ms = obj.optLong("tackAcc95", -1);
+            }
+            if (obj.has("tackComp")) {
+                touchCompRttMs = obj.optLong("tackComp", -1);
+                touchCompP50Ms = obj.optLong("tackComp50", -1);
+                touchCompP95Ms = obj.optLong("tackComp95", -1);
+            }
+            if (obj.has("tackTimeout")) touchTimeouts = obj.optLong("tackTimeout", 0);
+            if (obj.has("tackPending")) touchPending = obj.optLong("tackPending", 0);
+            if (obj.has("schedWait50")) {
+                schedWaitP50Ms = obj.optLong("schedWait50", -1);
+                schedWaitP95Ms = obj.optLong("schedWait95", -1);
+                schedWaitMaxMs = obj.optLong("schedWaitMax", -1);
+            }
+            if (obj.has("coalMoves")) {
+                coalescedMoves = obj.optLong("coalMoves", 0);
+                droppedMoves = obj.optLong("dropMoves", 0);
+                droppedControl = obj.optLong("dropCtl", 0);
+                controlQueueSize = obj.optLong("ctlQ", 0);
+                controlQueueBytes = obj.optLong("ctlQB", 0);
+                unknownQueueEpisodes = obj.optLong("unkQ", 0);
+            }
+            if (obj.has("inEnq50")) {
+                inputEnqueueP50Ms = obj.optLong("inEnq50", -1);
+                inputEnqueueP95Ms = obj.optLong("inEnq95", -1);
+                inputEnqueueMaxMs = obj.optLong("inEnqMax", -1);
             }
         }
     }
@@ -2140,11 +2254,22 @@ public class ShareService extends Service {
         boolean queueBackedUp = snd.queuedBytes() > 160 * 1024
                 || (linkQueue > 200 * 1024) || snd.stalled();
         boolean transportFailing = deltaNetwork > 2;      // 持续发送失败/背压丢帧
-        boolean rttTooHigh = ackRttMs > 0 && ackRttMs > 450;
+        // v10 P4-2：前面算出的 rtt（FrameAck RTT 与链路 RTT 的较大者）必须真正
+        // 参与判断 —— 以前这里只看 ackRttMs，rtt 白算了；触控往返耗时高时
+        // 视频也要让路（触控优先于画面）。
+        boolean rttTooHigh = (rtt > 0 && rtt > 450)
+                || (touchAckRttMs > 0 && touchAckRttMs > 450);
         // 实测交付明显低于目标（低于 60%）且已有足够样本
         boolean underDelivering = delivered > 0 && target > 0 && delivered < target * 6 / 10;
+        // v10 P4-2：delivered 为 0 不能默认链路健康。对端曾经报过交付数据、
+        // 现在超过 5 秒没新报告、而本地还在持续发帧 —— 说明交付路径断了
+        // （不是老客户端：老客户端从不报，就不会触发这一条）。
+        boolean noDelivery = seenReceiverReport
+                && (System.currentTimeMillis() - lastReceiverReportAtMs > 5000)
+                && snd.sentFrames() > 0;
 
-        boolean congested = queueBackedUp || transportFailing || rttTooHigh || underDelivering;
+        boolean congested = queueBackedUp || transportFailing || rttTooHigh
+                || underDelivering || noDelivery;
         long now = System.currentTimeMillis();
 
         // H2/H3：音频档位（网络正常保持原音质，持续拥塞才降 A-law）
@@ -2291,6 +2416,8 @@ public class ShareService extends Service {
     private void onReceiverReport(long rxBytes, long shown, long rttMs) {
         VideoSender snd = sender;
         if (snd != null) snd.onReceiverReport(rxBytes, shown, rttMs);
+        seenReceiverReport = true;
+        lastReceiverReportAtMs = System.currentTimeMillis();
         // v9 G：接收端实际显示 FPS 由 shown 增量算（1 秒以上窗口才可信）。
         long now = System.currentTimeMillis();
         if (displayFpsAtMs == 0) {
