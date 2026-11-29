@@ -10,6 +10,19 @@ import org.json.JSONObject;
  */
 public class Signal {
 
+    /**
+     * v12 阶段 A：双通道总开关。
+     *
+     * v11 的双通道切换未经真实双机验证即随 APK 发布，导致连接状态
+     * 不一致、半切换、失效通道继续发送等问题。v12 初始版本必须关闭
+     * 双通道自动启用，恢复稳定的 Legacy-only 对照版本；待阶段 C/D/G
+     * 全部通过后再开启。
+     *
+     * 关闭时：不创建 control/media WebSocket、不发 dualChannelReady、
+     * 原有控制/音视频全部走 legacy 通道。
+     */
+    public static final boolean DUAL_CHANNEL_ENABLED = false;
+
     public interface Listener {
         void onOpen();
         void onMessage(JSONObject obj);

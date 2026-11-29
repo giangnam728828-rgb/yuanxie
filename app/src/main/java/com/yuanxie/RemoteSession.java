@@ -474,10 +474,10 @@ public class RemoteSession extends android.app.Activity {
 
     /**
      * v11 D/E：双向能力确认后建立双通道。
-     * control 通道承载触控与控制消息，media 通道承载视频/音频；
-     * 失败自动回退 legacy（Signal 只认 State.DUAL，切换期间照样走 legacy）。
+     * v12 A：双通道总开关关闭时不创建任何新连接，保持 legacy。
      */
     private void openDualChannels() {
+        if (!Signal.DUAL_CHANNEL_ENABLED) return;
         if (dual != null) return;
         Signal s = signal;
         if (s == null) return;

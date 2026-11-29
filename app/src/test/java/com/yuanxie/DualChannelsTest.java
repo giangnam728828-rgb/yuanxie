@@ -15,8 +15,8 @@ import org.junit.Test;
  */
 public class DualChannelsTest {
 
-    @Test public void failedNegotiationFallsBackToLegacy() throws Exception {
-        // 指向一个不可能连上的地址：握手立刻失败。
+    @Test public void disabledSwitchKeepsLegacy() throws Exception {
+        // v12 A：总开关已关闭时 open() 完全不创建连接 —— Legacy-only 对照版本。
         DualChannels d = new DualChannels("wss://nonexistent-host-invalid.invalid",
                 "testroom", "guest", new DualChannels.Callbacks() {
             @Override public void onControlText(JSONObject o) {}
@@ -25,18 +25,32 @@ public class DualChannelsTest {
         });
         try {
             d.open();
-            // 连接失败应很快进入 FAILED（最多几秒）；一直等到状态离开 SWITCHING。
-            long deadline = System.currentTimeMillis() + 15000;
-            while (d.state() == DualChannels.State.SWITCHING
-                    && System.currentTimeMillis() < deadline) {
-                Thread.sleep(100);
-            }
-            assertEquals("协商失败必须回退 legacy（FAILED），不允许半切换",
-                    DualChannels.State.FAILED, d.state());
-            // 双通道未就绪：一切发送都被拒绝，绝不隐式回退到单通道路径。
+            assertEquals("总开关关闭时不得创建任何连接，状态保持 LEGACY",
+                    DualChannels.State.LEGACY, d.state());
+            Thread.sleep(500);
+            assertEquals(DualChannels.State.LEGACY, d.state());
+            // 一切发送都被拒绝：上层必须走 legacy。
             assertFalse(d.sendControl(new JSONObject()));
             assertFalse(d.sendMediaBytes(new byte[]{1, 2, 3}));
             assertFalse(d.sendMediaFrame(java.util.Arrays.asList(new byte[]{1})));
+        } finally {
+            d.destroy();
+        }
+    }
+
+    @Test public void disabledSwitchNeverCreatesConnections() throws Exception {
+        assertFalse("v12 A：双通道总开关必须默认关闭", Signal.DUAL_CHANNEL_ENABLED);
+        // 即使 open() 被误调用，也绝不能发出任何网络请求或改变状态。
+        DualChannels d = new DualChannels("wss://nonexistent-host-invalid.invalid",
+                "testroom", "guest", new DualChannels.Callbacks() {
+                    @Override public void onControlText(JSONObject o) {}
+                    @Override public void onMediaBinary(byte[] b) {}
+                    @Override public void onState(DualChannels.State st, String why) {}
+                });
+        try {
+            d.open();
+            d.open(); // 重复调用同样安全
+            assertEquals(DualChannels.State.LEGACY, d.state());
         } finally {
             d.destroy();
         }

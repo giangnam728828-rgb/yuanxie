@@ -107,6 +107,8 @@ public final class DualChannels {
 
     /** 建立双通道（control + media）。失败自动回退 legacy。 */
     public synchronized void open() {
+        // v12 A：总开关关闭时绝不创建任何新连接。
+        if (!Signal.DUAL_CHANNEL_ENABLED) return;
         if (opening || state != State.LEGACY) return;
         opening = true;
         state = State.SWITCHING;

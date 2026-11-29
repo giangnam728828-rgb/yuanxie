@@ -1394,12 +1394,13 @@ public class ShareService extends Service {
         };
     }
 
-    /** v11 D/E：guest 声明双通道能力 → host 建立 control/media 独立连接。
-     * control 通道的触控命令与控制消息走这里，media 通道承载画面/声音。
-     * 失败自动回退：Signal 只认 State.DUAL，切换期间原连接照常工作。 */
+    /** v12 A/D：guest 声明双通道能力 → host 建立 control/media 独立连接。
+     * v12 A：总开关关闭时不创建任何新连接，保持 legacy。
+     * v12 D：SWITCHING 阻止重复创建，FAILED 清理完毕后可换新 generation 重试。 */
     private volatile DualChannels hostDual;
 
     private synchronized void openDualChannels() {
+        if (!Signal.DUAL_CHANNEL_ENABLED) return;
         if (hostDual != null) return;
         Signal s = out == null ? alt : out;
         if (s == null) return;
