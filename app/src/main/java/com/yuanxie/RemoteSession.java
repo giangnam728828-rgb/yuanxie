@@ -116,6 +116,12 @@ public class RemoteSession extends android.app.Activity {
     private static final long MOVE_INTERVAL_MS = 33L; // ~30Hz
     private String activeGestureId = "";
     private int gestureSeq = 0;
+    /** v10 P0-2：手指事件到达时刻（纳秒单调时钟），sendTouch 时算入队耗时。 */
+    private long lastInputEventAtNs = -1;
+    /** v10 P0-2：手指事件 → 发送入队的耗时样本（最近 100 条）。 */
+    private final java.util.ArrayDeque<Long> inputEnqueueSamples = new java.util.ArrayDeque<>();
+    private volatile long lastInputEnqueueMs = -1;
+    private volatile long maxInputEnqueueMs = -1;
     private float pendingMoveX, pendingMoveY;
     private boolean pendingMove;
     private long lastMoveSentAt;
@@ -910,6 +916,46 @@ public class RemoteSession extends android.app.Activity {
                 o.put("tack50", touchAckTracker.p50Ms());
                 o.put("tack95", touchAckTracker.p95Ms());
             }
+            // v10 B：分阶段 RTT（RECEIVED / ACCEPTED / COMPLETED 各自的最近与 p50/p95）。
+            long rr = touchAckTracker.lastReceivedRttMs();
+            if (rr >= 0) {
+                o.put("tackRecv", rr);
+                o.put("tackRecv50", touchAckTracker.p50ReceivedMs());
+                o.put("tackRecv95", touchAckTracker.p95ReceivedMs());
+            }
+            long ra = touchAckTracker.lastAcceptedRttMs();
+            if (ra >= 0) {
+                o.put("tackAcc", ra);
+                o.put("tackAcc50", touchAckTracker.p50AcceptedMs());
+                o.put("tackAcc95", touchAckTracker.p95AcceptedMs());
+            }
+            long rc = touchAckTracker.lastCompletedRttMs();
+            if (rc >= 0) {
+                o.put("tackComp", rc);
+                o.put("tackComp50", touchAckTracker.p50CompletedMs());
+                o.put("tackComp95", touchAckTracker.p95CompletedMs());
+            }
+            o.put("tackTimeout", touchAckTracker.timeoutCount());
+            o.put("tackPending", touchAckTracker.pendingCount());
+            // v10 C/D：调度等待与合并/丢弃计数（发送端诊断行显示）。
+            if (signal != null) {
+                o.put("schedWait50", signal.controlWaitP50Ms());
+                o.put("schedWait95", signal.controlWaitP95Ms());
+                o.put("schedWaitMax", signal.maxControlWaitMs());
+                o.put("coalMoves", signal.coalescedMoveCount());
+                o.put("dropMoves", signal.droppedMoveCount());
+                o.put("dropCtl", signal.droppedControlCount());
+                o.put("ctlQ", signal.controlQueueSize());
+                o.put("ctlQB", signal.controlQueueBytes());
+                o.put("unkQ", signal.unknownQueueEpisodeCount());
+            }
+            // v10 P0-2：手指事件 → 发送入队耗时。
+            long ie50 = p50InputEnqueueMs();
+            if (ie50 >= 0) {
+                o.put("inEnq50", ie50);
+                o.put("inEnq95", p95InputEnqueueMs());
+                o.put("inEnqMax", maxInputEnqueueMs);
+            }
         } catch (Throwable ignored) {}
     }
 
@@ -1160,6 +1206,7 @@ public class RemoteSession extends android.app.Activity {
 
     private boolean onTouch(android.view.View v, MotionEvent e) {
         if (signal == null) return true;
+        lastInputEventAtNs = System.nanoTime();
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 // 黑色留边不属于远端屏幕，按下时直接拒绝，不能创建手势。
@@ -1247,8 +1294,34 @@ public class RemoteSession extends android.app.Activity {
             signal.sendTag(lastIsAppFrame ? "tapScreen" : "cmd", o);
             // v9 F：记下本地发送时刻，收到 touchAck 后用自己时钟算往返耗时。
             touchAckTracker.noteSent(activeGestureId, seq);
+            // v10 P0-2：手指事件 → 发送入队的耗时（MotionEvent 到进调度器）。
+            if (lastInputEventAtNs > 0) {
+                long ms = (System.nanoTime() - lastInputEventAtNs) / 1_000_000L;
+                if (ms < 0) ms = 0;
+                lastInputEnqueueMs = ms;
+                if (ms > maxInputEnqueueMs) maxInputEnqueueMs = ms;
+                synchronized (inputEnqueueSamples) {
+                    inputEnqueueSamples.addLast(ms);
+                    while (inputEnqueueSamples.size() > 100) inputEnqueueSamples.pollFirst();
+                }
+            }
         } catch (Exception ignored) {}
     }
+
+    private static long percentileOf(java.util.ArrayDeque<Long> q, double p) {
+        synchronized (q) {
+            if (q.isEmpty()) return -1;
+            java.util.ArrayList<Long> sorted = new java.util.ArrayList<>(q);
+            java.util.Collections.sort(sorted);
+            int idx = (int) Math.ceil(p / 100.0 * sorted.size()) - 1;
+            if (idx < 0) idx = 0;
+            if (idx >= sorted.size()) idx = sorted.size() - 1;
+            return sorted.get(idx);
+        }
+    }
+
+    private long p50InputEnqueueMs() { return percentileOf(inputEnqueueSamples, 50); }
+    private long p95InputEnqueueMs() { return percentileOf(inputEnqueueSamples, 95); }
 
     private void send(String type, float x1, float y1, float x2, float y2, long ms) {
         try {
