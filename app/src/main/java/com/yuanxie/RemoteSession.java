@@ -127,6 +127,17 @@ public class RemoteSession extends android.app.Activity {
             new java.util.concurrent.atomic.AtomicLong();
     /** v11 D/E：双通道承载（非 null = 已尝试建立）。 */
     private volatile DualChannels dual;
+    // ---- v12 B：能力交换状态（sessionId + generation，旧 session 响应不得用于新 session）----
+    /** 本端 legacy 会话的 sessionId。 */
+    private volatile String capSessionId = "";
+    /** 本端能力版本号（每次连接 +1）。 */
+    private volatile int capVersion = 0;
+    /** 对端最近一次声明的能力（带 sessionId 与 generation）。 */
+    private volatile String peerCapSessionId = "";
+    private volatile int peerCapVersion = -1;
+    private volatile boolean peerDualSupported = false;
+    /** Worker 是否声明支持双通道（由 ready/能力端点写入，阶段 C）。 */
+    private volatile boolean workerDualSupported = false;
     /** v11 A3：最近一次触控发送失败的时刻与原因（诊断面板用）。 */
     private volatile long lastTouchSendFailureAtMs = 0;
     private volatile int lastTouchSendFailureKind = -1;
@@ -472,6 +483,21 @@ public class RemoteSession extends android.app.Activity {
         });
     }
 
+    /** v12 B：发送完整 videoCap（h264/chunk/alaw/dualChannel + sessionId/version）。 */
+    private void sendFullVideoCap() {
+        try {
+            JSONObject cap = new JSONObject();
+            cap.put("h264", true);
+            cap.put("chunk", CHUNK_SIZE);
+            cap.put("chunkMax", CHUNK_MAX);
+            cap.put("alaw", true);
+            cap.put("dualChannel", true);
+            cap.put("sessionId", capSessionId);
+            cap.put("capabilityVersion", capVersion);
+            signal.sendTag("videoCap", cap);
+        } catch (Throwable ignored) {}
+    }
+
     /**
      * v11 D/E：双向能力确认后建立双通道。
      * v12 A：双通道总开关关闭时不创建任何新连接，保持 legacy。
@@ -506,6 +532,11 @@ public class RemoteSession extends android.app.Activity {
     }
 
     private void connect() {
+        // v12 B：每次 legacy 连接生成新 sessionId，能力交换只认本次会话。
+        capSessionId = "s" + Long.toHexString(System.nanoTime());
+        capVersion = 1;
+        peerCapSessionId = "";
+        peerCapVersion = -1;
         signal = new Signal(this, room, "guest", RelayConfig.base(this), new Signal.Listener() {            @Override public void onOpen() {
                 signal.sendTag("hello", new JSONObject());
                 // 告诉对方「我这边能解 H.264」。老版本不会发这条，
@@ -545,19 +576,22 @@ public class RemoteSession extends android.app.Activity {
                     });
                 } else if ("videoHello".equals(t)) {
                     // 对方重新连上了，问一句我能不能解 H.264
-                    try {
-                        JSONObject cap = new JSONObject();
-                        cap.put("h264", true);
-                        cap.put("chunk", CHUNK_SIZE);      // G2：声明可分片接收
-                        cap.put("chunkMax", CHUNK_MAX);    // G2：愿意接收的最大分片
-                        cap.put("alaw", true);             // H3：能解 A-law 8k 低带宽音频
-                        signal.sendTag("videoCap", cap);
-                        // v11 D2：host 在 videoHello 里声明双通道能力 → 建立双通道。
-                        if (obj.optBoolean("dualChannel", false)) openDualChannels();
-                    } catch (Throwable ignored) {}
-                } else if ("videoCap".equals(t)) {
-                    // v11 D2：被控端（host）声明双通道能力 → 协助端建立双通道。
+                    // v12 B：回复带 sessionId + generation，旧 session 的响应直接忽略。
+                    sendFullVideoCap();
+                    // v11 D2：host 在 videoHello 里声明双通道能力 → 建立双通道。
                     if (obj.optBoolean("dualChannel", false)) openDualChannels();
+                } else if ("videoCap".equals(t)) {
+                    // v12 B：只接受本次 session 的能力声明；旧 session 的迟到响应作废。
+                    String sid = obj.optString("sessionId", "");
+                    if (!capSessionId.equals(sid)) {
+                        // 旧 session 的能力响应不得用于新 session。
+                        return;
+                    }
+                    peerCapSessionId = sid;
+                    peerCapVersion = obj.optInt("capabilityVersion", -1);
+                    peerDualSupported = obj.optBoolean("dualChannel", false);
+                    // v12 B：host 声明双通道能力 → 协商入口（总开关关闭时保持 legacy）。
+                    if (peerDualSupported) openDualChannels();
                 } else if ("videoMode".equals(t)) {
                     boolean toH264 = "h264".equals(obj.optString("mode", ""));
                     int w = obj.optInt("w", 0), h = obj.optInt("h", 0);
@@ -590,6 +624,11 @@ public class RemoteSession extends android.app.Activity {
                 } else if ("peer".equals(t)) {
                     boolean online = obj.optBoolean("online", false);
                     String why = obj.optString("reason", "");
+                    // v12 B：guest 先进入、host 后进入时，host 的 videoHello
+                    // 在 guest 已连上后才到；无论哪种入房顺序，peer 上线即
+                    // 重发一次完整 videoCap（带本次 sessionId），保证 host
+                    // 拿到的是当前会话的能力。
+                    if (online) sendFullVideoCap();
                     runOnUiThread(() -> {
                         if (tip == null) return;
                         if (online) setTip("对方已在线，等待画面…");

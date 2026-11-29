@@ -1334,7 +1334,9 @@ public class ShareService extends Service {
     private Signal.Listener hostListener(final boolean directSide) {
         return new Signal.Listener() {
             @Override public void onOpen() {
-                // 新连接：对方还没声明支持 H.264，关键帧/配置都要重新来一遍
+                // v12 B：每次 host 连接生成新 sessionId，能力交换只认本次会话。
+                hostCapSessionId = "s" + Long.toHexString(System.nanoTime());
+                hostCapVersion++;
                 guestH264 = false;
                 // 新连接：对端能力未知，音频先回到原始音质、观察窗口清零
                 guestAlawSupported = false;
@@ -1354,6 +1356,8 @@ public class ShareService extends Service {
                 try {
                     JSONObject hello = new JSONObject();
                     hello.put("dualChannel", true); // v11 D2：本 host 支持双通道
+                    hello.put("sessionId", hostCapSessionId); // v12 B：本次会话标识
+                    hello.put("capabilityVersion", hostCapVersion);
                     Signal a = out;
                     Signal b = alt;
                     if (a != null) a.sendTag("videoHello", hello);
@@ -1398,6 +1402,26 @@ public class ShareService extends Service {
      * v12 A：总开关关闭时不创建任何新连接，保持 legacy。
      * v12 D：SWITCHING 阻止重复创建，FAILED 清理完毕后可换新 generation 重试。 */
     private volatile DualChannels hostDual;
+    // ---- v12 B：host 能力交换状态 ----
+    private volatile String hostCapSessionId = "";
+    private volatile int hostCapVersion = 0;
+    private volatile String guestCapSessionId = "";
+    private volatile int guestCapVersion = -1;
+    private volatile boolean guestDualSupported = false;
+
+    /** v12 B：重发完整 videoHello（dualChannel + sessionId + generation）。 */
+    private void sendFullVideoHello() {
+        try {
+            JSONObject hello = new JSONObject();
+            hello.put("dualChannel", true);
+            hello.put("sessionId", hostCapSessionId);
+            hello.put("capabilityVersion", hostCapVersion);
+            Signal a = out;
+            Signal b = alt;
+            if (a != null) a.sendTag("videoHello", hello);
+            if (b != null) b.sendTag("videoHello", hello);
+        } catch (Throwable ignored) {}
+    }
 
     private synchronized void openDualChannels() {
         if (!Signal.DUAL_CHANNEL_ENABLED) return;
@@ -1430,6 +1454,9 @@ public class ShareService extends Service {
             // 协助方上下线。品牌机可能限制后台广播，所以直接回调界面，
             // 广播只作为兜底（界面不在前台时靠它）。
             boolean online = obj.optBoolean("online", false);
+            // v12 B：guest 后进入（或重连）时，host 重发完整 videoHello，
+            // 保证任何入房顺序都能完成能力交换。
+            if (online) sendFullVideoHello();
             MainActivity ui = MainActivity.current;
             if (ui != null) ui.onPeerChanged(online);
             try {
@@ -1451,10 +1478,16 @@ public class ShareService extends Service {
             h.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             startActivity(h);
         } else if ("videoCap".equals(tag)) {
+            // v12 B：只接受本次 session 的能力声明；旧 session 的迟到响应作废。
+            String sid = obj.optString("sessionId", "");
+            if (!hostCapSessionId.equals(sid)) return;
             // 对方声明解码能力。只有它明确说支持 H.264，才敢把 K=4 发过去。
             guestH264 = obj.optBoolean("h264", false);
-            // v11 D2：对方声明双通道能力 → 本 host 建立 control/media 两条独立连接。
-            if (obj.optBoolean("dualChannel", false)) openDualChannels();
+            guestCapSessionId = sid;
+            guestCapVersion = obj.optInt("capabilityVersion", -1);
+            guestDualSupported = obj.optBoolean("dualChannel", false);
+            // v11 D2：对方声明双通道能力 → 协商入口（总开关关闭时保持 legacy）。
+            if (guestDualSupported) openDualChannels();
             // G2：分片能力协商。旧客户端不发 chunk 字段 → 保持整包发送。
             int chunk = obj.optInt("chunk", 0);
             guestChunkSize = chunk >= 1024 && chunk <= 64 * 1024 ? chunk : 0;
