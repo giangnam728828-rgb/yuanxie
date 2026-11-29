@@ -81,6 +81,11 @@ public class RemoteSession extends android.app.Activity {
     /** 帧确认：最近回传的序号和时间，限制回传频率 */
     private int lastAckSeq = 0;
     private long lastAckAt = 0;
+    /** F2：累计收到的视频字节与已显示帧数，随 vack 回传，发送端据此算真实交付吞吐 */
+    private final java.util.concurrent.atomic.AtomicLong recvVideoBytes =
+            new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong shownFrameCount =
+            new java.util.concurrent.atomic.AtomicLong();
     /** 解码器起不来时通知对方的节流标记 */
     private volatile long fallbackSentAt = 0;
     private boolean lastIsAppFrame = false;
@@ -505,6 +510,7 @@ public class RemoteSession extends android.app.Activity {
         // 画面和声音统一在这里接：画面照旧显示，声音按种类分到两路播放器
         signal.setSink(new Signal.Sink() {
             @Override public void onVideo(JSONObject meta, byte[] payload) {
+                if (payload != null) recvVideoBytes.addAndGet(payload.length);
                 if (meta != null && meta.optInt("K", Frames.KIND_FRAME) == Frames.KIND_H264) {
                     onH264(meta, payload);
                 } else {
@@ -739,7 +745,10 @@ public class RemoteSession extends android.app.Activity {
             });
         }
         setTip("");
-        // 帧确认：最多每 200ms 回传一次，绝不每帧都发，避免把控制通道刷爆
+        // 帧确认：最多每 200ms 回传一次，绝不每帧都发，避免把控制通道刷爆。
+        // F2：同时带回累计接收字节与显示帧数 —— 发送端只有靠这个增量才能知道
+        // 「对方真的收到了多少」，本地 send() 被接受只代表进了本地队列。
+        shownFrameCount.incrementAndGet();
         long now = System.currentTimeMillis();
         if (seq > 0 && seq != lastAckSeq && now - lastAckAt > 200) {
             lastAckSeq = seq;
@@ -747,6 +756,8 @@ public class RemoteSession extends android.app.Activity {
             try {
                 JSONObject o = new JSONObject();
                 o.put("n", seq);
+                o.put("rx", recvVideoBytes.get());
+                o.put("shown", shownFrameCount.get());
                 signal.sendTag("vack", o);
             } catch (Throwable ignored) {}
         }
@@ -927,6 +938,19 @@ public class RemoteSession extends android.app.Activity {
 
     private void render(Bitmap bmp) {
         lastFrameAt = System.currentTimeMillis();   // 收到过画面才置位
+        shownFrameCount.incrementAndGet();
+        // JPEG 也回传累计接收量，让发送端在 JPEG 模式下同样有真实交付吞吐
+        long now = System.currentTimeMillis();
+        if (now - lastAckAt > 200 && signal != null) {
+            lastAckAt = now;
+            try {
+                JSONObject o = new JSONObject();
+                o.put("n", 0);
+                o.put("rx", recvVideoBytes.get());
+                o.put("shown", shownFrameCount.get());
+                signal.sendTag("vack", o);
+            } catch (Throwable ignored) {}
+        }
         if (usingH264 || h264 != null) releaseDecoder();
         runOnUiThread(() -> {
             if (screen == null || isFinishing() || isDestroyed()) {

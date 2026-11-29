@@ -41,8 +41,16 @@ public final class VideoSender {
 
     public enum SyncState { WAIT_CONFIG, WAIT_IDR, STREAMING }
 
-    /** waiting 队列最多帧数；inFlight 另算，不计入这里。 */
+    /** waiting 队列最多帧数（JPEG：只保留最新帧，2 帧足够）；inFlight 另算。 */
     private static final int MAX_FRAMES = 2;
+    /**
+     * H.264 独立队列预算。
+     *
+     * H.264 帧有参考依赖，不能像 JPEG 那样任意替换；丢任意一帧都会让后续 P 帧
+     * 无法解码。所以给 H.264 更大的抖动预算，正常抖动不触发重同步。
+     * 只有真的溢出才重同步（请求一次 IDR），且不把它当作网络拥塞。
+     */
+    private static final int MAX_FRAMES_H264 = 4;
     /** 与 VideoEncoder.MAX_UNIT_BYTES 对齐；普通帧上限和队列上限一致。 */
     private static final int MAX_BYTES = 512 * 1024;
     /** 单帧最大字节（JPEG 实际会更小；H.264 关键帧允许接近 512KB）。 */
@@ -115,9 +123,26 @@ public final class VideoSender {
     private volatile long droppedFrames;
     private volatile long droppedStale;
     private volatile long droppedConfig;
+    /** F1：按原因分开统计，只有真实网络积压才允许触发降档。 */
+    private volatile long dropEvicted;        // JPEG 旧帧被更新帧替换
+    private volatile long dropStale;          // 过期（年龄超限）
+    private volatile long dropKeyTooLarge;    // 关键帧过大且前面真积压
+    private volatile long dropLocalQueue;     // 本地队列满，新帧进不来
+    private volatile long dropTransport;      // 底层队列积压
+    private volatile long dropSendFailed;     // 传输失败
+    private volatile long dropSeqGap;         // H.264 参考链失效
     private volatile int lastOfferedSeq;
     private volatile int lastAcceptedSeq;
     private volatile int lastSentSeq;
+
+    /** F2：接收端回报的采样状态（累计字节 + 时刻），用于算真实交付吞吐。 */
+    private long lastReportBytes;
+    private long lastReportAtMs;
+    private volatile long deliveredBps;
+    private volatile long lastDisplayedFrames;
+    /** F1：真实拥塞判定只允许看这几项 —— 底层队列积压、持续失败、RTT 升高。 */
+    private volatile long congestSamples;
+    private volatile long lastRealCongestionAtMs;
 
     private final AtomicBoolean inSync = new AtomicBoolean(false);
 
@@ -156,6 +181,39 @@ public final class VideoSender {
 
     public long measuredBytesPerSec() { return measuredBytesPerSec; }
 
+    /** F2：最近一次由接收端确认计算出的真实交付吞吐（字节/秒）。 */
+    public long deliveredBytesPerSec() { return deliveredBps; }
+
+    /**
+     * F2：接收端回报的累计已接收视频字节与已显示帧数。
+     * 用两次采样的增量算真实交付吞吐 —— 这是唯一能证明「对方真收到了」的依据，
+     * 本地 send() 被接受只说明进了本地队列。
+     */
+    public void onReceiverReport(long totalReceivedBytes, long displayedFrames,
+                                 long rttMs) {
+        long now = System.currentTimeMillis();
+        if (totalReceivedBytes < 0) return;
+        long prevBytes;
+        long prevAt;
+        synchronized (lock) {
+            prevBytes = lastReportBytes;
+            prevAt = lastReportAtMs;
+            lastReportBytes = totalReceivedBytes;
+            lastReportAtMs = now;
+            lastDisplayedFrames = displayedFrames;
+        }
+        if (rttMs >= 0) feedbackRttMs = rttMs;
+        if (prevAt <= 0) return;
+        long dt = now - prevAt;
+        if (dt < 250) return;              // 采样窗口太短，噪声太大
+        long delta = totalReceivedBytes - prevBytes;
+        if (delta < 0) return;             // 对端重启/重连，重新积累
+        deliveredBps = delta * 1000L / dt;
+        if (deliveredBps > 0) setMeasuredBytesPerSec(deliveredBps);
+    }
+
+    public long displayedFrames() { return lastDisplayedFrames; }
+
     /** 显示确认往返耗时（毫秒）。RTT 明显变差时发送速率自动下调。 */
     public void setFeedbackRttMs(long v) {
         feedbackRttMs = v >= 0 ? v : 0;
@@ -181,6 +239,7 @@ public final class VideoSender {
         if (packet == null || packet.length == 0) return false;
         if (packet.length > MAX_FRAME_BYTES) {
             droppedFrames++;
+            if (keyFrame) dropKeyTooLarge++; else dropLocalQueue++;
             lastDropAtMs = System.currentTimeMillis();
             if (h264) needSync("oversized frame");
             notifyCongestion();
@@ -201,16 +260,25 @@ public final class VideoSender {
                 if (syncState == SyncState.STREAMING && !keyFrame && lastAcceptedSeq > 0
                         && seq != lastAcceptedSeq + 1) {
                     droppedFrames++;
+                    dropSeqGap++;
                     lastDropAtMs = System.currentTimeMillis();
                     clearWaitingLocked();
                     syncState = SyncState.WAIT_CONFIG;
                     rejected = true;
                 }
-                // E2：关键帧入口不再受「拥塞抑制」限制 —— 它是恢复画面的必要数据。
-                // 过大/拥塞时由 loop() 的背压路径通知上层降码率，而不是在这里拒收。
-                if (!rejected && !keyFrame && shouldSuppressNewFrames()) {
+                // E2/E5：H.264 不用「拥塞抑制」这条 JPEG 规则。
+                // 关键帧是恢复画面的必要数据，普通帧有参考依赖；正常抖动靠
+                // pace + 下面的独立队列预算吸收，只有真溢出才重同步。
+                if (!rejected && !keyFrame
+                        && (waiting.size() >= MAX_FRAMES_H264
+                        || waitingBytes + packet.length > MAX_BYTES)) {
+                    // 队列真的溢出：链已断，必须重同步（请求一次 IDR）。
+                    // 这是「本地排队」而不是「网络拥塞」，所以不 notifyCongestion，
+                    // 不允许它触发降画质。
                     droppedFrames++;
+                    dropLocalQueue++;
                     lastDropAtMs = System.currentTimeMillis();
+                    clearWaitingLocked();
                     rejected = true;
                 }
             } else {
@@ -222,10 +290,12 @@ public final class VideoSender {
                     if (old == null) break;
                     waitingBytes -= old.packet.length;
                     droppedFrames++;
+                    dropEvicted++;     // 被更新帧替换：正常淘汰，不算拥塞
                     evictedOld = true;
                 }
                 if (waitingBytes + packet.length > MAX_BYTES) {
                     droppedFrames++;
+                    dropLocalQueue++;
                     rejected = true;
                 }
             }
@@ -247,8 +317,13 @@ public final class VideoSender {
         }
         if (rejected) {
             lastDropAtMs = System.currentTimeMillis();
-            if (h264) needSync("frame dropped");
-            else notifyCongestion();   // JPEG 队列满，交给上层降频
+            if (h264) {
+                // 参考链断了：请求一次新的 IDR（merge 后不会风暴），
+                // 但不当作网络拥塞，不降画质。
+                needSync("local queue overflow");
+            } else {
+                notifyCongestion();   // JPEG 队列满，交给上层降频
+            }
             return false;
         }
         if (evictedOld) notifyCongestion();   // 淘汰过旧帧 = 队列在满，上层应降频
@@ -416,12 +491,19 @@ public final class VideoSender {
                 }
                 synchronized (lock) {
                     if (h264) {
-                        if (f.config) syncState = SyncState.WAIT_IDR;
-                        else if (f.key) syncState = SyncState.STREAMING;
+                        // 配置包发送只允许推进 WAIT_CONFIG → WAIT_IDR。
+                        // 绝不能回退已经进入的 STREAMING：IDR 可能先于配置包发送完成，
+                        // 那时把状态打回 WAIT_IDR 会误杀后续所有 P 帧（参考链本来是好的）。
+                        if (f.config) {
+                            if (syncState == SyncState.WAIT_CONFIG) syncState = SyncState.WAIT_IDR;
+                        } else if (f.key) {
+                            syncState = SyncState.STREAMING;
+                        }
                     }
                 }
             } else {
                 droppedFrames++;
+                dropSendFailed++;
                 lastDropAtMs = System.currentTimeMillis();
                 if (h264) needSync("send failed");
                 notifyCongestion();
@@ -439,10 +521,22 @@ public final class VideoSender {
     }
 
     private void dropInFlight(String why, boolean sync) {
+        boolean key = false;
         synchronized (lock) {
             if (inFlight != null) {
                 droppedFrames++;
-                if ("stale".equals(why)) droppedStale++;
+                key = inFlight.key;
+                if (why != null && why.startsWith("stale")) {
+                    droppedStale++;
+                    dropStale++;
+                } else if ("queue backpressure".equals(why)) {
+                    if (key) dropKeyTooLarge++; else dropTransport++;
+                } else if ("disconnected".equals(why)
+                        || "disconnected after pace".equals(why)) {
+                    dropTransport++;
+                } else {
+                    dropLocalQueue++;
+                }
                 inFlight = null;
                 inFlightBytes = 0;
             }
@@ -538,6 +632,18 @@ public final class VideoSender {
 
     public long droppedFrames() { return droppedFrames; }
     public long droppedStaleFrames() { return droppedStale; }
+    /** F1：各丢帧原因分开暴露，供自适应算法区分「正常淘汰」和「真拥塞」。 */
+    public long dropEvictedCount() { return dropEvicted; }
+    public long dropStaleCount() { return dropStale; }
+    public long dropKeyTooLargeCount() { return dropKeyTooLarge; }
+    public long dropLocalQueueCount() { return dropLocalQueue; }
+    public long dropTransportCount() { return dropTransport; }
+    public long dropSendFailedCount() { return dropSendFailed; }
+    public long dropSeqGapCount() { return dropSeqGap; }
+    /** F1：真正代表网络问题的丢帧总数（排除 JPEG 正常淘汰与本地过期）。 */
+    public long networkDropFrames() {
+        return dropTransport + dropSendFailed + dropKeyTooLarge;
+    }
     public long sentFrames() { return sentFrames; }
     public long sentBytes() { return sentBytes; }
     public long instantBps() { return instantBps; }

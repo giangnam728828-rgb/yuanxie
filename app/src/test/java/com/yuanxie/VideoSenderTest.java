@@ -429,6 +429,74 @@ public class VideoSenderTest {
         }
     }
 
+    // ---------- F1/F2：真实交付吞吐与丢帧原因区分 ----------
+
+    /** F2：真实交付吞吐必须来自接收端累计字节的增量，而不是本地 send 速度。 */
+    @Test public void deliveredThroughputComesFromReceiverReports() throws Exception {
+        StubTransport t = new StubTransport();
+        VideoSender s = new VideoSender(t, new CountingListener());
+        try {
+            // 第一份报告只建立基线
+            s.onReceiverReport(1_000_000L, 10, 40);
+            Thread.sleep(300);
+            // 300ms 后再收 60KB → 约 200KB/s
+            s.onReceiverReport(1_060_000L, 40, 40);
+            long bps = s.deliveredBytesPerSec();
+            assertTrue("真实交付吞吐应接近 60000/0.3s，实际 " + bps,
+                    bps > 120 * 1024 && bps < 400 * 1024);
+            assertEquals("measured 必须跟随真实交付吞吐", s.measuredBytesPerSec(), bps);
+            assertEquals(40, s.displayedFrames());
+        } finally {
+            s.stop();
+        }
+    }
+
+    /** F2：对端重启导致累计字节回退时，不能算出负吞吐。 */
+    @Test public void receiverResetDoesNotProduceNegativeThroughput() throws Exception {
+        StubTransport t = new StubTransport();
+        VideoSender s = new VideoSender(t, new CountingListener());
+        try {
+            s.onReceiverReport(500_000L, 10, 30);
+            Thread.sleep(300);
+            s.onReceiverReport(50_000L, 1, 30);   // 对端重连，计数归零重来
+            assertTrue("不能出现负吞吐", s.deliveredBytesPerSec() >= 0);
+        } finally {
+            s.stop();
+        }
+    }
+
+    /** F1：JPEG 正常替换旧帧不计入「网络丢帧」，不会误触发降档。 */
+    @Test public void jpegEvictionIsNotCountedAsNetworkDrop() {
+        StubTransport t = new StubTransport();
+        VideoSender s = new VideoSender(t, new CountingListener());
+        try {
+            for (int i = 1; i <= 10; i++) s.offer(bytes(4 * 1024, i), false, i);
+            assertTrue("必须有淘汰", s.dropEvictedCount() > 0);
+            assertEquals("淘汰旧帧不是网络问题", 0, s.networkDropFrames());
+        } finally {
+            s.stop();
+        }
+    }
+
+    /** F1：底层队列积压导致的丢帧才算网络问题。 */
+    @Test public void transportBackpressureCountsAsNetworkDrop() throws Exception {
+        StubTransport t = new StubTransport();
+        VideoSender s = new VideoSender(t, new CountingListener());
+        s.start();
+        try {
+            s.setTargetBytesPerSec(64 * 1024);
+            t.queued = 400 * 1024;   // 排队时延远超 400ms
+            assertTrue(s.offer(bytes(4 * 1024, 1), false, 1));
+            long end = System.currentTimeMillis() + 2000;
+            while (s.networkDropFrames() == 0 && System.currentTimeMillis() < end) Thread.sleep(5);
+            assertTrue("底层积压丢帧必须计入网络丢帧", s.networkDropFrames() > 0);
+            assertTrue(s.dropTransportCount() > 0);
+        } finally {
+            t.queued = 0;
+            s.stop();
+        }
+    }
+
     /** E4：JPEG 淘汰旧帧不能让新帧被拒（两者必须分开记账）。 */
     @Test public void jpegEvictionDoesNotRejectNewFrame() {
         StubTransport t = new StubTransport();

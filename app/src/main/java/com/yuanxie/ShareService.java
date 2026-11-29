@@ -1100,6 +1100,11 @@ public class ShareService extends Service {
             }
         } else if ("vack".equals(tag)) {
             onFrameAck(obj.optInt("n", 0));
+            // F2：接收端的真实交付证据（累计字节/显示帧数/RTT）
+            if (obj.has("rx")) {
+                onReceiverReport(obj.optLong("rx", 0), obj.optLong("shown", 0),
+                        obj.has("rtt") ? obj.optLong("rtt", -1) : -1);
+            }
         }
     }
 
@@ -1854,47 +1859,77 @@ public class ShareService extends Service {
     }
 
     private long adaptDroppedSeen = 0;
+    private long adaptNetworkDropSeen = 0;
     private long lastCleanAt = 0;
+    /** F3：连续多少拍出现真实拥塞才降档（迟滞）。 */
+    private int congestStreak = 0;
+    /** F3：升档前的连续干净采样数。 */
+    private int cleanStreak = 0;
 
     /**
-     * 每秒一次的链路评估。
+     * 每秒一次的链路评估（F1/F2/F3 重写）。
      *
-     * 判据只用真实信号：发送器丢帧数、应用层队列、底层待发字节、是否卡住。
-     * 降档顺序：码率 → 帧率 → 分辨率；升档顺序反过来，并且要连续 6 秒干净。
+     * 判据只用真实网络信号：
+     *   - 底层发送队列积压 / 传输失败（networkDropFrames）
+     *   - FrameAck RTT 持续升高
+     *   - 实测交付吞吐明显低于目标码率
+     * 不再用「delta > 0 就降档」——JPEG 正常替换旧帧、本地过期丢帧都会让
+     * droppedFrames 增长，那不代表网络有问题，按旧逻辑会一路降到底。
+     *
+     * 迟滞：连续 3 拍真实拥塞才降；分辨率切换有 8 秒冷却；
+     * 连续 12 秒干净才升一档，且一次只升一档。
      */
     private void adaptTick() {
         VideoSender snd = sender;
         if (snd == null) return;
-        snd.setMeasuredBytesPerSec(snd.instantBps());
-        long dropped = snd.droppedFrames();
-        long delta = dropped - adaptDroppedSeen;
-        adaptDroppedSeen = dropped;
-        // 先评估路径：一条连上了但很慢的直连，比健康的中继更糟。
+        // F2：measuredBytesPerSec 由 onReceiverReport 回填真实交付吞吐，
+        // 这里不再用 instantBps() 冒充（那只是本地被接受的速度）。
+        long networkDrops = snd.networkDropFrames();
+        long deltaNetwork = networkDrops - adaptNetworkDropSeen;
+        adaptNetworkDropSeen = networkDrops;
+        adaptDroppedSeen = snd.droppedFrames();
+
         evaluatePath(alt, out);
         Signal link = active();
-        long linkQueue = link == null ? -1 : link.queuedBytes();
-        boolean congested = delta > 0 || snd.stalled()
-                || snd.queuedBytes() > 200 * 1024
-                || (linkQueue > 240 * 1024);
-        long now = System.currentTimeMillis();
         if (link == null) return;          // 没连接时不做任何档位调整
+        long linkQueue = link.queuedBytes();
+        long rtt = Math.max(ackRttMs, link.lastRttMs());
+        long delivered = snd.deliveredBytesPerSec();
+        long target = snd.targetBytesPerSec();
+
+        // 真实拥塞：只认这三条
+        boolean queueBackedUp = snd.queuedBytes() > 160 * 1024
+                || (linkQueue > 200 * 1024) || snd.stalled();
+        boolean transportFailing = deltaNetwork > 2;      // 持续发送失败/背压丢帧
+        boolean rttTooHigh = ackRttMs > 0 && ackRttMs > 450;
+        // 实测交付明显低于目标（低于 60%）且已有足够样本
+        boolean underDelivering = delivered > 0 && target > 0 && delivered < target * 6 / 10;
+
+        boolean congested = queueBackedUp || transportFailing || rttTooHigh || underDelivering;
+        long now = System.currentTimeMillis();
         if (congested) {
+            congestStreak++;
+            cleanStreak = 0;
             lastCleanAt = 0;
+            if (congestStreak < 3) return;                // F3 迟滞：先观察两拍
+            if (now - lastTierChangeAt < 4000) return;    // 降档冷却
+            congestStreak = 0;
             if (h264Mode) degradeH264(); else degrade();
             return;
         }
+        congestStreak = 0;
         if (lastCleanAt == 0) { lastCleanAt = now; return; }
-        if (now - lastCleanAt < 6000) return;
-        if (now - lastTierChangeAt < 5000) return;
+        if (now - lastCleanAt < 12000) return;            // F3：连续 12 秒干净才升
+        if (now - lastTierChangeAt < 8000) return;        // 升档也要冷却
         lastCleanAt = now;
         if (h264Mode) upgradeH264(); else upgrade();
     }
 
-    /** H.264 降档：先把码率往下压，压到底才降帧率/分辨率。 */
+    /** H.264 降档：先把码率往下压（小步），压到底才降帧率/分辨率（F3）。 */
     private void degradeH264() {
         if (!h264Mode) return;
         if (h264BitrateFactor > 0.6) {
-            h264BitrateFactor = Math.max(0.6, h264BitrateFactor - 0.15);
+            h264BitrateFactor = Math.max(0.6, h264BitrateFactor - 0.1);   // 小步调整
             applyH264Bitrate();
             return;
         }
@@ -1906,7 +1941,7 @@ public class ShareService extends Service {
         }
     }
 
-    /** H.264 升档：先帧率，再码率，最后分辨率。 */
+    /** H.264 升档：先帧率，再码率，最后分辨率（一次一档，冷却后）。 */
     private void upgradeH264() {
         if (!h264Mode) return;
         if (h264BitrateFactor < 1.0) {
@@ -1955,6 +1990,15 @@ public class ShareService extends Service {
         ackRttMs = ackRttMs < 0 ? rtt : (ackRttMs * 3 + rtt) / 4;
         VideoSender snd = sender;
         if (snd != null) snd.setFeedbackRttMs(ackRttMs);
+    }
+
+    /**
+     * F2：接收端周期性回报的累计接收字节 / 显示帧数。
+     * 真实交付吞吐只从这里算 —— instantBps（本地 send 被接受的速度）不算。
+     */
+    private void onReceiverReport(long rxBytes, long shown, long rttMs) {
+        VideoSender snd = sender;
+        if (snd != null) snd.onReceiverReport(rxBytes, shown, rttMs);
     }
 
     /** 锁屏/熄屏后保持 CPU 运行，防止 Doze 把抓帧和网络掐断。 */
