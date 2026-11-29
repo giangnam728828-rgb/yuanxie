@@ -212,6 +212,22 @@ public class ControlService extends AccessibilityService {
             new java.util.concurrent.atomic.AtomicLong();
     private static volatile String lastAckGestureId = "";
     private static volatile int lastAckSeq = -1;
+    /** v10 P3-2：Android 手势派发耗时与结果统计（诊断面板用）。 */
+    private static final java.util.concurrent.atomic.AtomicLong dispatchAttempts =
+            new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong dispatchOk =
+            new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong dispatchFail =
+            new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong dispatchCompletedCb =
+            new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong dispatchCancelledCb =
+            new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.ArrayDeque<Long> dispatchMsSamples = new java.util.ArrayDeque<>();
+    private static volatile long lastDispatchMs = -1;
+    private static volatile long maxDispatchMs = -1;
+    /** 当前待派发段的派发开始时刻（单调时钟，纳秒；dispatcher 线程写，回调线程读）。 */
+    private volatile long segmentStartNs = -1;
 
     public static void setTouchAckSender(TouchAckSender s) { ackSender = s; }
     public static long touchAcceptedCount() { return touchAccepted.get(); }
@@ -219,6 +235,40 @@ public class ControlService extends AccessibilityService {
     public static long touchCompletedCount() { return touchCompleted.get(); }
     public static String lastTouchGestureId() { return lastAckGestureId; }
     public static int lastTouchSeq() { return lastAckSeq; }
+    public static long dispatchAttemptCount() { return dispatchAttempts.get(); }
+    public static long dispatchOkCount() { return dispatchOk.get(); }
+    public static long dispatchFailCount() { return dispatchFail.get(); }
+    public static long dispatchCompletedCount() { return dispatchCompletedCb.get(); }
+    public static long dispatchCancelledCount() { return dispatchCancelledCb.get(); }
+    public static long lastDispatchMs() { return lastDispatchMs; }
+    public static long maxDispatchMs() { return maxDispatchMs; }
+
+    private static long dispatchPercentile(double p) {
+        synchronized (dispatchMsSamples) {
+            if (dispatchMsSamples.isEmpty()) return -1;
+            java.util.ArrayList<Long> sorted = new java.util.ArrayList<>(dispatchMsSamples);
+            java.util.Collections.sort(sorted);
+            int idx = (int) Math.ceil(p / 100.0 * sorted.size()) - 1;
+            if (idx < 0) idx = 0;
+            if (idx >= sorted.size()) idx = sorted.size() - 1;
+            return sorted.get(idx);
+        }
+    }
+
+    public static long p50DispatchMs() { return dispatchPercentile(50); }
+    public static long p95DispatchMs() { return dispatchPercentile(95); }
+
+    private static void noteDispatchResult(boolean ok, long ms) {
+        if (ok) dispatchOk.incrementAndGet();
+        else dispatchFail.incrementAndGet();
+        if (ms < 0) ms = 0;
+        lastDispatchMs = ms;
+        if (ms > maxDispatchMs) maxDispatchMs = ms;
+        synchronized (dispatchMsSamples) {
+            dispatchMsSamples.addLast(ms);
+            while (dispatchMsSamples.size() > 100) dispatchMsSamples.pollFirst();
+        }
+    }
 
     private static void sendAck(String id, int seq, String stage, String reason) {
         if (id != null) { lastAckGestureId = id; lastAckSeq = seq; }
@@ -257,8 +307,6 @@ public class ControlService extends AccessibilityService {
                     "stale gesture or duplicate sequence");
             return;
         }
-        touchAccepted.incrementAndGet();
-        if (ack) sendAck(id, seq, TouchAckTracker.STAGE_ACCEPTED, "");
         float nx = (float) cmd.optDouble("x", 0);
         float ny = (float) cmd.optDouble("y", 0);
         float x = clamp(areaLeft + nx * areaW, 1, areaW - 1);
@@ -270,6 +318,11 @@ public class ControlService extends AccessibilityService {
 
         boolean startDown = false;
         boolean cancelEndedNow = false;
+        boolean handledCancel = false;
+        // v10 P3-1：ACCEPTED 必须在真实状态校验通过、状态更新成功后才发。
+        // 以前 gate 通过就发 ACCEPTED，但后面的 activeId/live 校验失败时
+        // 仍会提前 return —— 对方以为已准入，实际上根本没进派发流程。
+        boolean stateOk = false;
         synchronized (lock) {
             if ("touchDown".equals(type)) {
                 // 上一段（含首段）还在派发时不要覆盖状态，先请求释放，回调后再开始，保证 DOWN 不丢。
@@ -284,37 +337,54 @@ public class ControlService extends AccessibilityService {
                     startDown = true;
                 }
                 pendingSeq = seq;
+                stateOk = true;
             } else if ("touchMove".equals(type)) {
-                if (!live || (activeId != null && !activeId.equals(id))) return;
-                pendingX = x;
-                pendingY = y;
-                hasPending = true;
-                pendingSeq = seq;
-                lastEventAt = now;
+                if (live && (activeId == null || activeId.equals(id))) {
+                    pendingX = x;
+                    pendingY = y;
+                    hasPending = true;
+                    pendingSeq = seq;
+                    lastEventAt = now;
+                    stateOk = true;
+                }
             } else if ("touchUp".equals(type)) {
-                if (!live || (activeId != null && !activeId.equals(id))) return;
-                pendingX = x;
-                pendingY = y;
-                hasPending = true;
-                pendingUp = true;
-                pendingSeq = seq;
-                lastEventAt = now;
+                if (live && (activeId == null || activeId.equals(id))) {
+                    pendingX = x;
+                    pendingY = y;
+                    hasPending = true;
+                    pendingUp = true;
+                    pendingSeq = seq;
+                    lastEventAt = now;
+                    stateOk = true;
+                }
             } else if ("touchCancel".equals(type)) {
                 // v9 F3：只有当前手势的 CANCEL 才能释放。gate 已保证 id 是当前手势，
                 // 这里再按 activeId 复核一次；busy 时手势尚未真正结束，
                 // COMPLETED 由派发回调发，不在这里抢发。
-                if (!live || (activeId != null && !activeId.equals(id))) return;
-                cancelEndedNow = !busy;
-                pendingDown = null;
-                endCurrentLocked("cancel");
-                if (cancelEndedNow) {
-                    touchCompleted.incrementAndGet();
-                    sendAck(id, seq, TouchAckTracker.STAGE_COMPLETED, "");
+                if (live && (activeId == null || activeId.equals(id))) {
+                    cancelEndedNow = !busy;
+                    pendingDown = null;
+                    endCurrentLocked("cancel");
+                    handledCancel = true;
+                    stateOk = true;
                 }
-                return;
-            } else {
-                return;
             }
+        }
+        if (!stateOk) {
+            // 状态校验没通过：这条消息没有进入派发流程，诚实地回 REJECTED，
+            // 而不是之前那样已经发过 ACCEPTED 再悄悄丢掉。
+            touchRejected.incrementAndGet();
+            if (ack) sendAck(id, seq, TouchAckTracker.STAGE_REJECTED, "gesture not active");
+            return;
+        }
+        touchAccepted.incrementAndGet();
+        if (ack) sendAck(id, seq, TouchAckTracker.STAGE_ACCEPTED, "");
+        if (handledCancel) {
+            if (cancelEndedNow) {
+                touchCompleted.incrementAndGet();
+                sendAck(id, seq, TouchAckTracker.STAGE_COMPLETED, "");
+            }
+            return;
         }
 
         if ("touchDown".equals(type) || startDown) {
@@ -433,12 +503,16 @@ public class ControlService extends AccessibilityService {
             final GestureDescription.StrokeDescription seg = next;
             final float fx = ex, fy = ey;
             final boolean willContinue = !up;
+            segmentStartNs = System.nanoTime();
+            dispatchAttempts.incrementAndGet();
             boolean ok = dispatchGesture(new GestureDescription.Builder().addStroke(seg).build(),
                     new GestureResultCallback() {
                         @Override public void onCompleted(GestureDescription d) {
+                            dispatchCompletedCb.incrementAndGet();
                             onSegmentDone(seg, fx, fy, willContinue, true);
                         }
                         @Override public void onCancelled(GestureDescription d) {
+                            dispatchCancelledCb.incrementAndGet();
                             onSegmentDone(seg, fx, fy, willContinue, false);
                         }
                     }, null);
@@ -455,6 +529,14 @@ public class ControlService extends AccessibilityService {
 
     private void onSegmentDone(GestureDescription.StrokeDescription next,
                                float x, float y, boolean willContinue, boolean ok) {
+        // v10 P3-2：记录本次派发从提交到回调的耗时与结果（p50/p95 进诊断面板）。
+        long startNs = segmentStartNs;
+        if (startNs > 0) {
+            noteDispatchResult(ok, (System.nanoTime() - startNs) / 1_000_000L);
+            segmentStartNs = -1;
+        } else {
+            noteDispatchResult(ok, -1);
+        }
         // v9 F：手势派发完成（最后一段）才发 COMPLETED；派发失败发 REJECTED。
         // 段的 gestureId/seq 是 pump 取段时记下的，不用事后猜。
         String doneId = segmentGestureId;
