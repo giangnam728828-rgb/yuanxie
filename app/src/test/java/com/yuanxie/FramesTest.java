@@ -34,7 +34,8 @@ public class FramesTest {
 
     @Test public void h264CarriesPtsAndFlags() {
         byte[] data = new byte[]{0, 0, 0, 1, 0x67, 0x42};
-        byte[] pkt = Frames.h264(1080, 2400, 7, 123456L, 33_000L, true, false, data);
+        byte[] pkt = Frames.h264(1080, 2400, 720, 1280, 3, 7, 123456L, 33_000L,
+                true, false, data);
         JSONObject h = header(pkt);
         assertEquals(Frames.KIND_H264, h.getInt("K"));
         assertEquals(1080, h.getJSONArray("M").getInt(0));
@@ -47,9 +48,49 @@ public class FramesTest {
         assertArrayEquals(data, payload(pkt));
     }
 
+    // ---------- D3：编码尺寸与流代次 ----------
+
+    /** 带 w2/h2/G 的帧：编码尺寸与代次必须跟随帧头。 */
+    @Test public void h264GenCarriesEncodedSizeAndGeneration() {
+        byte[] data = new byte[]{0, 0, 0, 1, 0x68};
+        byte[] pkt = Frames.h264(1080, 2400, 576, 1280, 7, 42, 123456L, 66_000L,
+                false, false, data);
+        JSONObject h = header(pkt);
+        assertEquals(576, h.getInt("w2"));
+        assertEquals(1280, h.getInt("h2"));
+        assertEquals(7, h.getInt("G"));
+        assertEquals(42, h.getInt("N"));
+        assertEquals(66_000L, h.getLong("P"));
+        assertArrayEquals(data, payload(pkt));
+    }
+
+    /** 旧入口（不带尺寸与代次）必须仍然可解析，向后兼容。 */
+    @Test public void h264LegacyEntryRemainsParseable() {
+        byte[] pkt = Frames.h264(1080, 2400, 7, 123456L, 33_000L, true, false,
+                new byte[]{1, 2, 3});
+        JSONObject h = header(pkt);
+        // 旧入口委托新实现，字段齐全；接收端按缺省值退化处理
+        assertEquals(7, h.getInt("N"));
+        assertEquals(1, h.getInt("I"));
+        assertEquals(0, h.getInt("C"));
+        assertEquals(0, h.getInt("w2"));   // 未指定编码尺寸时为 0，接收端用 videoMode
+        assertEquals(0, h.getInt("h2"));
+        assertEquals(0, h.getInt("G"));   // 未指定代次时为 0，接收端沿用当前代次
+    }
+
+    /** 配置包同样携带代次（D2：新 CSD 必须属于新代次）。 */
+    @Test public void configPacketCarriesGeneration() {
+        JSONObject h = header(Frames.h264(1080, 2400, 576, 1280, 9, 0, 1L, 0L,
+                false, true, new byte[]{0x67}));
+        assertEquals(1, h.getInt("C"));
+        assertEquals(9, h.getInt("G"));
+        assertEquals(576, h.getInt("w2"));
+        assertEquals(1280, h.getInt("h2"));
+    }
+
     @Test public void configPacketIsMarkedSeparately() {
         byte[] sps = new byte[]{0, 0, 0, 1, 0x67};
-        JSONObject h = header(Frames.h264(720, 1280, 0, 1L, 0L, false, true, sps));
+        JSONObject h = header(Frames.h264(720, 1280, 720, 1280, 1, 0, 1L, 0L, false, true, sps));
         assertEquals("SPS/PPS 必须单独标记，不能混成普通关键帧", 1, h.getInt("C"));
         assertEquals(0, h.getInt("I"));
     }

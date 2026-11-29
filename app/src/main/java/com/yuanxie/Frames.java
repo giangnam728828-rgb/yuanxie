@@ -65,20 +65,29 @@ public final class Frames {
      */
     public static byte[] h264(int realW, int realH, int seq, long tsMs, long ptsUs,
                               boolean keyFrame, boolean config, byte[] data) {
+        return h264(realW, realH, 0, 0, 0, seq, tsMs, ptsUs, keyFrame, config, data);
+    }
+
+    /**
+     * 带编码尺寸与流代次的 H.264 帧（D3）。
+     *
+     * 新增字段 w2/h2（实际解码缓冲区尺寸）与 streamGeneration（编码流代次）：
+     * 分辨率/编码器变化后，接收端必须按代次拒绝旧帧并重建解码器。
+     * 旧客户端解析 JSON 时忽略不认识的字段即可，向后兼容。
+     */
+    public static byte[] h264(int realW, int realH, int encW, int encH, long streamGeneration,
+                              int seq, long tsMs, long ptsUs,
+                              boolean keyFrame, boolean config, byte[] data) {
         return frame("{\"K\":" + KIND_H264
                 + ",\"M\":[" + realW + "," + realH + "]"
+                + ",\"w2\":" + encW
+                + ",\"h2\":" + encH
+                + ",\"G\":" + streamGeneration
                 + ",\"N\":" + seq
                 + ",\"T\":" + tsMs
                 + ",\"P\":" + ptsUs
                 + ",\"I\":" + (keyFrame ? 1 : 0)
                 + ",\"C\":" + (config ? 1 : 0) + "}", data);
-    }
-
-    /** 旧调用方的兼容入口：没有 PTS 语义，按 0 传递。 */
-    @Deprecated
-    public static byte[] h264(int realW, int realH, int seq, long tsMs,
-                              boolean keyFrame, boolean config, byte[] data) {
-        return h264(realW, realH, seq, tsMs, 0L, keyFrame, config, data);
     }
 
     /**

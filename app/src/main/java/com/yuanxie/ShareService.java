@@ -302,9 +302,9 @@ public class ShareService extends Service {
     // ================= D：编码流代次 =================
     // 每次真正的编码流重建（分辨率变化 / 编码器更换 / H.264 重新初始化）
     // 都递增 streamGeneration；双方靠它区分新旧码流，旧代次的迟到帧一律拒绝。
+    // 顺序保证：sendVideoMode（新代次+尺寸）在前，CSD 与 IDR 随编码器输出到达，
+    // 两者走同一条 Signal 通道，入队顺序即到达顺序。
     private volatile long streamGeneration = 1;
-    /** 新代次配置已发出但尚未确认对端收到（用于确保 CSD 不早于 videoMode 处理）。 */
-    private volatile boolean newGenerationConfigPending = false;
 
     /** 编码器重建次数、关键帧等待次数、H.264 帧数、缩图次数 */
     public volatile long statEncoderRebuild = 0;
@@ -1676,7 +1676,8 @@ public class ShareService extends Service {
                 }
                 int seq = seqCounter.incrementAndGet();
                 statLastSeq = seq;
-                byte[] pkt = Frames.h264(realW, realH, seq, System.currentTimeMillis(), ptsUs,
+                byte[] pkt = Frames.h264(realW, realH, encW, encH, streamGeneration,
+                        seq, System.currentTimeMillis(), ptsUs,
                         keyFrame, false, data);
                 if (snd.offer(pkt, keyFrame, seq)) {
                     lastH264Seq = seq;
@@ -1702,8 +1703,8 @@ public class ShareService extends Service {
         if (csd == null || csd.length == 0) return;
         // 配置包不占新的帧序号：它不是一个可显示帧，接收端按 C=1 单独处理
         int seq = seqCounter.get();
-        byte[] pkt = Frames.h264(realW, realH, seq, System.currentTimeMillis(), 0L,
-                true, true, csd);
+        byte[] pkt = Frames.h264(realW, realH, encW, encH, streamGeneration,
+                seq, System.currentTimeMillis(), 0L, true, true, csd);
         VideoSender snd = sender;
         if (snd != null && snd.offerConfig(pkt)) statConfigSent++;
     }

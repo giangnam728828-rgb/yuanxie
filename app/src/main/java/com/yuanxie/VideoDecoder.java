@@ -37,6 +37,13 @@ public final class VideoDecoder {
 
         /** 解码器出错。 */
         void onError(String why);
+
+        /**
+         * 解码器实际输出格式变了（D5）。
+         * 上层拿它和声明的编码尺寸对比，不符就重建解码器并重新等 IDR，
+         * 不允许旧宽高继续驱动新 Surface 显示。
+         */
+        default void onOutputFormat(int width, int height) {}
     }
 
     /** 待解码帧严格限到 1，加上 Codec 在途 1 帧，总上限 2。 */
@@ -72,6 +79,9 @@ public final class VideoDecoder {
     private volatile boolean running = true;
     private volatile boolean needKey = true;
     private volatile boolean frameRenderedListener = false;
+    /** D5：解码器最近一次声明的实际输出尺寸（0 表示还没收到格式回调） */
+    private volatile int outputW;
+    private volatile int outputH;
     private int lastSeq = -1;
     private int inflight;
     private long ptsCounter;
@@ -237,7 +247,23 @@ public final class VideoDecoder {
             notifyError("解码器错误：" + (e == null ? "未知" : e.getDiagnosticInfo()));
         }
 
-        @Override public void onOutputFormatChanged(MediaCodec mc, MediaFormat format) {}
+        @Override public void onOutputFormatChanged(MediaCodec mc, MediaFormat format) {
+            // D5：解码器实际输出尺寸。声明的编码尺寸若与之不符，上层会重建并重新同步。
+            try {
+                int outW = format.getInteger(MediaFormat.KEY_WIDTH);
+                int outH = format.getInteger(MediaFormat.KEY_HEIGHT);
+                synchronized (lock) {
+                    outputW = outW;
+                    outputH = outH;
+                }
+                android.util.Log.i("yuanxie", "解码输出格式 " + outW + "x" + outH
+                        + "（声明 " + width + "x" + height + "）");
+                Sink s = sink;
+                if (s != null) {
+                    try { s.onOutputFormat(outW, outH); } catch (Throwable ignored) {}
+                }
+            } catch (Throwable ignored) {}
+        }
     };
 
     /** 兼容入口：没有真实 PTS 时按到达顺序补一个单调时间戳。 */
@@ -373,6 +399,8 @@ public final class VideoDecoder {
 
     public int width() { return width; }
     public int height() { return height; }
+    public int outputWidth() { return outputW; }
+    public int outputHeight() { return outputH; }
     public boolean isRunning() { return running; }
     public String codecName() { return codecName; }
     public boolean hardwareAccelerated() { return hardwareAccelerated; }

@@ -60,6 +60,14 @@ public class RemoteSession extends android.app.Activity {
     private int frameW = 0, frameH = 0;   // 对方屏幕真实尺寸
     /** 对方编码尺寸（H.264 解码器按这个开） */
     private int encW = 0, encH = 0;
+    /** D：当前视频流代次（来自 videoMode 或帧头 G 字段） */
+    private volatile long videoGeneration = 1;
+    /** 解码器所属代次；-1 表示还没有解码器 */
+    private volatile long decoderGeneration = -1;
+    /** 当前解码器是按什么尺寸创建的 */
+    private volatile int decoderEncW = 0, decoderEncH = 0;
+    /** 当前解码器用的 CSD（重建时对比，避免无谓重建） */
+    private byte[] decoderCsd = null;
     /** 当前实际显示内容的像素尺寸：H.264 用编码尺寸，JPEG 用 Bitmap 尺寸。 */
     private int contentW = 0, contentH = 0;
     /** 内容在容器中的 FIT_CENTER 矩形；触控映射和诊断都使用这一份状态。 */
@@ -178,7 +186,7 @@ public class RemoteSession extends android.app.Activity {
             @Override public void onSurfaceTextureAvailable(SurfaceTexture st, int w, int h) {
                 applyDecoderSurfaceSize(st);
                 applyDisplayGeometry();
-                ensureDecoder();
+                ensureDecoderFor(videoGeneration, encW, encH);
             }
 
             @Override public void onSurfaceTextureSizeChanged(SurfaceTexture st, int w, int h) {
@@ -460,11 +468,13 @@ public class RemoteSession extends android.app.Activity {
                         contentW = encW;
                         contentH = encH;
                     }
+                    // D2：代次变化 = 解码器必须重建（尺寸/编码器换了）
+                    videoGeneration = obj.optLong("generation", videoGeneration);
                     runOnUiThread(() -> {
                         if (toH264) {
                             if (texture != null && texture.isAvailable()) {
                                 applyDecoderSurfaceSize(texture.getSurfaceTexture());
-                                ensureDecoder();
+                                ensureDecoderFor(videoGeneration, encW, encH);
                             }
                             if (tip != null) setTip("");
                         } else {
@@ -574,6 +584,8 @@ public class RemoteSession extends android.app.Activity {
                 encW = w2; encH = h2;
                 if (usingH264) { contentW = w2; contentH = h2; }
             }
+            long g = meta.optLong("G", 0);
+            if (g > 0) videoGeneration = g;
             lastIsAppFrame = meta.optInt("A", 0) == 1;
             if (usingH264) runOnUiThread(this::applyDisplayGeometry);
         } catch (Exception ignored) {}
@@ -584,37 +596,43 @@ public class RemoteSession extends android.app.Activity {
     /** 收到一帧 H.264：配置包先存着，画面帧直接喂解码器。 */
     public void onH264(JSONObject meta, byte[] payload) {
         if (payload == null || payload.length == 0) return;
+        long gen = videoGeneration;
+        int w2 = encW, h2 = encH;
         if (meta != null) {
             org.json.JSONArray m = meta.optJSONArray("M");
             if (m != null && m.length() == 2) {
                 frameW = m.optInt(0);
                 frameH = m.optInt(1);
             }
-            int w2 = meta.optInt("w2", 0), h2 = meta.optInt("h2", 0);
-            if (w2 > 0 && h2 > 0) {
-                encW = w2; encH = h2;
-                contentW = w2; contentH = h2;
-            } else if (encW > 0 && encH > 0) {
-                contentW = encW; contentH = encH;
-            }
+            w2 = meta.optInt("w2", encW);
+            h2 = meta.optInt("h2", encH);
+            long g = meta.optLong("G", 0);
+            if (g > 0) gen = g;
         }
         boolean config = meta != null && meta.optInt("C", 0) == 1;
         boolean key = meta != null && meta.optInt("I", 0) == 1;
         int seq = meta == null ? 0 : meta.optInt("N", 0);
         long ptsUs = meta == null ? 0L : meta.optLong("P", 0L);
+        if (w2 > 0 && h2 > 0 && (w2 != encW || h2 != encH)) {
+            encW = w2;
+            encH = h2;
+            if (usingH264) { contentW = w2; contentH = h2; }
+        }
         if (config) {
             // SPS/PPS 只用来初始化解码器：留着等创建时塞进 MediaFormat。
             // 不把它当普通帧喂进去 —— 有些解码器收到「只有参数集、没有图像」的包会报错。
-            boolean hadDecoder = h264 != null;
             pendingCsd = payload;
-            ensureDecoder();
-            // 已经有解码器还在跑，说明是中途重建：让它从新的关键帧重新开始。
-            // 刚创建解码器的话不用催，对方本来就会从关键帧起送。
-            if (hadDecoder) requestKeyframe();
+            ensureDecoderFor(gen, w2 > 0 ? w2 : encW, h2 > 0 ? h2 : encH);
             runOnUiThread(this::applyDisplayGeometry);
             return;
         }
-        ensureDecoder();
+        // D4：代次或编码尺寸不一致 = 迟到的旧代次帧，一律拒绝。
+        // 解码器等 videoMode/CSD/IDR 齐全后由 ensureDecoderFor 重建。
+        if (h264 == null || !h264.isRunning()
+                || gen != decoderGeneration || w2 != decoderEncW || h2 != decoderEncH) {
+            return;
+        }
+        ensureDecoderFor(gen, w2, h2);
         runOnUiThread(this::applyDisplayGeometry);
         VideoDecoder d = h264;
         if (d != null && d.isRunning()) {
@@ -633,17 +651,38 @@ public class RemoteSession extends android.app.Activity {
         try { st.setDefaultBufferSize(w, h); } catch (Throwable ignored) {}
     }
 
-    /** 需要时创建解码器。起不来就通知对方回退 JPEG，不在这里崩掉。 */
-    private void ensureDecoder() {
-        if (h264 != null || texture == null) return;
-        if (!texture.isAvailable()) return;
-        android.graphics.SurfaceTexture st = texture.getSurfaceTexture();
+    /**
+     * 需要时创建解码器（D4 重构）。
+     *
+     * 只有以下条件全部满足才复用现有解码器：
+     *   - streamGeneration 一致
+     *   - 编码宽度一致
+     *   - 编码高度一致
+     *   - CSD 配置一致
+     *   - 解码器仍处于运行状态
+     * 否则：停旧解码器 → 清旧待解码帧（VideoDecoder.stop 内完成）→
+     * 更新 SurfaceTexture 默认缓冲尺寸 → 用最新 CSD 重建 → 等新 IDR。
+     */
+    private void ensureDecoderFor(long gen, int w, int h) {
+        if (texture == null || !texture.isAvailable()) return;
+        SurfaceTexture st = texture.getSurfaceTexture();
         if (st == null) return;
+        int cw = w > 0 ? w : encW;
+        int ch = h > 0 ? h : encH;
+        if (cw <= 0 || ch <= 0) return;
+        VideoDecoder existing = h264;
+        if (existing != null && existing.isRunning()
+                && gen == decoderGeneration && cw == decoderEncW && ch == decoderEncH
+                && java.util.Arrays.equals(decoderCsd, pendingCsd)) {
+            return;   // 完全兼容，复用
+        }
+        if (existing != null) {
+            h264 = null;
+            decoderGeneration = -1;
+            try { existing.stop(); } catch (Throwable ignored) {}
+        }
         applyDecoderSurfaceSize(st);
-        int w = encW > 0 ? encW : frameW;
-        int h = encH > 0 ? encH : frameH;
-        if (w <= 0 || h <= 0) return;
-        VideoDecoder dec = VideoDecoder.create(w, h,
+        VideoDecoder dec = VideoDecoder.create(cw, ch,
                 new android.view.Surface(st), pendingCsd, new VideoDecoder.Sink() {
                     @Override public void onShown(int seq) {
                         onH264Shown(seq);
@@ -658,13 +697,29 @@ public class RemoteSession extends android.app.Activity {
                         releaseDecoder();
                         notifyFallback();
                     }
+
+                    @Override public void onOutputFormat(int outW, int outH) {
+                        // D5：解码器实际输出尺寸与声明不符 → 重建并重新同步
+                        if (outW > 0 && outH > 0
+                                && (outW != decoderEncW || outH != decoderEncH)) {
+                            android.util.Log.w("yuanxie", "解码输出尺寸 " + outW + "x" + outH
+                                    + " 与声明 " + decoderEncW + "x" + decoderEncH
+                                    + " 不符，重建解码器");
+                            releaseDecoder();
+                            requestKeyframe();
+                        }
+                    }
                 });
         if (dec == null) {
             notifyFallback();
             return;
         }
         h264 = dec;
-        android.util.Log.i("yuanxie", "H.264 解码器已启动 " + w + "x" + h);
+        decoderGeneration = gen;
+        decoderEncW = cw;
+        decoderEncH = ch;
+        decoderCsd = pendingCsd == null ? null : pendingCsd.clone();
+        android.util.Log.i("yuanxie", "H.264 解码器已启动 " + cw + "x" + ch + " 代次" + gen);
     }
 
     /** 一帧 H.264 真正显示出来了。 */
@@ -780,6 +835,10 @@ public class RemoteSession extends android.app.Activity {
     private void releaseDecoder() {
         VideoDecoder d = h264;
         h264 = null;
+        decoderGeneration = -1;
+        decoderEncW = 0;
+        decoderEncH = 0;
+        decoderCsd = null;
         if (d != null) {
             try { d.stop(); } catch (Throwable ignored) {}
         }
