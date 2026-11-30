@@ -146,6 +146,89 @@ await t("同角色新 control 连接不关闭 legacy（显式断言 attachment �
   assert.equal(hl.server.closed, false);
 });
 
+// ---------- v14：控制通道重连回归（W1–W3） ----------
+
+await t("W1 新 control 连接替换旧连接后通知另一端，且不影响 legacy", async () => {
+  const hl = await world.connect("room10", "host", "legacy");
+  const hc = await world.connect("room10", "host", "control");
+  const gc1 = await world.connect("room10", "guest", "control");
+  hc.server.clear();
+
+  const gc2 = await world.connect("room10", "guest", "control");
+  assert.equal(gc1.server.closed, true, "旧 control 必须被替换");
+  assert.equal(gc1.server.closeCode, 4001);
+  assert.equal(gc2.server.closed, false);
+
+  const online = hc.server.texts().filter((m) => m.tag === "peer" && m.online === true);
+  assert.equal(online.length, 1, "另一端必须收到一次新对端上线");
+  assert.equal(online[0].channel, "control");
+  assert.equal(online[0].who, "guest");
+  assert.equal(hl.server.closed, false, "host legacy 不能被 control 重连影响");
+
+  hc.server.clear();
+  await world.message("room10", gc2.server, '{"type":"touchDown"}');
+  assert.equal(hc.server.sent.length, 1, "替换后的 control 必须继续转发");
+});
+
+await t("W2 新连接存在时旧 control 的迟到关闭不发 offline，且新连接继续转发", async () => {
+  const hc = await world.connect("room11", "host", "control");
+  const gc1 = await world.connect("room11", "guest", "control");
+  const gc2 = await world.connect("room11", "guest", "control");
+  hc.server.clear();
+
+  // 模拟运行时为已被顶掉的旧连接补一次 close 回调
+  await world.close("room11", gc1.server);
+  const off = hc.server.texts().filter((m) => m.tag === "peer" && m.online === false);
+  assert.equal(off.length, 0, "已有新连接时，旧连接关闭不能发 offline");
+
+  hc.server.clear();
+  await world.message("room11", gc2.server, '{"type":"touchMove"}');
+  assert.equal(hc.server.sent.length, 1, "新连接必须正常转发");
+  assert.equal(gc2.server.closed, false);
+});
+
+await t("W3 control 与 legacy 完全隔离，control 断开/重连不影响 legacy", async () => {
+  const hl = await world.connect("room12", "host", "legacy");
+  const gl = await world.connect("room12", "guest", "legacy");
+  const hc = await world.connect("room12", "host", "control");
+  const gc = await world.connect("room12", "guest", "control");
+  hl.server.clear();
+  gl.server.clear();
+  hc.server.clear();
+
+  // control 只进 control
+  await world.message("room12", gc.server, '{"type":"touchUp"}');
+  assert.equal(hc.server.sent.length, 1);
+  assert.equal(hl.server.sent.length, 0);
+  assert.equal(gl.server.sent.length, 0);
+
+  // legacy 只进 legacy
+  hc.server.clear();
+  await world.message("room12", gl.server, '{"tag":"vack"}');
+  assert.equal(hl.server.sent.length, 1);
+  assert.equal(hc.server.sent.length, 0);
+
+  // control 断开不影响 legacy
+  hl.server.clear();
+  hc.server.clear();
+  await world.close("room12", gc.server);
+  assert.equal(hl.server.sent.length, 0, "legacy 不应收到 control 的下线通知");
+  const off = hc.server.texts().filter((m) => m.tag === "peer" && m.online === false);
+  assert.equal(off.length, 1);
+  assert.equal(off[0].channel, "control");
+
+  // control 重连也不关闭 legacy
+  const gc2 = await world.connect("room12", "guest", "control");
+  assert.equal(gl.server.closed, false, "control 重连不能关闭 guest legacy");
+  assert.equal(hl.server.closed, false, "control 重连不能关闭 host legacy");
+  assert.equal(hc.server.closed, false);
+  assert.equal(gc2.server.closed, false);
+
+  hc.server.clear();
+  await world.message("room12", gc2.server, '{"type":"touchDown"}');
+  assert.equal(hc.server.sent.length, 1, "重连后的 control 必须继续转发");
+});
+
 await t("旧客户端（不带 channel）与双通道 Worker 完全互通", async () => {
   const oldHost = await world.connect("room9", "host");
   const newGuest = await world.connect("room9", "guest", "legacy");
