@@ -78,6 +78,14 @@ public class ControlChannelTest {
             return null;
         }
 
+        synchronized JSONObject lastTag(String tag) {
+            JSONObject last = null;
+            for (JSONObject o : sent) {
+                if (tag.equals(o.optString("tag", o.optString("t", "")))) last = o;
+            }
+            return last;
+        }
+
         synchronized List<JSONObject> snapshot() { return new ArrayList<>(sent); }
 
         synchronized int countTag(String tag) {
@@ -120,6 +128,24 @@ public class ControlChannelTest {
         o.put("tag", "controlHelloAck");
         o.put("t", "controlHelloAck");
         return o;
+    }
+
+    private static JSONObject peer(boolean online, String channel) throws Exception {
+        JSONObject o = new JSONObject();
+        o.put("tag", "peer");
+        o.put("t", "peer");
+        o.put("online", online);
+        o.put("channel", channel);
+        o.put("who", "host");
+        return o;
+    }
+
+    private static JSONObject ackWithNonce(FakeLink link, String nonce) {
+        for (JSONObject o : link.snapshot()) {
+            String tag = o.optString("tag", o.optString("t", ""));
+            if ("controlHelloAck".equals(tag) && nonce.equals(o.optString("nonce", ""))) return o;
+        }
+        return null;
     }
 
     private static void await(String what, BooleanSupplier cond) {
@@ -348,6 +374,7 @@ public class ControlChannelTest {
         ch.start();
         becomeReady(link, ch);
 
+        int hellosBefore = link.countTag("controlHello");
         link.fireClose("连接断开");
         for (int i = 0; i < 5; i++) {
             assertFalse("断线期间不能把触控登记为已发送", ch.sendControlMessage(down("g" + i)));
@@ -356,7 +383,7 @@ public class ControlChannelTest {
         clock.advance(3000);
         await("重连", () -> link.openCalls == 2);
         link.fireOpen();
-        await("新连接发出 hello", () -> link.countTag("controlHello") == 2);
+        await("新连接发出 hello", () -> link.countTag("controlHello") == hellosBefore + 1);
 
         assertEquals("重连后绝不能补发旧手势", 0, link.countType("touchDown"));
         ch.stop();
@@ -409,6 +436,7 @@ public class ControlChannelTest {
         becomeReady(link, ch);
 
         assertTrue("DOWN 先走 control", ch.sendControlMessage(down("g1")));
+        int hellosBefore = link.countTag("controlHello");
         link.fireClose("连接断开");
 
         // 返回 false = 调用方必须改走 legacy，不能静默吞掉 UP/CANCEL
@@ -419,7 +447,7 @@ public class ControlChannelTest {
         clock.advance(3000);
         await("重连", () -> link.openCalls == 2);
         link.fireOpen();
-        await("新 hello", () -> link.countTag("controlHello") == 2);
+        await("新 hello", () -> link.countTag("controlHello") == hellosBefore + 1);
         assertEquals("重连后不能补发断线期间的事件", 1, link.countType("touchDown"));
         assertEquals(0, link.countType("touchUp"));
         assertEquals(0, link.countType("touchCancel"));
@@ -478,6 +506,222 @@ public class ControlChannelTest {
         JSONObject own = link.find("controlHello");
         link.fireText(hello("host", "room1", "peer-nonce", 1));
         link.fireText(ack("host", "room1", own.optString("nonce"), own.optLong("gen")));
+        assertTrue(ch.ready());
+        ch.stop();
+    }
+
+    // ---------- v14 重连握手（T1–T8） ----------
+
+    /** T1：READY 后对端重新上线，本端必须再发当前有效 hello，且身份不变。 */
+    @Test public void t1_readyPeerOnlineResendsHelloWithSameIdentity() throws Exception {
+        FakeLink link = new FakeLink(supportedCaps());
+        ControlChannel ch = new ControlChannel("guest", "room1", link, null, new FakeClock());
+        ch.start();
+        becomeReady(link, ch);
+
+        JSONObject own = link.find("controlHello");
+        String ownNonce = own.optString("nonce");
+        long ownGen = own.optLong("gen");
+        long genBefore = ch.generation();
+        int hellosBefore = link.countTag("controlHello");
+
+        link.fireText(peer(true, "control"));
+        await("READY 状态下补发 hello", () -> link.countTag("controlHello") == hellosBefore + 1);
+
+        JSONObject resent = link.lastTag("controlHello");
+        assertEquals("重发必须沿用本轮 localNonce", ownNonce, resent.optString("nonce"));
+        assertEquals("重发必须沿用本轮 generation", ownGen, resent.optLong("gen"));
+        assertEquals("对端上线不能增加 generation", genBefore, ch.generation());
+        assertEquals("对端上线事件要计数", 1, ch.peerOnlineCount());
+        assertTrue("本端 WebSocket 仍有效，必须保持就绪", ch.ready());
+        assertTrue(ch.sendControlMessage(down("g1")));
+        ch.stop();
+    }
+
+    /** T2：READY 后对端 generation/nonce 变化，必须回 ACK 并重新同步本端 hello。 */
+    @Test public void t2_readyPeerGenerationChangeTriggersResync() throws Exception {
+        FakeLink link = new FakeLink(supportedCaps());
+        ControlChannel ch = new ControlChannel("guest", "room1", link, null, new FakeClock());
+        ch.start();
+        becomeReady(link, ch);
+
+        JSONObject own = link.find("controlHello");
+        String ownNonce = own.optString("nonce");
+        long ownGen = own.optLong("gen");
+        int hellosBefore = link.countTag("controlHello");
+
+        link.fireText(hello("host", "room1", "new-peer-nonce", 9));
+        await("对端变化后重发本端 hello", () -> link.countTag("controlHello") == hellosBefore + 1);
+
+        assertNotNull("必须给新对端回 ACK", ackWithNonce(link, "new-peer-nonce"));
+        assertEquals(9, ch.peerGeneration());
+        assertTrue("对端 nonce 变化必须被标记", ch.peerNonceChanged());
+        JSONObject resent = link.lastTag("controlHello");
+        assertEquals("本端 nonce 不能因对端变化而改变", ownNonce, resent.optString("nonce"));
+        assertEquals("本端 generation 不能因对端变化而改变", ownGen, resent.optLong("gen"));
+        assertTrue("新对端能完成双向握手", ch.ready());
+        ch.stop();
+    }
+
+    /** T3：hello 丢失后定时自动重发，收到 ACK 与对端 hello 后停止重试。 */
+    @Test public void t3_lostHelloIsRetriedUntilReady() throws Exception {
+        FakeClock clock = new FakeClock();
+        FakeLink link = new FakeLink(supportedCaps());
+        ControlChannel ch = new ControlChannel("guest", "room1", link, null, clock);
+        ch.start();
+        await("建立连接", () -> link.openCalls == 1);
+        link.fireOpen();
+        await("首次 hello", () -> link.countTag("controlHello") == 1);
+        JSONObject first = link.find("controlHello");
+        String ownNonce = first.optString("nonce");
+        long ownGen = first.optLong("gen");
+
+        clock.advance(ControlChannel.HELLO_RETRY_INTERVAL_MS + 100);
+        await("自动重发 hello", () -> link.countTag("controlHello") >= 2);
+        assertTrue("重试必须计入统计", ch.helloRetryCount() >= 1);
+        assertEquals("重试必须沿用同一个 nonce", ownNonce,
+                link.lastTag("controlHello").optString("nonce"));
+
+        link.fireText(hello("host", "room1", "peer-nonce", 1));
+        link.fireText(ack("host", "room1", ownNonce, ownGen));
+        assertTrue(ch.ready());
+
+        int afterReady = link.countTag("controlHello");
+        long retriesAfterReady = ch.helloRetryCount();
+        clock.advance(ControlChannel.HELLO_RETRY_INTERVAL_MS * 4);
+        Thread.sleep(700);
+        assertEquals("就绪后必须停止 hello 重试", afterReady, link.countTag("controlHello"));
+        assertEquals(retriesAfterReady, ch.helloRetryCount());
+        ch.stop();
+    }
+
+    /** T4：ACK 丢失后，重复 hello 仍能被正常 ACK，最终双方 READY 且不换 generation。 */
+    @Test public void t4_lostAckRecoversWithoutNewGeneration() throws Exception {
+        FakeClock clock = new FakeClock();
+        FakeLink link = new FakeLink(supportedCaps());
+        ControlChannel ch = new ControlChannel("guest", "room1", link, null, clock);
+        ch.start();
+        await("建立连接", () -> link.openCalls == 1);
+        link.fireOpen();
+        await("首次 hello", () -> link.countTag("controlHello") == 1);
+        JSONObject own = link.find("controlHello");
+        String ownNonce = own.optString("nonce");
+        long ownGen = own.optLong("gen");
+        long generationBefore = ch.generation();
+
+        link.fireText(hello("host", "room1", "peer-nonce", 1));
+        assertFalse("还没收到自己的 ACK", ch.ready());
+
+        clock.advance(ControlChannel.HELLO_RETRY_INTERVAL_MS + 100);
+        await("ACK 丢失后重发 hello", () -> ch.helloRetryCount() >= 1);
+
+        link.fireText(ack("host", "room1", ownNonce, ownGen));
+        assertTrue("补回的 ACK 必须让握手完成", ch.ready());
+        assertEquals("重复 hello 不能产生新的 generation", generationBefore, ch.generation());
+        assertEquals("不能重连出第二条 socket", 1, link.openCalls);
+        ch.stop();
+    }
+
+    /** T5：READY 后 peer offline 立即回退，只通知一次，且不再发触控。 */
+    @Test public void t5_peerOfflineFallsBackImmediately() throws Exception {
+        final List<String> reasons = new ArrayList<>();
+        ControlChannel.Listener listener = new ControlChannel.Listener() {
+            @Override public void onMessage(JSONObject obj) {}
+            @Override public void onUnavailable(String why) {
+                synchronized (reasons) { reasons.add(why); }
+            }
+        };
+        FakeLink link = new FakeLink(supportedCaps());
+        ControlChannel ch = new ControlChannel("guest", "room1", link, listener, new FakeClock());
+        ch.start();
+        becomeReady(link, ch);
+
+        link.fireText(peer(false, "control"));
+        await("对端离线立即回退", () -> ch.fallbackCount() == 1);
+        await("上层收到一次失效通知", () -> {
+            synchronized (reasons) { return reasons.size() == 1; }
+        });
+
+        assertEquals("LEGACY", ch.pathLabel());
+        assertFalse(ch.ready());
+        assertFalse("对端离线后不能再发触控", ch.sendControlMessage(down("g1")));
+        assertEquals("不能把触控记到失效连接上", 0, link.countType("touchDown"));
+        assertEquals(1, ch.peerOfflineCount());
+        ch.stop();
+    }
+
+    /** T6：peer offline 后重新上线，必须能完成新一轮握手，且不重放旧手势。 */
+    @Test public void t6_peerOfflineThenOnlineRecoversControl() throws Exception {
+        FakeClock clock = new FakeClock();
+        FakeLink link = new FakeLink(supportedCaps());
+        ControlChannel ch = new ControlChannel("guest", "room1", link, null, clock);
+        ch.start();
+        becomeReady(link, ch);
+        long genBefore = ch.generation();
+
+        link.fireText(peer(false, "control"));
+        await("回退", () -> ch.fallbackCount() == 1);
+        clock.advance(3000);
+        await("自动重连", () -> link.openCalls == 2);
+        int hellosBefore = link.countTag("controlHello");
+        link.fireOpen();
+        await("新连接发出 hello", () -> link.countTag("controlHello") == hellosBefore + 1);
+
+        JSONObject own = link.lastTag("controlHello");
+        link.fireText(hello("host", "room1", "peer-nonce-2", 2));
+        link.fireText(ack("host", "room1", own.optString("nonce"), own.optLong("gen")));
+        assertTrue("重连后必须恢复 CONTROL", ch.ready());
+        assertTrue("generation 必须递增", ch.generation() > genBefore);
+        assertEquals("重连不能补发离线期间的旧手势", 0, link.countType("touchDown"));
+        ch.stop();
+    }
+
+    /** T7：旧连接迟到的 hello / ACK / close / peer 都不能污染新连接。 */
+    @Test public void t7_allStaleGenerationCallbacksAreRejected() throws Exception {
+        FakeClock clock = new FakeClock();
+        FakeLink link = new FakeLink(supportedCaps());
+        ControlChannel ch = new ControlChannel("guest", "room1", link, null, clock);
+        ch.start();
+        becomeReady(link, ch);
+
+        ControlChannel.Events oldEvents = link.events;
+        long oldGen = link.gen;
+        JSONObject oldHello = link.find("controlHello");
+
+        link.fireClose("连接断开");
+        clock.advance(3000);
+        await("重连", () -> link.openCalls == 2);
+        link.fireOpen();
+
+        long before = ch.staleEventCount();
+        oldEvents.onText(oldGen, hello("host", "room1", "old-peer", 1).toString());
+        oldEvents.onText(oldGen, ack("host", "room1", oldHello.optString("nonce"),
+                oldHello.optLong("gen")).toString());
+        oldEvents.onText(oldGen, peer(true, "control").toString());
+        oldEvents.onClosed(oldGen, "迟到的关闭");
+
+        assertTrue("旧 generation 的四类回调都必须被拒绝", ch.staleEventCount() >= before + 4);
+        assertFalse("旧 ACK/hello 不能把新连接置为就绪", ch.ready());
+        ch.stop();
+    }
+
+    /** T8：重复 peer online 可以重发 hello，但不能反复建连或增加 generation。 */
+    @Test public void t8_repeatedPeerOnlineDoesNotRebuildSocket() throws Exception {
+        FakeLink link = new FakeLink(supportedCaps());
+        ControlChannel ch = new ControlChannel("guest", "room1", link, null, new FakeClock());
+        ch.start();
+        becomeReady(link, ch);
+        int openCalls = link.openCalls;
+        long gen = ch.generation();
+        int hellosBefore = link.countTag("controlHello");
+
+        for (int i = 0; i < 5; i++) link.fireText(peer(true, "control"));
+        await("每次上线都补发 hello", () -> link.countTag("controlHello") == hellosBefore + 5);
+
+        assertEquals("不能创建重复 WebSocket", openCalls, link.openCalls);
+        assertEquals("不能增加无意义的 generation", gen, ch.generation());
+        assertEquals("重复上线不能触发回退", 0, ch.fallbackCount());
+        assertEquals(5, ch.peerOnlineCount());
         assertTrue(ch.ready());
         ch.stop();
     }
