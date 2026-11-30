@@ -983,6 +983,9 @@ public class RemoteSession extends android.app.Activity {
                 o.put("ctlFallback", ctl.fallbackCount());
                 o.put("ctlSent", ctl.sendCount());
                 o.put("ctlUnavail", ctl.unavailableCount());
+                // v14：把协助端自己的握手统计带回去，被控端诊断能分辨
+                // hello 丢失 / ACK 丢失 / 旧连接回调 / 对端离线。
+                o.put("ctlHs", ctl.handshakeLine());
                 String wc = ctl.workerCommit();
                 if (!wc.isEmpty()) o.put("ctlWorker", wc);
             }

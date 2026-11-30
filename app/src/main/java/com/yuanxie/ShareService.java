@@ -371,6 +371,7 @@ public class ShareService extends Service {
           .append(" · 不可用 ").append(guestCtlUnavailable)
           .append(" · 回退 ").append(guestCtlFallback)
           .append(" · Worker ").append(guestCtlWorker.isEmpty() ? "-" : guestCtlWorker);
+        if (!guestCtlHandshake.isEmpty()) sb.append("\n  ").append(guestCtlHandshake);
         return sb.toString();
     }
 
@@ -482,6 +483,8 @@ public class ShareService extends Service {
     private volatile long guestCtlSent = 0;
     private volatile long guestCtlUnavailable = 0;
     private volatile String guestCtlWorker = "";
+    /** v14：协助端握手统计（gen / Hello / ACK / peer 事件 / 超时 / 最近事件）。 */
+    private volatile String guestCtlHandshake = "";
     /** v10 P4-2：对端是否报过交付数据、最后一次报告时间（delivered 为 0 的判断用）。 */
     private volatile boolean seenReceiverReport = false;
     private volatile long lastReceiverReportAtMs = 0;
@@ -1506,6 +1509,7 @@ public class ShareService extends Service {
                 guestCtlSent = obj.optLong("ctlSent", 0);
                 guestCtlUnavailable = obj.optLong("ctlUnavail", 0);
                 if (obj.has("ctlWorker")) guestCtlWorker = obj.optString("ctlWorker", "");
+                if (obj.has("ctlHs")) guestCtlHandshake = obj.optString("ctlHs", "");
             }
         }
     }
